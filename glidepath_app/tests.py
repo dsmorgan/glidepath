@@ -26,6 +26,7 @@ from .models import (
 from .services import export_glidepath_rules, import_glidepath_rules
 from .account_services import (
     parse_nysaves_csv, get_portfolio_analysis, resolve_position_asset_categories,
+    calculate_rebalance_recommendations,
 )
 from .forms import PortfolioForm, VirtualFundCompositionFormSet
 from .models import VirtualFundComposition
@@ -376,6 +377,69 @@ class PortfolioAnalysisTests(TestCase):
         self.assertTrue(any(r["category"] in moderate_growth_categories for r in recs))
 
 
+class RebalanceRecommendationTests(TestCase):
+    """The recommender must produce a cash-neutral plan: total buys == total sells,
+    topping up from within-tolerance categories when the tagged trades don't net out."""
+
+    def setUp(self):
+        self.user = User.objects.create(username="rb", email="rb@example.com")
+
+    def _build_portfolio(self, positions, rule_csv):
+        """Create funds/positions/portfolio. positions: (ticker, category_or_None, value)."""
+        rs = import_glidepath_rules(_csv_file(rule_csv, name="rb-rules.csv"))
+        upload = AccountUpload.objects.create(user=self.user, file_datetime="x",
+                                              upload_type="fidelity", filename="f.csv",
+                                              entry_count=len(positions))
+        pf = Portfolio.objects.create(user=self.user, name="rb", account_type="retirement",
+                                      ruleset=rs, year_born=1990, retirement_age=65)
+        for ticker, category_name, value in positions:
+            category = AssetCategory.objects.filter(name=category_name).first() if category_name else None
+            Fund.objects.create(ticker=ticker, name=ticker, category=category)
+            AccountPosition.objects.create(upload=upload, account_number="ACC1", symbol=ticker,
+                                           description="", quantity="1", current_value=str(value))
+            PortfolioItem.objects.create(portfolio=pf, account_number="ACC1", symbol=ticker)
+        return pf
+
+    def test_untagged_sells_fund_tagged_buy(self):
+        # Large Cap is 15% under target (tagged buy); the offsetting overweight sits in
+        # categories inside the 10% tolerance, so they must be sold to fund the buy.
+        pf = self._build_portfolio(
+            positions=[("LC", "Large Cap", 25000), ("SC", "Small Cap", 39000), ("GV", "Govt", 36000)],
+            rule_csv=(
+                "gt-retire-age,lt-retire-age,Stocks,Bonds,Stocks:Large Cap,Stocks:Small Cap,Bonds:Govt\n"
+                "-100,100,70,30,40,30,30\n"
+            ),
+        )
+        rb = calculate_rebalance_recommendations(pf, tolerance=10.0)
+        self.assertAlmostEqual(rb["total_buys"], 15000.0, places=2)
+        self.assertAlmostEqual(rb["total_sells"], 15000.0, places=2)
+        self.assertTrue(rb["net_balanced"])
+        sells = {r["category"]: r["amount"] for r in rb["recommendations"] if r["action"] == "Sell"}
+        buys = {r["category"]: r["amount"] for r in rb["recommendations"] if r["action"] == "Buy"}
+        self.assertAlmostEqual(buys["Large Cap"], 15000.0, places=2)
+        self.assertAlmostEqual(sells["Small Cap"], 9000.0, places=2)   # down to its 30% target
+        self.assertAlmostEqual(sells["Govt"], 6000.0, places=2)        # down to its 30% target
+
+    def test_other_and_untagged_sells_combine_to_fund_buy(self):
+        # Regression for the buy-greater-than-sell bug: an uncategorized ("Other")
+        # holding alone can't fund the deficit; the within-tolerance overweight
+        # category covers the rest, and the buy is reported at the funded amount.
+        pf = self._build_portfolio(
+            positions=[("AA", "Large Cap", 35000), ("BB", "Govt", 53000), ("XX", None, 12000)],
+            rule_csv=(
+                "gt-retire-age,lt-retire-age,Stocks,Bonds,Stocks:Large Cap,Bonds:Govt\n"
+                "-100,100,50,50,50,50\n"
+            ),
+        )
+        rb = calculate_rebalance_recommendations(pf, tolerance=10.0)
+        self.assertAlmostEqual(rb["total_sells"], 15000.0, places=2)   # Other 12k + Govt 3k
+        self.assertAlmostEqual(rb["total_buys"], 15000.0, places=2)    # Large Cap up to 50k target
+        self.assertTrue(rb["net_balanced"])
+        sells = {r["category"]: r["amount"] for r in rb["recommendations"] if r["action"] == "Sell"}
+        self.assertAlmostEqual(sells["Other"], 12000.0, places=2)
+        self.assertAlmostEqual(sells["Govt"], 3000.0, places=2)
+
+
 class PortfolioFormTests(TestCase):
     def setUp(self):
         self.user = User.objects.create(username="f", email="f@example.com")
@@ -448,6 +512,59 @@ class EducationProjectionTests(TestCase):
         self.assertAlmostEqual(proj["projected_balance_at_graduation"], 0.0, places=2)
         self.assertFalse(proj["shortfall"])
         self.assertAlmostEqual(proj["required_annual_contribution"], 4000.0, places=2)
+        # Not yet enrolled: remaining withdrawals cover the whole college duration.
+        self.assertFalse(proj["enrolled"])
+        self.assertIsNone(proj["current_college_year"])
+        self.assertEqual(proj["remaining_college_years"], 4)
+        self.assertAlmostEqual(proj["remaining_withdrawals"], 40000.0, places=2)
+        self.assertAlmostEqual(proj["total_withdrawals"], 40000.0, places=2)
+
+    def test_projection_enrolled_counts_remaining_years_only(self):
+        # 1 year into college (yte = -1) of a 4-year program: 3 school years remain,
+        # so withdrawal totals must not include the year already past.
+        pf = Portfolio.objects.create(
+            user=self.user, name="529enrolled", account_type="education",
+            year_born=_year_born_for(-1), enrollment_age=18, college_duration_years=4,
+            annual_withdrawal=Decimal("10000"), annual_contribution=Decimal("0"),
+            return_assumption=Decimal("0"),
+        )
+        proj = calculate_education_projection(pf)
+        self.assertTrue(proj["enrolled"])
+        self.assertEqual(proj["current_college_year"], 2)
+        self.assertEqual(proj["remaining_college_years"], 3)
+        self.assertAlmostEqual(proj["remaining_withdrawals"], 30000.0, places=2)
+        self.assertEqual(len(proj["rows"]), 4)  # start + 3 remaining withdrawal years
+        self.assertIsNone(proj["projected_balance_at_enrollment"])
+
+    def test_projection_enrolled_applies_return(self):
+        # yte = -2, 5-year program -> 3 remaining years at 6%:
+        # from $0: -20000, -41200, -63672 (growth compounds the shortfall).
+        pf = Portfolio.objects.create(
+            user=self.user, name="529return", account_type="education",
+            year_born=_year_born_for(-2), enrollment_age=18, college_duration_years=5,
+            annual_withdrawal=Decimal("20000"), annual_contribution=Decimal("0"),
+            return_assumption=Decimal("6"),
+        )
+        proj = calculate_education_projection(pf)
+        self.assertAlmostEqual(proj["projected_balance_at_graduation"], -63672.0, places=2)
+        # Assumptions are echoed so the dashboard can display them.
+        self.assertEqual(proj["return_assumption"], 6.0)
+        self.assertAlmostEqual(proj["annual_withdrawal"], 20000.0, places=2)
+
+    def test_dashboard_shows_enrollment_progress(self):
+        pf = Portfolio.objects.create(
+            user=self.user, name="529prog", account_type="education",
+            year_born=_year_born_for(-2), enrollment_age=18, college_duration_years=5,
+            annual_withdrawal=Decimal("20000"), return_assumption=Decimal("6"),
+        )
+        session = self.client.session
+        session["user_id"] = str(self.user.id)
+        session.save()
+        resp = self.client.get(reverse("education_dashboard", args=[pf.id]))
+        self.assertContains(resp, "Enrollment Status")
+        self.assertContains(resp, "Year 3 of 5")
+        self.assertContains(resp, "Remaining Withdrawals")
+        self.assertContains(resp, "6%</strong> annual return")
 
     def test_projection_shortfall(self):
         pf = Portfolio.objects.create(
