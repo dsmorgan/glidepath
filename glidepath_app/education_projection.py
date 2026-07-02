@@ -133,7 +133,16 @@ def calculate_education_projection(portfolio) -> dict:
         projected_at_enrollment = _money(balances[years_to_enrollment])
 
     projected_at_graduation = _money(balances[-1]) if balances else _money(current_balance)
+
+    # For an already-enrolled student only the remaining school years are
+    # projected, so withdrawal totals count those years — not the full
+    # college duration (which would include withdrawals already made).
+    remaining_college_years = phases.count("withdrawal")
+    remaining_withdrawals = annual_withdrawal * Decimal(remaining_college_years)
     total_withdrawals = annual_withdrawal * Decimal(college_duration)
+    enrolled = years_to_enrollment < 0
+    # Enrollment happened at years_to_enrollment == 0, so -1 => 2nd year, etc.
+    current_college_year = min(college_duration, 1 - years_to_enrollment) if enrolled else None
     shortfall = any(b < 0 for b in balances)
     funding_gap = _money(-balances[-1]) if balances and balances[-1] < 0 else 0.0
 
@@ -151,9 +160,17 @@ def calculate_education_projection(portfolio) -> dict:
         "projected_balance_at_enrollment": projected_at_enrollment,
         "projected_balance_at_graduation": projected_at_graduation,
         "total_withdrawals": _money(total_withdrawals),
+        "remaining_withdrawals": _money(remaining_withdrawals),
+        "remaining_college_years": remaining_college_years,
+        "enrolled": enrolled,
+        "current_college_year": current_college_year,
         "funding_gap": funding_gap,
         "shortfall": shortfall,
         "required_annual_contribution": (_money(required) if required is not None else None),
         "years_to_enrollment": years_to_enrollment,
         "college_duration_years": college_duration,
+        # Echo the assumptions so the UI can show what the projection used.
+        "annual_withdrawal": _money(annual_withdrawal),
+        "annual_contribution": _money(annual_contribution),
+        "return_assumption": float(_d(portfolio.return_assumption)),
     }

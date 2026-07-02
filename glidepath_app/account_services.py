@@ -1148,8 +1148,11 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
     # Also add untagged categories that need balancing
     untagged_categories = [cat for cat in all_categories if cat not in rebalance_categories]
 
-    # Balance net difference
-    net = total_sells - total_buys
+    # Net the tagged sells against the tagged buy deficits. Rebalancing is a
+    # cash-neutral exchange, so any imbalance is closed by also trading
+    # categories that are within tolerance (never past their own target).
+    planned_buys = sum(cat['dollar_diff'] for cat in buy_list)
+    net = total_sells - planned_buys
     if net > 0:
         # More sells than buys - add buy recommendations for untagged categories
         remaining = net
@@ -1296,15 +1299,22 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
                     'amount': round(buy_amount, 2),
                     'category': buy_cat['category'],
                     'asset_class': buy_cat['asset_class'],
-                    'tagged': buy_cat.get('is_untagged', True),
+                    'tagged': not buy_cat.get('is_untagged', False),
                     'account_allocations': [{
                         'account_number': account_number,
                         'amount': round(allocate_amount, 2)
                     }],
                     'funds': recommended_funds
                 })
-                total_buys += buy_amount
                 remaining_cash -= allocate_amount
+
+    # A buy is only actionable up to the cash the sells free — report the funded
+    # amount (not the raw category deficit) so the plan stays cash-neutral.
+    for rec in recommendations:
+        if rec['action'] == 'Buy':
+            funded = sum(alloc['amount'] for alloc in rec.get('account_allocations', []))
+            rec['amount'] = round(funded, 2)
+    total_buys = sum(rec['amount'] for rec in recommendations if rec['action'] == 'Buy')
 
     return {
         'recommendations': recommendations,
