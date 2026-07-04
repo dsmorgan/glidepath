@@ -1219,3 +1219,191 @@ class UserIdentityDropdownTests(TestCase):
         # The "Administrator" badge renders only in the identity dropdown, from the
         # logged-in user — present despite the non-admin selection.
         self.assertContains(resp, "Administrator")
+
+
+class HistoryTests(TestCase):
+    """Year-end HistoricalValue/CashFlow entry, precedence, and the
+    flow-adjusted benchmark comparison."""
+
+    def setUp(self):
+        from .models import Benchmark, BenchmarkValue
+        self.user = User.objects.create(username="h", email="h@example.com")
+        self.bench = Benchmark.objects.create(name="TestIndex")
+        for year, close in [(2020, "100"), (2021, "110"), (2022, "99")]:
+            BenchmarkValue.objects.create(benchmark=self.bench, year=year, value=Decimal(close))
+
+    def _login(self, user=None, admin=False):
+        session = self.client.session
+        session["user_id"] = str((user or self.user).id)
+        if admin:
+            session["is_admin"] = True
+        session.save()
+
+    def _portfolio(self, items):
+        pf = Portfolio.objects.create(user=self.user, name="hist", account_type="retirement")
+        for acct, sym in items:
+            PortfolioItem.objects.create(portfolio=pf, account_number=acct, symbol=sym)
+        return pf
+
+    def test_sp500_seeded(self):
+        from .models import Benchmark
+        sp = Benchmark.objects.get(name="S&P 500")
+        values = {bv.year: bv.value for bv in sp.values.all()}
+        self.assertEqual(values[2024], Decimal("5881.63"))
+        self.assertEqual(values[2025], Decimal("6845.50"))
+        self.assertIn(1995, values)
+
+    def test_value_requires_account_xor_symbol(self):
+        from django.db import IntegrityError, transaction
+        from .models import HistoricalValue
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            HistoricalValue.objects.create(user=self.user, year=2024, value=Decimal("1"))
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            HistoricalValue.objects.create(user=self.user, year=2024, value=Decimal("1"),
+                                           account_number="A1", symbol="VTI")
+
+    def test_account_level_value_beats_symbol_level(self):
+        from .models import HistoricalValue
+        from .history_service import portfolio_year_end_values
+        pf = self._portfolio([("A1", "VTI"), ("A1", "BND"), ("A2", "VXUS")])
+        # Account entry covers ALL of A1; the VTI symbol entry must not double-count.
+        HistoricalValue.objects.create(user=self.user, year=2023, account_number="A1",
+                                       value=Decimal("50000"))
+        HistoricalValue.objects.create(user=self.user, year=2023, symbol="VTI",
+                                       value=Decimal("30000"))
+        # A2 has no account entry -> its symbol entry fills in.
+        HistoricalValue.objects.create(user=self.user, year=2023, symbol="VXUS",
+                                       value=Decimal("20000"))
+        values = portfolio_year_end_values(pf)
+        self.assertEqual(values[2023], Decimal("70000"))
+
+    def test_flows_attributed_by_account(self):
+        from .models import HistoricalCashFlow
+        from .history_service import portfolio_cash_flows
+        pf = self._portfolio([("A1", "VTI")])
+        HistoricalCashFlow.objects.create(user=self.user, year=2023, flow_type="contribution",
+                                          account_number="A1", amount=Decimal("6000"))
+        HistoricalCashFlow.objects.create(user=self.user, year=2023, flow_type="contribution",
+                                          account_number="A1", label="bonus", amount=Decimal("1000"))
+        HistoricalCashFlow.objects.create(user=self.user, year=2023, flow_type="withdrawal",
+                                          account_number="A1", amount=Decimal("500"))
+        # Unrelated account: not attributed to this portfolio.
+        HistoricalCashFlow.objects.create(user=self.user, year=2023, flow_type="contribution",
+                                          account_number="ZZ", amount=Decimal("9999"))
+        flows = portfolio_cash_flows(pf)
+        self.assertEqual(flows[2023]["contributions"], Decimal("7000"))
+        self.assertEqual(flows[2023]["withdrawals"], Decimal("500"))
+
+    def test_flow_adjusted_benchmark_math(self):
+        from .history_service import flow_adjusted_benchmark
+        values = {2020: Decimal("1000")}
+        flows = {2021: {"contributions": Decimal("100"), "withdrawals": Decimal("0")}}
+        sim = flow_adjusted_benchmark(values, flows, self.bench)
+        # 2021: 1000 * 110/100 + 100 = 1200; 2022: 1200 * 99/110 = 1080
+        self.assertEqual(sim[2020], Decimal("1000"))
+        self.assertEqual(sim[2021], Decimal("1200"))
+        self.assertEqual(sim[2022], Decimal("1080"))
+
+    def test_history_page_add_and_delete_value(self):
+        from .models import HistoricalValue
+        self._login()
+        resp = self.client.post(reverse("history"), {
+            "action": "add_value", "year": "2023", "account_number": "A1", "value": "12,345.67",
+        })
+        self.assertEqual(resp.status_code, 302)
+        entry = HistoricalValue.objects.get(user=self.user, year=2023, account_number="A1")
+        self.assertEqual(entry.value, Decimal("12345.67"))
+        # Same target re-posted -> update, not duplicate.
+        self.client.post(reverse("history"), {
+            "action": "add_value", "year": "2023", "account_number": "A1", "value": "20000",
+        })
+        self.assertEqual(HistoricalValue.objects.filter(user=self.user, year=2023).count(), 1)
+        entry.refresh_from_db()
+        self.assertEqual(entry.value, Decimal("20000"))
+        self.client.post(reverse("history"), {"action": "delete_value", "entry_id": str(entry.id)})
+        self.assertFalse(HistoricalValue.objects.filter(id=entry.id).exists())
+
+    def test_history_page_rejects_both_account_and_symbol(self):
+        self._login()
+        resp = self.client.post(reverse("history"), {
+            "action": "add_value", "year": "2023",
+            "account_number": "A1", "symbol": "VTI", "value": "1",
+        })
+        self.assertEqual(resp.status_code, 200)  # re-rendered with error
+        self.assertContains(resp, "exactly one")
+
+    def test_history_page_add_flow(self):
+        from .models import HistoricalCashFlow
+        self._login()
+        resp = self.client.post(reverse("history"), {
+            "action": "add_flow", "year": "2024", "flow_type": "withdrawal",
+            "account_number": "NYS-1", "label": "Fall 2024 semester", "amount": "15000",
+        })
+        self.assertEqual(resp.status_code, 302)
+        flow = HistoricalCashFlow.objects.get(user=self.user, year=2024)
+        self.assertEqual(flow.flow_type, "withdrawal")
+        self.assertEqual(flow.amount, Decimal("15000"))
+        self.assertEqual(flow.label, "Fall 2024 semester")
+
+    def test_benchmark_mutations_admin_only(self):
+        from .models import BenchmarkValue
+        self._login()  # plain user
+        resp = self.client.post(reverse("history"), {
+            "action": "set_benchmark_value", "benchmark_id": str(self.bench.id),
+            "year": "2023", "value": "105",
+        })
+        self.assertEqual(resp.status_code, 403)
+        admin = User.objects.create(username="hadmin", email="hadmin@example.com", role=0)
+        self._login(user=admin, admin=True)
+        resp = self.client.post(reverse("history"), {
+            "action": "set_benchmark_value", "benchmark_id": str(self.bench.id),
+            "year": "2023", "value": "105",
+        })
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(
+            BenchmarkValue.objects.get(benchmark=self.bench, year=2023).value, Decimal("105"))
+
+    def test_portfolio_page_shows_flow_adjusted_history(self):
+        from .models import HistoricalValue
+        # Live holdings: one upload with a current value, so a "today" point appears.
+        upload = AccountUpload.objects.create(user=self.user, file_datetime="x",
+                                              upload_type="fidelity", filename="f.csv", entry_count=1)
+        AccountPosition.objects.create(upload=upload, account_number="A1", symbol="VTI",
+                                       description="", quantity="10", current_value="1500")
+        pf = self._portfolio([("A1", "VTI")])
+        HistoricalValue.objects.create(user=self.user, year=2020, account_number="A1",
+                                       value=Decimal("1000"))
+        self._login()
+        resp = self.client.get(reverse("portfolios"),
+                               {"portfolio": str(pf.id), "benchmark": str(self.bench.id)})
+        self.assertEqual(resp.status_code, 200)
+        history = resp.context["history_data"]
+        self.assertTrue(history["available"])
+        self.assertEqual(history["benchmark"], self.bench)
+        rows = {r["year"]: r for r in history["rows"]}
+        self.assertEqual(rows[2020]["value"], 1000.0)
+        self.assertEqual(rows[2022]["benchmark"], 990.0)  # 1000 * 99/100, no flows
+        current_year = datetime.now().year
+        self.assertIn(current_year, rows)
+        self.assertTrue(rows[current_year]["is_live"])
+        self.assertEqual(rows[current_year]["value"], 1500.0)
+        self.assertContains(resp, "flow-adjusted")
+
+    def test_capture_year_end_values_command(self):
+        from django.core.management import call_command
+        from .models import HistoricalValue
+        upload = AccountUpload.objects.create(user=self.user, file_datetime="x",
+                                              upload_type="fidelity", filename="f.csv", entry_count=2)
+        AccountPosition.objects.create(upload=upload, account_number="A1", symbol="VTI",
+                                       description="", quantity="10", current_value="$1,500.00")
+        AccountPosition.objects.create(upload=upload, account_number="A1", symbol="BND",
+                                       description="", quantity="5", current_value="500")
+        # Pre-existing manual entry for another account must be left alone.
+        HistoricalValue.objects.create(user=self.user, year=2025, account_number="A2",
+                                       value=Decimal("42"))
+        call_command("capture_year_end_values", "--year", "2025", "--username", "h")
+        entry = HistoricalValue.objects.get(user=self.user, year=2025, account_number="A1")
+        self.assertEqual(entry.value, Decimal("2000.00"))
+        # Re-run: skips, no duplicates or overwrites.
+        call_command("capture_year_end_values", "--year", "2025", "--username", "h")
+        self.assertEqual(HistoricalValue.objects.filter(user=self.user, year=2025).count(), 2)

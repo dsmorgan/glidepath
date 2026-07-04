@@ -871,6 +871,7 @@ def portfolios_view(request):
     # Get all portfolios for the current user
     analysis_data = None
     rebalance_data = None
+    history_data = None
     if current_user:
         portfolios = Portfolio.objects.filter(user=current_user)
         selected_portfolio_id = request.GET.get('portfolio') or request.POST.get('selected_portfolio')
@@ -893,6 +894,25 @@ def portfolios_view(request):
             # advisory: you rebalance by exchanging whole portfolios (NYSaves caps
             # exchanges), so treat the category-level trades as guidance.
             rebalance_data = calculate_rebalance_recommendations(selected_portfolio, tolerance)
+
+            # Year-end history vs a flow-adjusted benchmark (Dec-31 series).
+            from .history_service import portfolio_history
+            from .models import Benchmark
+            benchmark = None
+            benchmark_id = request.GET.get('benchmark')
+            if benchmark_id:
+                benchmark = Benchmark.objects.filter(id=benchmark_id).first()
+            history_data = portfolio_history(
+                selected_portfolio, benchmark=benchmark,
+                current_value=analysis_data.get('total_value') if analysis_data else None,
+            )
+            if history_data.get('available'):
+                history_data['chart_json'] = json.dumps({
+                    'years': history_data['years'],
+                    'values': history_data['values'],
+                    'benchmark_values': history_data['benchmark_values'],
+                    'benchmark_name': history_data['benchmark'].name if history_data['benchmark'] else None,
+                })
     else:
         portfolios = Portfolio.objects.none()
         selected_portfolio = None
@@ -903,10 +923,148 @@ def portfolios_view(request):
         'current_user': current_user,
         'analysis_data': analysis_data,
         'rebalance_data': rebalance_data,
+        'history_data': history_data,
         'tolerance': tolerance,
     }
 
     return render(request, "glidepath_app/portfolios.html", context)
+
+
+def history_view(request):
+    """Year-end (Dec 31) value & cash-flow history, plus benchmark series.
+
+    Values/flows are owner-scoped to the acting user (admins may act as a
+    selected user). Benchmarks are shared: visible to everyone, admin-edited.
+    """
+    from datetime import datetime
+    from decimal import Decimal, InvalidOperation
+    from .models import (Benchmark, BenchmarkValue, HistoricalCashFlow,
+                         HistoricalValue, FLOW_TYPE_CHOICES)
+    from .history_service import user_cash_flow_totals
+
+    current_user, is_admin = _acting_user(request)
+    if current_user is None:
+        return redirect('login')
+
+    error = None
+
+    def _year(field='year'):
+        year = int(request.POST.get(field, ''))
+        if not 1900 <= year <= 2100:
+            raise ValueError(f"Year {year} is out of range.")
+        return year
+
+    def _amount(field):
+        raw = (request.POST.get(field, '') or '').replace('$', '').replace(',', '').strip()
+        return Decimal(raw)
+
+    if request.method == 'POST':
+        action = request.POST.get('action', '')
+        try:
+            if action == 'add_value':
+                account = (request.POST.get('account_number') or '').strip()
+                symbol = (request.POST.get('symbol') or '').strip()
+                if bool(account) == bool(symbol):
+                    raise ValueError("Enter an account number OR a fund/symbol (exactly one).")
+                HistoricalValue.objects.update_or_create(
+                    user=current_user, year=_year(),
+                    account_number=account, symbol=symbol,
+                    defaults={'value': _amount('value')},
+                )
+            elif action == 'delete_value':
+                HistoricalValue.objects.filter(
+                    id=request.POST.get('entry_id'), user=current_user).delete()
+            elif action == 'add_flow':
+                flow_type = request.POST.get('flow_type', '')
+                if flow_type not in dict(FLOW_TYPE_CHOICES):
+                    raise ValueError("Pick contribution or withdrawal.")
+                amount = _amount('amount')
+                if amount <= 0:
+                    raise ValueError("Amount must be positive.")
+                HistoricalCashFlow.objects.create(
+                    user=current_user, year=_year(), flow_type=flow_type,
+                    account_number=(request.POST.get('account_number') or '').strip(),
+                    label=(request.POST.get('label') or '').strip(),
+                    amount=amount,
+                )
+            elif action == 'delete_flow':
+                HistoricalCashFlow.objects.filter(
+                    id=request.POST.get('entry_id'), user=current_user).delete()
+            elif action == 'add_benchmark':
+                if not is_admin:
+                    return HttpResponse(status=403)
+                name = (request.POST.get('name') or '').strip()
+                if not name:
+                    raise ValueError("Benchmark name is required.")
+                Benchmark.objects.get_or_create(name=name)
+            elif action == 'set_benchmark_value':
+                if not is_admin:
+                    return HttpResponse(status=403)
+                benchmark = Benchmark.objects.filter(id=request.POST.get('benchmark_id')).first()
+                if benchmark is None:
+                    raise ValueError("Unknown benchmark.")
+                BenchmarkValue.objects.update_or_create(
+                    benchmark=benchmark, year=_year(),
+                    defaults={'value': _amount('value')},
+                )
+            elif action == 'delete_benchmark_value':
+                if not is_admin:
+                    return HttpResponse(status=403)
+                BenchmarkValue.objects.filter(id=request.POST.get('entry_id')).delete()
+            else:
+                raise ValueError("Unknown action.")
+            return redirect('history')
+        except (ValueError, InvalidOperation) as exc:
+            error = str(exc) or "Invalid input."
+
+    # Group entries per year for display.
+    values = HistoricalValue.objects.filter(user=current_user)
+    flows = HistoricalCashFlow.objects.filter(user=current_user)
+    totals = user_cash_flow_totals(current_user)
+    years = {}
+    for entry in values:
+        bucket = years.setdefault(entry.year, {
+            'year': entry.year, 'values': [], 'value_total': Decimal('0'), 'flows': [],
+            'contributions': Decimal('0'), 'withdrawals': Decimal('0'),
+        })
+        bucket['values'].append(entry)
+        bucket['value_total'] += entry.value
+    for flow in flows:
+        bucket = years.setdefault(flow.year, {
+            'year': flow.year, 'values': [], 'value_total': Decimal('0'), 'flows': [],
+            'contributions': Decimal('0'), 'withdrawals': Decimal('0'),
+        })
+        bucket['flows'].append(flow)
+    for year, flow_totals in totals.items():
+        if year in years:
+            years[year]['contributions'] = flow_totals['contributions']
+            years[year]['withdrawals'] = flow_totals['withdrawals']
+    year_groups = sorted(years.values(), key=lambda b: b['year'], reverse=True)
+
+    # Datalist suggestions from data the user already has in the app.
+    known_accounts = sorted(
+        set(AccountPosition.objects.filter(upload__user=current_user)
+            .values_list('account_number', flat=True))
+        | set(PortfolioItem.objects.filter(portfolio__user=current_user)
+              .values_list('account_number', flat=True))
+    )
+    known_symbols = sorted(
+        set(AccountPosition.objects.filter(upload__user=current_user)
+            .values_list('symbol', flat=True))
+        | set(PortfolioItem.objects.filter(portfolio__user=current_user)
+              .values_list('symbol', flat=True))
+    )
+
+    context = {
+        'error': error,
+        'year_groups': year_groups,
+        'known_accounts': known_accounts,
+        'known_symbols': known_symbols,
+        'benchmarks': Benchmark.objects.prefetch_related('values').all(),
+        'history_user': current_user,
+        'current_year': datetime.now().year,
+    }
+    return render(request, 'glidepath_app/history.html', context)
 
 
 def education_dashboard(request, portfolio_id):

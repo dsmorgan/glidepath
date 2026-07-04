@@ -318,6 +318,19 @@ time_window = current_year - year_born - age      # age = retirement_age OR enro
 #### Management commands
 - `refresh_fund_prices` — manually refresh virtual-fund prices for active providers (schedulable via cron/queue; no scheduled job ships by default).
 - `verify_compositions` — audit that every VirtualFund's composition sums to 100%.
+- `capture_year_end_values` — snapshot each account's latest-upload value into `HistoricalValue` for a year (default: last year; never overwrites). Run in early January or via cron.
+
+### History & Benchmarks (year-end series)
+
+Everything is **yearly, valued as of Dec 31** — one value per year per series.
+
+- **HistoricalValue** — a year-end value for a (user, year) keyed by **account_number XOR symbol** (DB check constraint). Backfills pre-tracking history. Portfolio-year totals (in `history_service.py`) use **account-level precedence**: an account entry covers the whole account; symbol entries only fill in for accounts without one.
+- **HistoricalCashFlow** — contribution/withdrawal line items per year, entered at any granularity (per account, per semester, per gift) with optional `account_number` and `label`; the UI shows per-year totals. Rows with an account are attributed to portfolios containing it; unattributed rows appear only in user-level totals on the History page.
+- **Benchmark / BenchmarkValue** — shared reference indexes (S&P 500 seeded 1995–2025 by migration 0029); admin-edited on the History page, visible to all.
+- **history_service.py** — `portfolio_year_end_values`, `portfolio_cash_flows`, `flow_adjusted_benchmark` (simulates "same dollars in the index": starts at the first tracked value, applies the portfolio's actual net flows at each year-end while growing at index returns), `portfolio_history` (chart-ready rows; appends the live current value as a "today" point).
+- **History page** (`/history/`, name `history`, in nav + home) — owner-scoped entry of values and flows (single `history_view` with POST `action`s), plus the benchmark series (admin mutations 403 for others).
+- **Portfolios page** — a History section (chart + table) renders when the selected portfolio's accounts have history; `?benchmark=<id>` picks the overlay index.
+- **529 recommendations** — education portfolios' buy suggestions list active VirtualFunds containing the category, ranked by `VirtualFundComposition.preference` (1–10, optional) then composition %; the Virtual Funds page shows a per-provider funds × categories coverage matrix.
 
 ### Key Business Logic (glidepath_app/services.py)
 
