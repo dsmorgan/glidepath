@@ -420,6 +420,70 @@ class RebalanceRecommendationTests(TestCase):
         self.assertAlmostEqual(sells["Small Cap"], 9000.0, places=2)   # down to its 30% target
         self.assertAlmostEqual(sells["Govt"], 6000.0, places=2)        # down to its 30% target
 
+    def test_education_buys_recommend_virtual_funds(self):
+        # A 529 can only exchange into the plan's own products: buy suggestions
+        # must be active VirtualFunds containing the category (ranked by
+        # concentration), never ticker funds.
+        parse_nysaves_csv(_csv_file(
+            "Account Number,Account Name,Portfolio Name,Units,Unit Price,Current Value\n"
+            "NYS-9,Kid,Moderate Growth Portfolio,50,20.00,1000.00\n"
+        ), self.user, "n.csv")
+        rs = RuleSet.objects.get(name="Example 529 Education Glide Path")
+        pf = Portfolio.objects.create(user=self.user, name="edu-rb", account_type="education",
+                                      ruleset=rs, year_born=_year_born_for(5), enrollment_age=18)
+        PortfolioItem.objects.create(portfolio=pf, account_number="NYS-9", symbol="moderate-growth")
+
+        rb = calculate_rebalance_recommendations(pf, tolerance=2.0)
+        buys = [r for r in rb["recommendations"] if r["action"] == "Buy" and r["funds"]]
+        self.assertTrue(buys)
+        for rec in buys:
+            for fund in rec["funds"]:
+                self.assertTrue(fund["is_virtual"])
+                self.assertIsNone(fund["ticker"])
+                self.assertTrue(VirtualFund.objects.filter(name=fund["fund_name"]).exists())
+            # Default ranking: most concentrated in the category first.
+            pcts = [f["composition_pct"] for f in rec["funds"]]
+            self.assertEqual(pcts, sorted(pcts, reverse=True))
+
+    def test_education_buy_ranking_honors_manual_preference(self):
+        parse_nysaves_csv(_csv_file(
+            "Account Number,Account Name,Portfolio Name,Units,Unit Price,Current Value\n"
+            "NYS-9,Kid,Moderate Growth Portfolio,50,20.00,1000.00\n"
+        ), self.user, "n.csv")
+        rs = RuleSet.objects.get(name="Example 529 Education Glide Path")
+        pf = Portfolio.objects.create(user=self.user, name="edu-pref", account_type="education",
+                                      ruleset=rs, year_born=_year_born_for(5), enrollment_age=18)
+        PortfolioItem.objects.create(portfolio=pf, account_number="NYS-9", symbol="moderate-growth")
+
+        rb = calculate_rebalance_recommendations(pf, tolerance=2.0)
+        rec = next(r for r in rb["recommendations"] if r["action"] == "Buy" and len(r["funds"]) > 1)
+        # Rank the least-concentrated suggestion #1: it must jump to the front.
+        underdog = rec["funds"][-1]["fund_name"]
+        comp = VirtualFundComposition.objects.get(
+            virtual_fund__name=underdog,
+            asset_category__name=rec["category"],
+            asset_category__asset_class__name=rec["asset_class"],
+        )
+        comp.preference = 1
+        comp.save()
+        rb2 = calculate_rebalance_recommendations(pf, tolerance=2.0)
+        rec2 = next(r for r in rb2["recommendations"]
+                    if r["action"] == "Buy" and r["category"] == rec["category"]
+                    and r["asset_class"] == rec["asset_class"])
+        self.assertEqual(rec2["funds"][0]["fund_name"], underdog)
+        self.assertEqual(rec2["funds"][0]["preference"], 1)
+
+    def test_virtual_funds_page_shows_coverage_matrix(self):
+        session = self.client.session
+        session["user_id"] = str(self.user.id)
+        session.save()
+        resp = self.client.get(reverse("virtual_funds"))
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, "Category coverage matrix")
+        # Seeded catalog: Moderate Growth Portfolio is 36% US Total Market.
+        self.assertContains(resp, "Moderate Growth Portfolio")
+        self.assertContains(resp, "US Total Market")
+
     def test_other_and_untagged_sells_combine_to_fund_buy(self):
         # Regression for the buy-greater-than-sell bug: an uncategorized ("Other")
         # holding alone can't fund the deficit; the within-tolerance overweight

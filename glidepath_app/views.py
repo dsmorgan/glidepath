@@ -2161,6 +2161,8 @@ def virtual_funds_view(request):
     refresh_error = request.session.pop('vf_refresh_error', None)
     refresh_info = request.session.pop('vf_refresh_info', None)
 
+    from .models import VirtualFundComposition
+
     now = timezone.now()
     providers = []
     for provider in FundProvider.objects.prefetch_related('virtual_funds').all():
@@ -2171,11 +2173,32 @@ def virtual_funds_view(request):
             elapsed = (now - provider.last_price_refresh).total_seconds()
             minutes_ago = int(elapsed // 60)
             can_refresh = elapsed >= PRICE_REFRESH_COOLDOWN_SECONDS
+
+        # Category-coverage matrix: which categories each fund reaches, at what
+        # composition %, and any per-category recommendation preference.
+        compositions = (
+            VirtualFundComposition.objects
+            .filter(virtual_fund__provider=provider)
+            .select_related('asset_category__asset_class', 'virtual_fund')
+        )
+        matrix_categories = sorted(
+            {comp.asset_category for comp in compositions},
+            key=lambda cat: (cat.asset_class.name, cat.name),
+        )
+        by_cell = {(comp.virtual_fund_id, comp.asset_category_id): comp for comp in compositions}
+        matrix_rows = []
+        for fund in provider.virtual_funds.all():
+            cells = [by_cell.get((fund.id, cat.id)) for cat in matrix_categories]
+            if any(cell is not None for cell in cells):
+                matrix_rows.append({'fund': fund, 'cells': cells})
+
         providers.append({
             'provider': provider,
             'funds': provider.virtual_funds.all(),
             'can_refresh': can_refresh,
             'minutes_ago': minutes_ago,
+            'matrix_categories': matrix_categories,
+            'matrix_rows': matrix_rows,
         })
 
     context = {

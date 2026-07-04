@@ -971,6 +971,66 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
     }
 
 
+def _recommended_funds_for_category(portfolio: Portfolio, asset_class_name: str, category_name: str) -> list:
+    """Funds to suggest for buying into a category.
+
+    Retirement portfolios trade real tickers, so suggest Funds ranked 1-10.
+    Education (529) portfolios can only exchange within the plan's own
+    products, so suggest active VirtualFunds whose composition includes the
+    category — manual per-category preference first, then the funds most
+    concentrated in that category. composition_pct is surfaced so the UI can
+    show that a blended fund moves other categories too.
+    """
+    from .models import AssetCategory, VirtualFundComposition
+
+    if portfolio.account_type == 'education':
+        compositions = (
+            VirtualFundComposition.objects
+            .filter(
+                asset_category__asset_class__name=asset_class_name,
+                asset_category__name=category_name,
+                virtual_fund__is_active=True,
+            )
+            .select_related('virtual_fund')
+        )
+        ranked = sorted(
+            compositions,
+            key=lambda c: (
+                c.preference if c.preference is not None else 256,
+                -c.percentage,
+            ),
+        )
+        return [
+            {
+                'ticker': None,
+                'fund_name': comp.virtual_fund.name,
+                'preference': comp.preference,
+                'is_recommended': True,
+                'is_virtual': True,
+                'composition_pct': float(comp.percentage),
+            }
+            for comp in ranked[:4]
+        ]
+
+    asset_category = AssetCategory.objects.filter(
+        asset_class__name=asset_class_name,
+        name=category_name,
+    ).prefetch_related('funds').first()
+    if not asset_category:
+        return []
+    return [
+        {
+            'ticker': fund.ticker,
+            'fund_name': fund.name,
+            'preference': fund.preference,
+            'is_recommended': True,
+        }
+        for fund in asset_category.funds.filter(
+            preference__gte=1, preference__lte=10
+        ).order_by('preference')
+    ]
+
+
 def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) -> dict:
     """
     Calculate rebalance recommendations based on tolerance threshold with account-aware allocation.
@@ -1272,22 +1332,8 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
                 # Get recommended funds
                 recommended_funds = []
                 try:
-                    from .models import AssetCategory
-                    asset_category = AssetCategory.objects.filter(
-                        asset_class__name=buy_cat['asset_class'],
-                        name=buy_cat['category']
-                    ).prefetch_related('funds').first()
-
-                    if asset_category:
-                        recommended_funds = [
-                            {
-                                'ticker': fund.ticker,
-                                'fund_name': fund.name,
-                                'preference': fund.preference,
-                                'is_recommended': True
-                            }
-                            for fund in asset_category.funds.filter(preference__gte=1, preference__lte=10).order_by('preference')
-                        ]
+                    recommended_funds = _recommended_funds_for_category(
+                        portfolio, buy_cat['asset_class'], buy_cat['category'])
                 except Exception:
                     logger.warning(
                         "Failed to load recommended funds for %s:%s",
@@ -1315,6 +1361,13 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
             funded = sum(alloc['amount'] for alloc in rec.get('account_allocations', []))
             rec['amount'] = round(funded, 2)
     total_buys = sum(rec['amount'] for rec in recommendations if rec['action'] == 'Buy')
+
+    # 529 holdings are plan products, not tickers — have the UI name them as
+    # such (sell-side entries come from holdings and carry slug-like symbols).
+    if portfolio.account_type == 'education':
+        for rec in recommendations:
+            for fund_item in rec.get('funds', []):
+                fund_item.setdefault('is_virtual', True)
 
     return {
         'recommendations': recommendations,
