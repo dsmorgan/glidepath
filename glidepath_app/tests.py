@@ -557,6 +557,49 @@ class RebalanceRecommendationTests(TestCase):
         self.assertContains(resp, "Moderate Growth Portfolio")
         self.assertContains(resp, "US Total Market")
 
+    def test_matrix_badges_inactive_funds(self):
+        retired = VirtualFund.objects.filter(provider__slug="nysaves",
+                                             slug="moderate-growth").first()
+        retired.is_active = False
+        retired.save()
+        session = self.client.session
+        session["user_id"] = str(self.user.id)
+        session.save()
+        resp = self.client.get(reverse("virtual_funds"))
+        self.assertContains(resp, "inactive")  # badge rendered for the retired fund
+
+    def test_all_manually_ranked_funds_surface_beyond_top4(self):
+        # Rank EVERY in-category fund: all of them must be suggested — the
+        # top-4 cap applies only to unranked concentration fill.
+        parse_nysaves_csv(_csv_file(
+            "Account Number,Account Name,Portfolio Name,Units,Unit Price,Current Value\n"
+            "NYS-9,Kid,Moderate Growth Portfolio,50,20.00,1000.00\n"
+        ), self.user, "n.csv")
+        rs = RuleSet.objects.get(name="Example 529 Education Glide Path")
+        pf = Portfolio.objects.create(user=self.user, name="edu-rank5", account_type="education",
+                                      ruleset=rs, year_born=_year_born_for(5), enrollment_age=18)
+        PortfolioItem.objects.create(portfolio=pf, account_number="NYS-9", symbol="moderate-growth")
+
+        # Discover a real buy category at this glide-path band, then rank all
+        # of its funds (>4 needed to exercise the cap).
+        rb = calculate_rebalance_recommendations(pf, tolerance=2.0)
+        rec = next(r for r in rb["recommendations"] if r["action"] == "Buy" and r["funds"])
+        comps = list(VirtualFundComposition.objects.filter(
+            asset_category__name=rec["category"],
+            asset_category__asset_class__name=rec["asset_class"],
+            percentage__gt=0,
+            virtual_fund__provider__slug="nysaves", virtual_fund__is_active=True))
+        self.assertGreater(len(comps), 4, "need >4 in-category funds to exercise the cap")
+        for rank, comp in enumerate(comps, start=1):
+            comp.preference = min(rank, 10)
+            comp.save()
+
+        rb2 = calculate_rebalance_recommendations(pf, tolerance=2.0)
+        rec2 = next(r for r in rb2["recommendations"]
+                    if r["action"] == "Buy" and r["category"] == rec["category"]
+                    and r["asset_class"] == rec["asset_class"])
+        self.assertEqual(len(rec2["funds"]), len(comps))  # no ranked fund was capped away
+
     def test_other_and_untagged_sells_combine_to_fund_buy(self):
         # Regression for the buy-greater-than-sell bug: an uncategorized ("Other")
         # holding alone can't fund the deficit; the within-tolerance overweight

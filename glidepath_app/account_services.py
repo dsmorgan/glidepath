@@ -1027,6 +1027,11 @@ def _recommended_funds_for_category(portfolio: Portfolio, asset_class_name: str,
                 -c.percentage,
             ),
         )
+        # Every manually-ranked fund is shown (an admin rank is a promise);
+        # unranked funds top the list up to 4 by concentration.
+        manually_ranked = [c for c in ranked if c.preference is not None]
+        unranked = [c for c in ranked if c.preference is None]
+        selected = manually_ranked + unranked[:max(0, 4 - len(manually_ranked))]
         return [
             {
                 'ticker': None,
@@ -1036,7 +1041,7 @@ def _recommended_funds_for_category(portfolio: Portfolio, asset_class_name: str,
                 'is_virtual': True,
                 'composition_pct': float(comp.percentage),
             }
-            for comp in ranked[:4]
+            for comp in selected
         ]
 
     asset_category = AssetCategory.objects.filter(
