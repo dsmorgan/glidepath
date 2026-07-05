@@ -598,7 +598,7 @@
                                 <!-- Fund List (left) -->
                                 {% if rec.funds %}
                                 <div class="text-sm text-gray-600 flex-1">
-                                    → {% for fund in rec.funds %}{% if fund.ticker %}<span class="{% if not fund.is_recommended %}text-red-600{% endif %}">{{ fund.ticker }}</span>{% if not forloop.last %}, {% endif %}{% endif %}{% endfor %}
+                                    → {% for fund in rec.funds %}{% if fund.is_virtual %}<span>{{ fund.fund_name|default:fund.ticker }}{% if fund.composition_pct is not None %} <span class="text-gray-400">({{ fund.composition_pct|floatformat:"-1" }}% {{ rec.category }})</span>{% endif %}</span>{% if not forloop.last %}, {% endif %}{% elif fund.ticker %}<span class="{% if not fund.is_recommended %}text-red-600{% endif %}">{{ fund.ticker }}</span>{% if not forloop.last %}, {% endif %}{% endif %}{% endfor %}
                                 </div>
                                 {% else %}
                                 <div class="flex-1"></div>

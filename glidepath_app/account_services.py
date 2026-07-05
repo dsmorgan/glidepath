@@ -718,6 +718,9 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
                         'fund_name': virtual_fund.name,
                         'preference': None,
                         'is_recommended': False,
+                        # Plan product, not a ticker — the UI renders these by
+                        # fund name and skips ticker-recommendation styling.
+                        'is_virtual': True,
                     })
                 continue
             # A virtual fund with no composition rows falls through to "Unknown" below.
@@ -896,6 +899,7 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
                     'fund_name': symbol_data.get('fund_name'),
                     'preference': symbol_data.get('preference'),
                     'is_recommended': symbol_data.get('is_recommended', False),
+                    'is_virtual': symbol_data.get('is_virtual', False),
                 }
                 for symbol_data in sorted(details['symbols'], key=lambda x: (x.get('account_number', ''), x.get('ticker', '')))
             ]
@@ -969,6 +973,94 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
         'enrollment_status': enrollment_status,
         'rebalance_data': rebalance_data,
     }
+
+
+def _education_provider_ids(portfolio: Portfolio) -> set:
+    """FundProviders backing the portfolio's virtual-fund holdings.
+
+    Empty when the portfolio has no mapped 529 positions yet (in that case
+    there is also no sell cash, so no buy recommendations are generated).
+    """
+    return set(
+        AccountPosition.objects.filter(
+            upload__user=portfolio.user,
+            account_number__in=portfolio.items.values_list('account_number', flat=True),
+            symbol__in=portfolio.items.values_list('symbol', flat=True),
+            virtual_fund__isnull=False,
+        ).values_list('virtual_fund__provider_id', flat=True)
+    )
+
+
+def _recommended_funds_for_category(portfolio: Portfolio, asset_class_name: str,
+                                    category_name: str, provider_ids: set | None = None) -> list:
+    """Funds to suggest for buying into a category.
+
+    Retirement portfolios trade real tickers, so suggest Funds ranked 1-10.
+    Education (529) portfolios can only exchange within the plan's own
+    products, so suggest active VirtualFunds FROM THE PORTFOLIO'S OWN
+    PROVIDER(S) whose composition includes the category — manual per-category
+    preference first, then the funds most concentrated in that category.
+    composition_pct is surfaced so the UI can show that a blended fund moves
+    other categories too.
+    """
+    from .models import AssetCategory, VirtualFundComposition
+
+    if portfolio.account_type == 'education':
+        compositions = (
+            VirtualFundComposition.objects
+            .filter(
+                asset_category__asset_class__name=asset_class_name,
+                asset_category__name=category_name,
+                virtual_fund__is_active=True,
+                # 0% rows exist only to make compositions sum to 100; a fund
+                # with no exposure to the category is never a way to buy it.
+                percentage__gt=0,
+            )
+            .select_related('virtual_fund')
+        )
+        if provider_ids:
+            compositions = compositions.filter(virtual_fund__provider_id__in=provider_ids)
+        ranked = sorted(
+            compositions,
+            key=lambda c: (
+                c.preference if c.preference is not None else 256,
+                -c.percentage,
+            ),
+        )
+        # Every manually-ranked fund is shown (an admin rank is a promise);
+        # unranked funds top the list up to 4 by concentration.
+        manually_ranked = [c for c in ranked if c.preference is not None]
+        unranked = [c for c in ranked if c.preference is None]
+        selected = manually_ranked + unranked[:max(0, 4 - len(manually_ranked))]
+        return [
+            {
+                'ticker': None,
+                'fund_name': comp.virtual_fund.name,
+                'preference': comp.preference,
+                'is_recommended': True,
+                'is_virtual': True,
+                'composition_pct': float(comp.percentage),
+            }
+            for comp in selected
+        ]
+
+    asset_category = AssetCategory.objects.filter(
+        asset_class__name=asset_class_name,
+        name=category_name,
+    ).prefetch_related('funds').first()
+    if not asset_category:
+        return []
+    return [
+        {
+            'ticker': fund.ticker,
+            'fund_name': fund.name,
+            'preference': fund.preference,
+            'is_recommended': True,
+        }
+        for fund in asset_category.funds.filter(
+            preference__gte=1, preference__lte=10
+        ).order_by('preference')
+    ]
 
 
 def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) -> dict:
@@ -1234,6 +1326,11 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
     # Sort accounts by available cash (smallest first)
     sorted_accounts_by_cash = sorted(account_cash_available.items(), key=lambda x: x[1])
 
+    # 529 buys must come from the portfolio's own plan(s); resolve once.
+    education_provider_ids = (
+        _education_provider_ids(portfolio) if portfolio.account_type == 'education' else None
+    )
+
     for account_number, available_cash in sorted_accounts_by_cash:
         remaining_cash = available_cash
 
@@ -1272,22 +1369,9 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
                 # Get recommended funds
                 recommended_funds = []
                 try:
-                    from .models import AssetCategory
-                    asset_category = AssetCategory.objects.filter(
-                        asset_class__name=buy_cat['asset_class'],
-                        name=buy_cat['category']
-                    ).prefetch_related('funds').first()
-
-                    if asset_category:
-                        recommended_funds = [
-                            {
-                                'ticker': fund.ticker,
-                                'fund_name': fund.name,
-                                'preference': fund.preference,
-                                'is_recommended': True
-                            }
-                            for fund in asset_category.funds.filter(preference__gte=1, preference__lte=10).order_by('preference')
-                        ]
+                    recommended_funds = _recommended_funds_for_category(
+                        portfolio, buy_cat['asset_class'], buy_cat['category'],
+                        provider_ids=education_provider_ids)
                 except Exception:
                     logger.warning(
                         "Failed to load recommended funds for %s:%s",

@@ -533,10 +533,11 @@ VirtualFundCompositionFormSet = forms.inlineformset_factory(
     VirtualFund,
     VirtualFundComposition,
     formset=BaseCompositionFormSet,
-    fields=['asset_category', 'percentage'],
+    fields=['asset_category', 'percentage', 'preference'],
     widgets={
         'asset_category': forms.Select(attrs={'class': _INPUT}),
         'percentage': forms.NumberInput(attrs={'class': _INPUT, 'step': '0.01'}),
+        'preference': forms.NumberInput(attrs={'class': _INPUT, 'min': '1', 'max': '10', 'step': '1'}),
     },
     extra=1,
     can_delete=True,

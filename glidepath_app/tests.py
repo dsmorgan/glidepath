@@ -420,6 +420,186 @@ class RebalanceRecommendationTests(TestCase):
         self.assertAlmostEqual(sells["Small Cap"], 9000.0, places=2)   # down to its 30% target
         self.assertAlmostEqual(sells["Govt"], 6000.0, places=2)        # down to its 30% target
 
+    def test_education_buys_recommend_virtual_funds(self):
+        # A 529 can only exchange into the plan's own products: buy suggestions
+        # must be active VirtualFunds containing the category (ranked by
+        # concentration), never ticker funds.
+        parse_nysaves_csv(_csv_file(
+            "Account Number,Account Name,Portfolio Name,Units,Unit Price,Current Value\n"
+            "NYS-9,Kid,Moderate Growth Portfolio,50,20.00,1000.00\n"
+        ), self.user, "n.csv")
+        rs = RuleSet.objects.get(name="Example 529 Education Glide Path")
+        pf = Portfolio.objects.create(user=self.user, name="edu-rb", account_type="education",
+                                      ruleset=rs, year_born=_year_born_for(5), enrollment_age=18)
+        PortfolioItem.objects.create(portfolio=pf, account_number="NYS-9", symbol="moderate-growth")
+
+        rb = calculate_rebalance_recommendations(pf, tolerance=2.0)
+        buys = [r for r in rb["recommendations"] if r["action"] == "Buy" and r["funds"]]
+        self.assertTrue(buys)
+        for rec in buys:
+            for fund in rec["funds"]:
+                self.assertTrue(fund["is_virtual"])
+                self.assertIsNone(fund["ticker"])
+                self.assertTrue(VirtualFund.objects.filter(name=fund["fund_name"]).exists())
+            # Default ranking: most concentrated in the category first.
+            pcts = [f["composition_pct"] for f in rec["funds"]]
+            self.assertEqual(pcts, sorted(pcts, reverse=True))
+
+    def test_education_buy_ranking_honors_manual_preference(self):
+        parse_nysaves_csv(_csv_file(
+            "Account Number,Account Name,Portfolio Name,Units,Unit Price,Current Value\n"
+            "NYS-9,Kid,Moderate Growth Portfolio,50,20.00,1000.00\n"
+        ), self.user, "n.csv")
+        rs = RuleSet.objects.get(name="Example 529 Education Glide Path")
+        pf = Portfolio.objects.create(user=self.user, name="edu-pref", account_type="education",
+                                      ruleset=rs, year_born=_year_born_for(5), enrollment_age=18)
+        PortfolioItem.objects.create(portfolio=pf, account_number="NYS-9", symbol="moderate-growth")
+
+        rb = calculate_rebalance_recommendations(pf, tolerance=2.0)
+        rec = next(r for r in rb["recommendations"] if r["action"] == "Buy" and len(r["funds"]) > 1)
+        # Rank the least-concentrated suggestion #1: it must jump to the front.
+        underdog = rec["funds"][-1]["fund_name"]
+        comp = VirtualFundComposition.objects.get(
+            virtual_fund__name=underdog,
+            asset_category__name=rec["category"],
+            asset_category__asset_class__name=rec["asset_class"],
+        )
+        comp.preference = 1
+        comp.save()
+        rb2 = calculate_rebalance_recommendations(pf, tolerance=2.0)
+        rec2 = next(r for r in rb2["recommendations"]
+                    if r["action"] == "Buy" and r["category"] == rec["category"]
+                    and r["asset_class"] == rec["asset_class"])
+        self.assertEqual(rec2["funds"][0]["fund_name"], underdog)
+        self.assertEqual(rec2["funds"][0]["preference"], 1)
+
+    def test_education_recs_scoped_to_portfolio_provider(self):
+        # Another 529 plan's funds are not purchasable in this portfolio's plan,
+        # so they must never appear in buy suggestions — even ranked #1.
+        parse_nysaves_csv(_csv_file(
+            "Account Number,Account Name,Portfolio Name,Units,Unit Price,Current Value\n"
+            "NYS-9,Kid,Moderate Growth Portfolio,50,20.00,1000.00\n"
+        ), self.user, "n.csv")
+        other = FundProvider.objects.create(name="Other State 529", slug="other529")
+        intruder = VirtualFund.objects.create(provider=other, name="Intruder Total Market",
+                                              slug="intruder-tm", is_active=True)
+        us_total = AssetCategory.objects.get(name="US Total Market", asset_class__name="Stocks")
+        VirtualFundComposition.objects.create(virtual_fund=intruder, asset_category=us_total,
+                                              percentage=Decimal("100"), preference=1)
+        rs = RuleSet.objects.get(name="Example 529 Education Glide Path")
+        pf = Portfolio.objects.create(user=self.user, name="edu-scope", account_type="education",
+                                      ruleset=rs, year_born=_year_born_for(5), enrollment_age=18)
+        PortfolioItem.objects.create(portfolio=pf, account_number="NYS-9", symbol="moderate-growth")
+
+        rb = calculate_rebalance_recommendations(pf, tolerance=2.0)
+        suggested = {f["fund_name"] for r in rb["recommendations"]
+                     if r["action"] == "Buy" for f in r["funds"]}
+        self.assertTrue(suggested)  # NYSaves funds are still suggested
+        self.assertNotIn("Intruder Total Market", suggested)
+
+    def test_zero_composition_rows_never_recommended(self):
+        # A 0% row (legal: only sum-to-100 is validated) with preference=1 must
+        # not surface as a way to buy a category the fund has no exposure to.
+        parse_nysaves_csv(_csv_file(
+            "Account Number,Account Name,Portfolio Name,Units,Unit Price,Current Value\n"
+            "NYS-9,Kid,Moderate Growth Portfolio,50,20.00,1000.00\n"
+        ), self.user, "n.csv")
+        us_total = AssetCategory.objects.get(name="US Total Market", asset_class__name="Stocks")
+        # Pick an NYSaves fund with no US Total Market composition; give it a 0% row.
+        decoy = VirtualFund.objects.filter(provider__slug="nysaves").exclude(
+            composition__asset_category=us_total).first()
+        self.assertIsNotNone(decoy)
+        VirtualFundComposition.objects.create(virtual_fund=decoy, asset_category=us_total,
+                                              percentage=Decimal("0"), preference=1)
+        rs = RuleSet.objects.get(name="Example 529 Education Glide Path")
+        pf = Portfolio.objects.create(user=self.user, name="edu-zero", account_type="education",
+                                      ruleset=rs, year_born=_year_born_for(5), enrollment_age=18)
+        PortfolioItem.objects.create(portfolio=pf, account_number="NYS-9", symbol="moderate-growth")
+
+        rb = calculate_rebalance_recommendations(pf, tolerance=2.0)
+        for rec in rb["recommendations"]:
+            if rec["action"] == "Buy" and rec["category"] == "US Total Market":
+                self.assertNotIn(decoy.name, [f["fund_name"] for f in rec["funds"]])
+                self.assertTrue(all(f["composition_pct"] > 0 for f in rec["funds"]))
+
+    def test_mixed_education_portfolio_keeps_ticker_flags(self):
+        # A real brokerage ticker attached to a 529 portfolio must NOT be
+        # branded as a plan product (is_virtual stays False on its entries).
+        parse_nysaves_csv(_csv_file(
+            "Account Number,Account Name,Portfolio Name,Units,Unit Price,Current Value\n"
+            "NYS-9,Kid,Moderate Growth Portfolio,50,20.00,1000.00\n"
+        ), self.user, "n.csv")
+        us_total = AssetCategory.objects.get(name="US Total Market", asset_class__name="Stocks")
+        Fund.objects.create(ticker="VTI", name="Vanguard Total Market", category=us_total)
+        fid = AccountUpload.objects.create(user=self.user, file_datetime="x",
+                                           upload_type="fidelity", filename="f.csv", entry_count=1)
+        AccountPosition.objects.create(upload=fid, account_number="FID-1", symbol="VTI",
+                                       description="", quantity="10", current_value="500")
+        pf = Portfolio.objects.create(user=self.user, name="edu-mixed", account_type="education",
+                                      year_born=_year_born_for(5), enrollment_age=18)
+        PortfolioItem.objects.create(portfolio=pf, account_number="NYS-9", symbol="moderate-growth")
+        PortfolioItem.objects.create(portfolio=pf, account_number="FID-1", symbol="VTI")
+
+        analysis = get_portfolio_analysis(pf)
+        flags = {s["ticker"]: s["is_virtual"]
+                 for c in analysis["category_details"] for s in c["symbols"]}
+        self.assertTrue(flags["moderate-growth"])   # plan product
+        self.assertFalse(flags["VTI"])              # brokerage ticker
+
+    def test_virtual_funds_page_shows_coverage_matrix(self):
+        session = self.client.session
+        session["user_id"] = str(self.user.id)
+        session.save()
+        resp = self.client.get(reverse("virtual_funds"))
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, "Category coverage matrix")
+        # Seeded catalog: Moderate Growth Portfolio is 36% US Total Market.
+        self.assertContains(resp, "Moderate Growth Portfolio")
+        self.assertContains(resp, "US Total Market")
+
+    def test_matrix_badges_inactive_funds(self):
+        retired = VirtualFund.objects.filter(provider__slug="nysaves",
+                                             slug="moderate-growth").first()
+        retired.is_active = False
+        retired.save()
+        session = self.client.session
+        session["user_id"] = str(self.user.id)
+        session.save()
+        resp = self.client.get(reverse("virtual_funds"))
+        self.assertContains(resp, "inactive")  # badge rendered for the retired fund
+
+    def test_all_manually_ranked_funds_surface_beyond_top4(self):
+        # Rank EVERY in-category fund: all of them must be suggested — the
+        # top-4 cap applies only to unranked concentration fill.
+        parse_nysaves_csv(_csv_file(
+            "Account Number,Account Name,Portfolio Name,Units,Unit Price,Current Value\n"
+            "NYS-9,Kid,Moderate Growth Portfolio,50,20.00,1000.00\n"
+        ), self.user, "n.csv")
+        rs = RuleSet.objects.get(name="Example 529 Education Glide Path")
+        pf = Portfolio.objects.create(user=self.user, name="edu-rank5", account_type="education",
+                                      ruleset=rs, year_born=_year_born_for(5), enrollment_age=18)
+        PortfolioItem.objects.create(portfolio=pf, account_number="NYS-9", symbol="moderate-growth")
+
+        # Discover a real buy category at this glide-path band, then rank all
+        # of its funds (>4 needed to exercise the cap).
+        rb = calculate_rebalance_recommendations(pf, tolerance=2.0)
+        rec = next(r for r in rb["recommendations"] if r["action"] == "Buy" and r["funds"])
+        comps = list(VirtualFundComposition.objects.filter(
+            asset_category__name=rec["category"],
+            asset_category__asset_class__name=rec["asset_class"],
+            percentage__gt=0,
+            virtual_fund__provider__slug="nysaves", virtual_fund__is_active=True))
+        self.assertGreater(len(comps), 4, "need >4 in-category funds to exercise the cap")
+        for rank, comp in enumerate(comps, start=1):
+            comp.preference = min(rank, 10)
+            comp.save()
+
+        rb2 = calculate_rebalance_recommendations(pf, tolerance=2.0)
+        rec2 = next(r for r in rb2["recommendations"]
+                    if r["action"] == "Buy" and r["category"] == rec["category"]
+                    and r["asset_class"] == rec["asset_class"])
+        self.assertEqual(len(rec2["funds"]), len(comps))  # no ranked fund was capped away
+
     def test_other_and_untagged_sells_combine_to_fund_buy(self):
         # Regression for the buy-greater-than-sell bug: an uncategorized ("Other")
         # holding alone can't fund the deficit; the within-tolerance overweight

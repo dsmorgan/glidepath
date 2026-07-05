@@ -1,6 +1,7 @@
 from datetime import datetime
 from decimal import Decimal
 import uuid
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.contrib.auth.hashers import make_password
 
@@ -216,6 +217,15 @@ class VirtualFundComposition(models.Model):
     )
     asset_category = models.ForeignKey(AssetCategory, on_delete=models.CASCADE)
     percentage = models.DecimalField(max_digits=5, decimal_places=2)  # e.g. 36.00
+    preference = models.IntegerField(
+        null=True, blank=True,
+        validators=[MinValueValidator(1), MaxValueValidator(10)],
+        help_text=(
+            "Recommendation rank for this fund within this category "
+            "(1-10, lower = preferred). Unranked funds fall back to "
+            "composition-percentage order."
+        ),
+    )
 
     class Meta:
         unique_together = ("virtual_fund", "asset_category")
