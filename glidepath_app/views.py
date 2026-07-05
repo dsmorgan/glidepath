@@ -1117,6 +1117,8 @@ def history_view(request):
 
     context = {
         'error': error,
+        'upload_level': request.session.pop('history_upload_level', None),
+        'upload_message': request.session.pop('history_upload_message', None),
         'year_groups': year_groups,
         'known_accounts': known_accounts,
         'known_symbols': known_symbols,
@@ -1125,6 +1127,85 @@ def history_view(request):
         'current_year': datetime.now().year,
     }
     return render(request, 'glidepath_app/history.html', context)
+
+
+def history_csv_template(request):
+    """Serve a downloadable starter CSV for history batch uploads."""
+    content = (
+        "Year,Type,Account Number,Symbol,Label,Amount\n"
+        "2023,value,224191631,,,150000.00\n"
+        "2023,value,,VTI,,25000.00\n"
+        "2023,contribution,224191631,,Annual contribution,6500\n"
+        "2024,withdrawal,NYS-001,,Fall 2024 semester,15000\n"
+    )
+    response = HttpResponse(content, content_type="text/csv")
+    response["Content-Disposition"] = 'attachment; filename="history-template.csv"'
+    return response
+
+
+def benchmark_csv_template(request):
+    """Serve a downloadable starter CSV for benchmark value uploads."""
+    content = (
+        "Benchmark,Year,Value\n"
+        "S&P 500,2024,5881.63\n"
+        "S&P 500,2025,6845.50\n"
+    )
+    response = HttpResponse(content, content_type="text/csv")
+    response["Content-Disposition"] = 'attachment; filename="benchmark-values-template.csv"'
+    return response
+
+
+@require_POST
+def history_csv_upload(request):
+    """Batch-import year-end values and cash flows for the acting user."""
+    from .history_service import import_history_csv
+
+    current_user, _is_admin = _acting_user(request)
+    if current_user is None:
+        return redirect('login')
+    upload = request.FILES.get('file')
+    if upload is None:
+        request.session['history_upload_level'] = 'error'
+        request.session['history_upload_message'] = 'Choose a CSV file to upload.'
+        return redirect('history')
+    try:
+        result = import_history_csv(upload, current_user)
+        request.session['history_upload_level'] = 'success'
+        request.session['history_upload_message'] = (
+            f"History import: {result['created']} added, {result['updated']} updated, "
+            f"{result['skipped']} duplicate flow row(s) skipped."
+        )
+    except ValueError as exc:
+        request.session['history_upload_level'] = 'error'
+        request.session['history_upload_message'] = str(exc)
+    return redirect('history')
+
+
+@require_POST
+def benchmark_csv_upload(request):
+    """Batch-import benchmark year-end closes (admin only; shared data)."""
+    from .history_service import import_benchmark_csv
+
+    current_user, is_admin = _acting_user(request)
+    if current_user is None:
+        return redirect('login')
+    if not is_admin:
+        return HttpResponse(status=403)
+    upload = request.FILES.get('file')
+    if upload is None:
+        request.session['history_upload_level'] = 'error'
+        request.session['history_upload_message'] = 'Choose a CSV file to upload.'
+        return redirect('history')
+    try:
+        result = import_benchmark_csv(upload)
+        request.session['history_upload_level'] = 'success'
+        request.session['history_upload_message'] = (
+            f"Benchmark import: {result['created']} added, {result['updated']} updated."
+        )
+    except ValueError as exc:
+        request.session['history_upload_level'] = 'error'
+        request.session['history_upload_message'] = str(exc)
+    return redirect('history')
 
 
 def education_dashboard(request, portfolio_id):

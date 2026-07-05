@@ -18,6 +18,11 @@
         {% if error %}
         <div class="mt-3 bg-red-50 border-l-4 border-red-400 p-3 text-sm text-red-700">{{ error }}</div>
         {% endif %}
+        {% if upload_message %}
+        <div class="mt-3 p-3 text-sm rounded {% if upload_level == 'success' %}bg-green-50 text-green-800{% else %}bg-red-50 text-red-700{% endif %}">
+            {{ upload_message }}
+        </div>
+        {% endif %}
     </div>
 
     <!-- Entry forms -->
@@ -94,6 +99,23 @@
                 <button type="submit" class="px-4 py-2 bg-indigo-600 text-white text-sm font-medium rounded hover:bg-indigo-700">Add entry</button>
             </form>
         </div>
+    </div>
+
+    <!-- Batch import -->
+    <div class="bg-white shadow rounded-lg p-6">
+        <h2 class="text-lg font-semibold text-gray-900 mb-1">Import from CSV</h2>
+        <p class="text-sm text-gray-500 mb-4">
+            Backfill in bulk: <a href="{% url 'history_csv_template' %}" class="text-indigo-600 underline">download the template</a>
+            (Year, Type, Account Number, Symbol, Label, Amount; Type is
+            <code>value</code>, <code>contribution</code>, or <code>withdrawal</code>).
+            Re-uploading is safe — values update in place and duplicate flow rows are skipped.
+            Nothing is imported if any row has an error.
+        </p>
+        <form method="post" action="{% url 'history_csv_upload' %}" enctype="multipart/form-data" class="flex items-center gap-3">
+            {% csrf_token %}
+            <input type="file" name="file" accept=".csv" required class="text-sm border border-gray-300 rounded-md p-2">
+            <button type="submit" class="px-4 py-2 bg-indigo-600 text-white text-sm font-medium rounded hover:bg-indigo-700">Upload history CSV</button>
+        </form>
     </div>
 
     <datalist id="known-accounts">{% for a in known_accounts %}<option value="{{ a }}">{% endfor %}</datalist>
@@ -291,6 +313,15 @@
                        class="w-28 border border-gray-300 rounded-md px-3 py-2 text-sm">
             </div>
             <button type="submit" class="px-4 py-2 bg-indigo-600 text-white text-sm font-medium rounded hover:bg-indigo-700">Add benchmark</button>
+        </form>
+
+        <form method="post" action="{% url 'benchmark_csv_upload' %}" enctype="multipart/form-data"
+              class="mt-4 flex items-center gap-3 border-t border-gray-200 pt-4">
+            {% csrf_token %}
+            <input type="file" name="file" accept=".csv" required class="text-sm border border-gray-300 rounded-md p-2">
+            <button type="submit" class="px-4 py-2 bg-gray-700 text-white text-sm font-medium rounded hover:bg-gray-800">Upload benchmark CSV</button>
+            <a href="{% url 'benchmark_csv_template' %}" class="text-indigo-600 underline text-sm">template</a>
+            <span class="text-xs text-gray-500">Benchmark, Year, Value — creates new benchmarks, replaces fetched estimates.</span>
         </form>
         {% endif %}
     </div>
