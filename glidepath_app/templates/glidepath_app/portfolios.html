@@ -653,6 +653,62 @@
         {% endif %}
     </div>
     {% endif %}
+
+    <!-- History vs benchmark -->
+    {% if history_data.available %}
+    <div class="bg-white shadow-lg rounded-lg p-8 mt-8">
+        <div class="flex items-center justify-between flex-wrap gap-3 mb-1">
+            <h3 class="text-2xl font-bold text-gray-900">History</h3>
+            {% if history_data.benchmarks|length > 1 %}
+            <select id="benchmark-select" class="border border-gray-300 rounded-md px-3 py-2 text-sm">
+                {% for b in history_data.benchmarks %}
+                <option value="{{ b.id }}" {% if history_data.benchmark and b.id == history_data.benchmark.id %}selected{% endif %}>{{ b.name }}</option>
+                {% endfor %}
+            </select>
+            {% endif %}
+        </div>
+        <p class="text-sm text-gray-500 mb-4">
+            Year-end (Dec 31) values{% if history_data.benchmark %} vs a flow-adjusted
+            <strong>{{ history_data.benchmark.name }}</strong> position: it starts at your first
+            tracked value and receives the same contributions and withdrawals, growing at the
+            index's return{% endif %}. Maintained on the <a href="{% url 'history' %}" class="underline">History</a> page.
+        </p>
+        <canvas id="historyChart" height="90"></canvas>
+
+        <div class="overflow-x-auto mt-6">
+            <table class="min-w-full divide-y divide-gray-200 border text-sm">
+                <thead class="bg-gray-50">
+                    <tr>
+                        <th class="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Year</th>
+                        <th class="px-4 py-2 text-right text-xs font-medium text-gray-500 uppercase">Portfolio (Dec 31)</th>
+                        <th class="px-4 py-2 text-right text-xs font-medium text-gray-500 uppercase">Contributions</th>
+                        <th class="px-4 py-2 text-right text-xs font-medium text-gray-500 uppercase">Withdrawals</th>
+                        {% if history_data.benchmark %}<th class="px-4 py-2 text-right text-xs font-medium text-gray-500 uppercase">{{ history_data.benchmark.name }} (flow-adj.)</th>{% endif %}
+                    </tr>
+                </thead>
+                <tbody class="bg-white divide-y divide-gray-200">
+                    {% for row in history_data.rows %}
+                    <tr>
+                        <td class="px-4 py-2 text-gray-900">{{ row.year }}{% if row.is_live %} <span class="text-xs text-indigo-500">(today)</span>{% endif %}</td>
+                        <td class="px-4 py-2 text-right font-mono text-gray-900">{% if row.value is not None %}${{ row.value|floatformat:2 }}{% else %}&mdash;{% endif %}</td>
+                        <td class="px-4 py-2 text-right font-mono {% if row.contributions %}text-green-700{% else %}text-gray-400{% endif %}">{% if row.contributions %}${{ row.contributions|floatformat:2 }}{% else %}&mdash;{% endif %}</td>
+                        <td class="px-4 py-2 text-right font-mono {% if row.withdrawals %}text-red-700{% else %}text-gray-400{% endif %}">{% if row.withdrawals %}${{ row.withdrawals|floatformat:2 }}{% else %}&mdash;{% endif %}</td>
+                        {% if history_data.benchmark %}<td class="px-4 py-2 text-right font-mono text-gray-600">{% if row.benchmark is not None %}${{ row.benchmark|floatformat:2 }}{% else %}&mdash;{% endif %}</td>{% endif %}
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+    {% elif selected_portfolio %}
+    <div class="bg-white shadow-lg rounded-lg p-8 mt-8">
+        <h3 class="text-2xl font-bold text-gray-900 mb-1">History</h3>
+        <p class="text-sm text-gray-500">
+            No year-end history recorded for this portfolio's accounts yet. Backfill Dec-31 values on the
+            <a href="{% url 'history' %}" class="underline">History</a> page to compare against benchmarks.
+        </p>
+    </div>
+    {% endif %}
     {% endif %}
 
     <div class="mt-8">
@@ -677,7 +733,57 @@ document.addEventListener('DOMContentLoaded', function() {
             window.location.href = url.toString();
         });
     }
+
+    // Benchmark selector: reload with the chosen benchmark for the history section.
+    const benchmarkSelect = document.getElementById('benchmark-select');
+    if (benchmarkSelect) {
+        benchmarkSelect.addEventListener('change', function() {
+            const url = new URL(window.location.href);
+            url.searchParams.set('benchmark', this.value);
+            window.location.href = url.toString();
+        });
+    }
 });
 </script>
+
+{% if history_data.available %}
+{{ history_data.chart_payload|json_script:"history-chart-data" }}
+<script>
+(function () {
+    const data = JSON.parse(document.getElementById('history-chart-data').textContent);
+    const ctx = document.getElementById('historyChart');
+    if (!ctx || !data.years.length) return;
+    const datasets = [{
+        label: 'Portfolio (Dec 31)',
+        data: data.values,
+        borderColor: '#4f46e5',
+        backgroundColor: 'rgba(79, 70, 229, 0.08)',
+        fill: true,
+        tension: 0.15,
+        spanGaps: true,
+    }];
+    if (data.benchmark_name) {
+        datasets.push({
+            label: data.benchmark_name + ' (flow-adjusted)',
+            data: data.benchmark_values,
+            borderColor: '#6b7280',
+            borderDash: [6, 4],
+            fill: false,
+            tension: 0.15,
+            spanGaps: true,
+        });
+    }
+    new Chart(ctx, {
+        type: 'line',
+        data: { labels: data.years, datasets: datasets },
+        options: {
+            responsive: true,
+            scales: { y: { ticks: { callback: v => '$' + Number(v).toLocaleString() } } },
+            plugins: { legend: { display: true, position: 'bottom' } }
+        }
+    });
+})();
+</script>
+{% endif %}
 
 {% endblock %}

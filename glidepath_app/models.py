@@ -539,6 +539,107 @@ class PortfolioItem(models.Model):
         return f"{self.portfolio.name} - {self.account_number} - {self.symbol}"
 
 
+class HistoricalValue(models.Model):
+    """A year-end (Dec 31) value for an account OR an individual fund/symbol.
+
+    Exactly one of account_number/symbol is set. Backfills history from before
+    the app tracked uploads; one value per (user, year, account-or-symbol).
+    When a portfolio-year is summed, an account-level entry wins over
+    symbol-level entries for holdings in that account.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="historical_values")
+    year = models.IntegerField(help_text="Value as of Dec 31 of this year.")
+    account_number = models.CharField(max_length=50, blank=True, default="")
+    symbol = models.CharField(max_length=50, blank=True, default="")
+    value = models.DecimalField(max_digits=14, decimal_places=2)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-year", "account_number", "symbol"]
+        constraints = [
+            models.CheckConstraint(
+                name="historicalvalue_account_xor_symbol",
+                check=(
+                    (models.Q(account_number="") & ~models.Q(symbol=""))
+                    | (~models.Q(account_number="") & models.Q(symbol=""))
+                ),
+            ),
+            models.UniqueConstraint(
+                fields=["user", "year", "account_number", "symbol"],
+                name="historicalvalue_unique_entry",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        target = self.account_number or self.symbol
+        return f"{self.user.username} {self.year} {target}: {self.value}"
+
+
+FLOW_TYPE_CHOICES = [
+    ("contribution", "Contribution"),
+    ("withdrawal", "Withdrawal"),
+]
+
+
+class HistoricalCashFlow(models.Model):
+    """A contribution or withdrawal line item for a year.
+
+    Entered at whatever granularity is convenient (per account for the year,
+    per semester, per special contribution); the UI shows per-year totals.
+    account_number is optional — rows with one are attributed to portfolios
+    containing that account, unattributed rows only appear in user-level totals.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="historical_cash_flows")
+    year = models.IntegerField()
+    flow_type = models.CharField(max_length=20, choices=FLOW_TYPE_CHOICES)
+    account_number = models.CharField(max_length=50, blank=True, default="")
+    label = models.CharField(max_length=200, blank=True, default="",
+                             help_text='E.g. "Fall 2025 semester" or "Grandma\'s gift".')
+    amount = models.DecimalField(max_digits=14, decimal_places=2)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-year", "flow_type", "account_number", "created_at"]
+
+    def __str__(self) -> str:
+        return f"{self.user.username} {self.year} {self.flow_type}: {self.amount}"
+
+
+class Benchmark(models.Model):
+    """A reference index (e.g. S&P 500) tracked as one closing value per year."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    name = models.CharField(max_length=100, unique=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["name"]
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class BenchmarkValue(models.Model):
+    """Dec 31 closing value of a benchmark for a year."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    benchmark = models.ForeignKey(Benchmark, on_delete=models.CASCADE, related_name="values")
+    year = models.IntegerField()
+    value = models.DecimalField(max_digits=14, decimal_places=4)
+
+    class Meta:
+        unique_together = ("benchmark", "year")
+        ordering = ["benchmark", "year"]
+
+    def __str__(self) -> str:
+        return f"{self.benchmark.name} {self.year}: {self.value}"
+
+
 class AssumptionUpload(models.Model):
     """Stores metadata about uploaded market assumption XLSX files."""
 

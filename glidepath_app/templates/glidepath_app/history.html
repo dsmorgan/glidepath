@@ -1,0 +1,262 @@
+{% extends 'glidepath_app/base.html' %}
+{% load humanize %}
+{% block title %}Glidepath - History{% endblock %}
+{% block content %}
+<div class="space-y-6">
+
+    <div class="bg-white shadow rounded-lg p-6">
+        <h1 class="text-3xl font-bold text-gray-900">History</h1>
+        <p class="text-sm text-gray-500 mt-1">
+            Year-end values, contributions, and withdrawals for <strong>{{ history_user.username }}</strong>.
+            Every value represents <strong>Dec 31</strong> of its year. Enter one value per
+            <em>account</em> (preferred) or per <em>fund/symbol</em> — an account-level value
+            overrides fund-level entries for holdings in that account.
+            Use fund/symbol entries <strong>only</strong> for holdings not covered by an account
+            entry that year: a symbol entry is one user-wide total and is counted once, so mixing
+            it with an account entry that already includes the same fund double-counts it.
+        </p>
+        {% if error %}
+        <div class="mt-3 bg-red-50 border-l-4 border-red-400 p-3 text-sm text-red-700">{{ error }}</div>
+        {% endif %}
+    </div>
+
+    <!-- Entry forms -->
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <!-- Add year-end value -->
+        <div class="bg-white shadow rounded-lg p-6">
+            <h2 class="text-lg font-semibold text-gray-900 mb-3">Add year-end value</h2>
+            <form method="post" class="space-y-3">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="add_value">
+                <div class="grid grid-cols-2 gap-3">
+                    <div>
+                        <label class="block text-xs font-medium text-gray-600 mb-1">Year</label>
+                        <input type="number" name="year" required min="1900" max="2100" value="{{ current_year|add:"-1" }}"
+                               class="w-full border border-gray-300 rounded-md px-3 py-2 text-sm">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-medium text-gray-600 mb-1">Value ($, Dec 31)</label>
+                        <input type="text" name="value" required placeholder="123456.78"
+                               class="w-full border border-gray-300 rounded-md px-3 py-2 text-sm">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-medium text-gray-600 mb-1">Account number</label>
+                        <input type="text" name="account_number" list="known-accounts" placeholder="whole account…"
+                               class="w-full border border-gray-300 rounded-md px-3 py-2 text-sm">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-medium text-gray-600 mb-1">&hellip;or fund / symbol</label>
+                        <input type="text" name="symbol" list="known-symbols" placeholder="…or one fund"
+                               class="w-full border border-gray-300 rounded-md px-3 py-2 text-sm">
+                    </div>
+                </div>
+                <p class="text-xs text-gray-500">Fill exactly one of account / symbol. Re-adding the same year+target updates the value.</p>
+                <button type="submit" class="px-4 py-2 bg-indigo-600 text-white text-sm font-medium rounded hover:bg-indigo-700">Add value</button>
+            </form>
+        </div>
+
+        <!-- Add contribution / withdrawal -->
+        <div class="bg-white shadow rounded-lg p-6">
+            <h2 class="text-lg font-semibold text-gray-900 mb-3">Add contribution / withdrawal</h2>
+            <form method="post" class="space-y-3">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="add_flow">
+                <div class="grid grid-cols-2 gap-3">
+                    <div>
+                        <label class="block text-xs font-medium text-gray-600 mb-1">Year</label>
+                        <input type="number" name="year" required min="1900" max="2100" value="{{ current_year|add:"-1" }}"
+                               class="w-full border border-gray-300 rounded-md px-3 py-2 text-sm">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-medium text-gray-600 mb-1">Type</label>
+                        <select name="flow_type" class="w-full border border-gray-300 rounded-md px-3 py-2 text-sm">
+                            <option value="contribution">Contribution</option>
+                            <option value="withdrawal">Withdrawal</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-xs font-medium text-gray-600 mb-1">Amount ($)</label>
+                        <input type="text" name="amount" required placeholder="5000"
+                               class="w-full border border-gray-300 rounded-md px-3 py-2 text-sm">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-medium text-gray-600 mb-1">Account (optional)</label>
+                        <input type="text" name="account_number" list="known-accounts"
+                               class="w-full border border-gray-300 rounded-md px-3 py-2 text-sm">
+                    </div>
+                    <div class="col-span-2">
+                        <label class="block text-xs font-medium text-gray-600 mb-1">Label (optional)</label>
+                        <input type="text" name="label" placeholder='e.g. "Fall 2025 semester"'
+                               class="w-full border border-gray-300 rounded-md px-3 py-2 text-sm">
+                    </div>
+                </div>
+                <p class="text-xs text-gray-500">Enter as many rows per year as you like — per account, per semester, per gift. Totals are summarized per year. Rows with an account count toward that portfolio's benchmark comparison.</p>
+                <button type="submit" class="px-4 py-2 bg-indigo-600 text-white text-sm font-medium rounded hover:bg-indigo-700">Add entry</button>
+            </form>
+        </div>
+    </div>
+
+    <datalist id="known-accounts">{% for a in known_accounts %}<option value="{{ a }}">{% endfor %}</datalist>
+    <datalist id="known-symbols">{% for s in known_symbols %}<option value="{{ s }}">{% endfor %}</datalist>
+
+    <!-- Per-year history -->
+    {% for group in year_groups %}
+    <div class="bg-white shadow rounded-lg p-6">
+        <div class="flex items-baseline justify-between flex-wrap gap-2 mb-3">
+            <h2 class="text-xl font-semibold text-gray-900">{{ group.year }}</h2>
+            <div class="text-sm text-gray-600 space-x-4">
+                {% if group.value_total %}<span>Year-end total: <strong class="text-gray-900">${{ group.value_total|floatformat:2|intcomma }}</strong></span>{% endif %}
+                <span class="text-green-700">Contributions: <strong>${{ group.contributions|floatformat:2|intcomma }}</strong></span>
+                <span class="text-red-700">Withdrawals: <strong>${{ group.withdrawals|floatformat:2|intcomma }}</strong></span>
+            </div>
+        </div>
+
+        {% if group.values %}
+        <table class="min-w-full divide-y divide-gray-200 border mb-4">
+            <thead class="bg-gray-50">
+                <tr>
+                    <th class="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Account / Fund</th>
+                    <th class="px-4 py-2 text-right text-xs font-medium text-gray-500 uppercase">Dec 31 Value</th>
+                    <th class="px-4 py-2"></th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-gray-200">
+                {% for v in group.values %}
+                <tr>
+                    <td class="px-4 py-2 text-sm text-gray-900 font-mono">
+                        {% if v.account_number %}{{ v.account_number }} <span class="text-xs text-gray-400 font-sans">account</span>
+                        {% else %}{{ v.symbol }} <span class="text-xs text-gray-400 font-sans">fund</span>{% endif %}
+                    </td>
+                    <td class="px-4 py-2 text-sm text-gray-900 text-right font-mono">${{ v.value|floatformat:2|intcomma }}</td>
+                    <td class="px-4 py-2 text-right">
+                        <form method="post" class="inline" onsubmit="return confirm('Delete this value?');">
+                            {% csrf_token %}
+                            <input type="hidden" name="action" value="delete_value">
+                            <input type="hidden" name="entry_id" value="{{ v.id }}">
+                            <button type="submit" class="text-red-600 hover:text-red-900 text-sm">Delete</button>
+                        </form>
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        {% endif %}
+
+        {% if group.flows %}
+        <table class="min-w-full divide-y divide-gray-200 border">
+            <thead class="bg-gray-50">
+                <tr>
+                    <th class="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Type</th>
+                    <th class="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Account</th>
+                    <th class="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Label</th>
+                    <th class="px-4 py-2 text-right text-xs font-medium text-gray-500 uppercase">Amount</th>
+                    <th class="px-4 py-2"></th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-gray-200">
+                {% for f in group.flows %}
+                <tr>
+                    <td class="px-4 py-2 text-sm {% if f.flow_type == 'contribution' %}text-green-700{% else %}text-red-700{% endif %}">{{ f.get_flow_type_display }}</td>
+                    <td class="px-4 py-2 text-sm text-gray-900 font-mono">{{ f.account_number|default:"—" }}</td>
+                    <td class="px-4 py-2 text-sm text-gray-600">{{ f.label|default:"—" }}</td>
+                    <td class="px-4 py-2 text-sm text-gray-900 text-right font-mono">${{ f.amount|floatformat:2|intcomma }}</td>
+                    <td class="px-4 py-2 text-right">
+                        <form method="post" class="inline" onsubmit="return confirm('Delete this entry?');">
+                            {% csrf_token %}
+                            <input type="hidden" name="action" value="delete_flow">
+                            <input type="hidden" name="entry_id" value="{{ f.id }}">
+                            <button type="submit" class="text-red-600 hover:text-red-900 text-sm">Delete</button>
+                        </form>
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        {% endif %}
+    </div>
+    {% empty %}
+    <div class="bg-white shadow rounded-lg p-6 text-gray-500">
+        No history yet. Add year-end values above — start with the accounts in your portfolios.
+    </div>
+    {% endfor %}
+
+    <!-- Benchmarks (shared reference series; admin-edited) -->
+    <div class="bg-white shadow rounded-lg p-6">
+        <h2 class="text-xl font-semibold text-gray-900 mb-1">Benchmarks</h2>
+        <p class="text-sm text-gray-500 mb-4">
+            Reference indexes (Dec 31 closes) used for portfolio comparisons. Shared across all users{% if not is_admin %}; maintained by administrators{% endif %}.
+        </p>
+
+        {% for benchmark in benchmarks %}
+        <details class="mb-3" {% if forloop.first %}open{% endif %}>
+            <summary class="text-sm font-medium text-indigo-600 cursor-pointer select-none">
+                {{ benchmark.name }} ({{ benchmark.values.count }} year{{ benchmark.values.count|pluralize }})
+            </summary>
+            <div class="overflow-x-auto mt-2">
+                <table class="min-w-full divide-y divide-gray-200 border text-sm">
+                    <thead class="bg-gray-50">
+                        <tr>
+                            <th class="px-3 py-1.5 text-left text-xs font-medium text-gray-500 uppercase">Year</th>
+                            <th class="px-3 py-1.5 text-right text-xs font-medium text-gray-500 uppercase">Dec 31 Close</th>
+                            {% if is_admin %}<th class="px-3 py-1.5"></th>{% endif %}
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-gray-200">
+                        {% for bv in benchmark.values.all %}
+                        <tr>
+                            <td class="px-3 py-1.5 text-gray-900">{{ bv.year }}</td>
+                            <td class="px-3 py-1.5 text-gray-900 text-right font-mono">{{ bv.value|floatformat:2|intcomma }}</td>
+                            {% if is_admin %}
+                            <td class="px-3 py-1.5 text-right">
+                                <form method="post" class="inline" onsubmit="return confirm('Delete {{ benchmark.name }} {{ bv.year }}?');">
+                                    {% csrf_token %}
+                                    <input type="hidden" name="action" value="delete_benchmark_value">
+                                    <input type="hidden" name="entry_id" value="{{ bv.id }}">
+                                    <button type="submit" class="text-red-600 hover:text-red-900 text-xs">Delete</button>
+                                </form>
+                            </td>
+                            {% endif %}
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% if is_admin %}
+            <form method="post" class="mt-2 flex items-end gap-2">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="set_benchmark_value">
+                <input type="hidden" name="benchmark_id" value="{{ benchmark.id }}">
+                <div>
+                    <label class="block text-xs font-medium text-gray-600 mb-1">Year</label>
+                    <input type="number" name="year" required min="1900" max="2100" value="{{ current_year|add:"-1" }}"
+                           class="w-28 border border-gray-300 rounded-md px-2 py-1.5 text-sm">
+                </div>
+                <div>
+                    <label class="block text-xs font-medium text-gray-600 mb-1">Dec 31 close</label>
+                    <input type="text" name="value" required placeholder="6845.50"
+                           class="w-36 border border-gray-300 rounded-md px-2 py-1.5 text-sm">
+                </div>
+                <button type="submit" class="px-3 py-1.5 bg-gray-700 text-white text-sm rounded hover:bg-gray-800">Set value</button>
+            </form>
+            {% endif %}
+        </details>
+        {% empty %}
+        <p class="text-gray-500 text-sm">No benchmarks defined.</p>
+        {% endfor %}
+
+        {% if is_admin %}
+        <form method="post" class="mt-4 flex items-end gap-2 border-t border-gray-200 pt-4">
+            {% csrf_token %}
+            <input type="hidden" name="action" value="add_benchmark">
+            <div>
+                <label class="block text-xs font-medium text-gray-600 mb-1">New benchmark name</label>
+                <input type="text" name="name" required placeholder="e.g. NASDAQ Composite"
+                       class="w-64 border border-gray-300 rounded-md px-3 py-2 text-sm">
+            </div>
+            <button type="submit" class="px-4 py-2 bg-indigo-600 text-white text-sm font-medium rounded hover:bg-indigo-700">Add benchmark</button>
+        </form>
+        {% endif %}
+    </div>
+
+</div>
+{% endblock %}
