@@ -1467,6 +1467,8 @@ class HistoryTests(TestCase):
         from .models import HistoricalValue
         upload = AccountUpload.objects.create(user=self.user, file_datetime="x",
                                               upload_type="fidelity", filename="f.csv", entry_count=2)
+        # Place the upload inside the 2025 window (auto_now_add needs an update()).
+        AccountUpload.objects.filter(id=upload.id).update(upload_datetime=datetime(2025, 12, 30))
         AccountPosition.objects.create(upload=upload, account_number="A1", symbol="VTI",
                                        description="", quantity="10", current_value="$1,500.00")
         AccountPosition.objects.create(upload=upload, account_number="A1", symbol="BND",
@@ -1480,3 +1482,54 @@ class HistoryTests(TestCase):
         # Re-run: skips, no duplicates or overwrites.
         call_command("capture_year_end_values", "--year", "2025", "--username", "h")
         self.assertEqual(HistoricalValue.objects.filter(user=self.user, year=2025).count(), 2)
+
+    def test_capture_command_skips_accounts_with_no_upload_in_year(self):
+        # A closed account whose newest upload predates the target year must NOT
+        # be snapshotted from that stale upload (the value would stick forever).
+        from django.core.management import call_command
+        from .models import HistoricalValue
+        upload = AccountUpload.objects.create(user=self.user, file_datetime="x",
+                                              upload_type="fidelity", filename="old.csv", entry_count=1)
+        AccountUpload.objects.filter(id=upload.id).update(upload_datetime=datetime(2023, 6, 1))
+        AccountPosition.objects.create(upload=upload, account_number="CLOSED-1", symbol="VTI",
+                                       description="", quantity="10", current_value="9999")
+        call_command("capture_year_end_values", "--year", "2025", "--username", "h")
+        self.assertFalse(HistoricalValue.objects.filter(
+            user=self.user, year=2025, account_number="CLOSED-1").exists())
+
+    def test_malformed_benchmark_param_does_not_crash_portfolios_page(self):
+        from .models import HistoricalValue
+        pf = self._portfolio([("A1", "VTI")])
+        HistoricalValue.objects.create(user=self.user, year=2020, account_number="A1",
+                                       value=Decimal("1000"))
+        self._login()
+        resp = self.client.get(reverse("portfolios"),
+                               {"portfolio": str(pf.id), "benchmark": "not-a-uuid"})
+        self.assertEqual(resp.status_code, 200)  # falls back to the default benchmark
+
+    def test_malformed_entry_id_shows_error_banner_not_500(self):
+        self._login()
+        resp = self.client.post(reverse("history"),
+                                {"action": "delete_value", "entry_id": "not-a-uuid"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, "refresh the page")
+
+    def test_benchmark_name_cannot_inject_script(self):
+        # Benchmark names are admin input rendered into the portfolios page;
+        # json_script must neutralize a </script> breakout attempt.
+        from .models import Benchmark, BenchmarkValue, HistoricalValue
+        evil = Benchmark.objects.create(name='</script><script>alert(1)</script>')
+        for year, close in [(2020, "100"), (2021, "110")]:
+            BenchmarkValue.objects.create(benchmark=evil, year=year, value=Decimal(close))
+        pf = self._portfolio([("A1", "VTI")])
+        HistoricalValue.objects.create(user=self.user, year=2020, account_number="A1",
+                                       value=Decimal("1000"))
+        self._login()
+        resp = self.client.get(reverse("portfolios"),
+                               {"portfolio": str(pf.id), "benchmark": str(evil.id)})
+        self.assertEqual(resp.status_code, 200)
+        content = resp.content.decode()
+        self.assertIn('id="history-chart-data"', content)
+        # The JSON payload must not contain a raw close-script breakout.
+        self.assertNotIn('"benchmark_name": "</script>', content)
+        self.assertIn('\\u003C/script', content)  # json_script escaping applied

@@ -747,9 +747,10 @@ document.addEventListener('DOMContentLoaded', function() {
 </script>
 
 {% if history_data.available %}
+{{ history_data.chart_payload|json_script:"history-chart-data" }}
 <script>
 (function () {
-    const data = {{ history_data.chart_json|safe }};
+    const data = JSON.parse(document.getElementById('history-chart-data').textContent);
     const ctx = document.getElementById('historyChart');
     if (!ctx || !data.years.length) return;
     const datasets = [{

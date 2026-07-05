@@ -896,23 +896,29 @@ def portfolios_view(request):
             rebalance_data = calculate_rebalance_recommendations(selected_portfolio, tolerance)
 
             # Year-end history vs a flow-adjusted benchmark (Dec-31 series).
+            from django.core.exceptions import ValidationError
             from .history_service import portfolio_history
             from .models import Benchmark
             benchmark = None
             benchmark_id = request.GET.get('benchmark')
             if benchmark_id:
-                benchmark = Benchmark.objects.filter(id=benchmark_id).first()
+                try:
+                    benchmark = Benchmark.objects.filter(id=benchmark_id).first()
+                except ValidationError:
+                    benchmark = None  # malformed UUID in the query string: fall back
             history_data = portfolio_history(
                 selected_portfolio, benchmark=benchmark,
                 current_value=analysis_data.get('total_value') if analysis_data else None,
             )
             if history_data.get('available'):
-                history_data['chart_json'] = json.dumps({
+                # Rendered via |json_script (never |safe): benchmark names are
+                # admin input and must not be able to break out of the <script>.
+                history_data['chart_payload'] = {
                     'years': history_data['years'],
                     'values': history_data['values'],
                     'benchmark_values': history_data['benchmark_values'],
                     'benchmark_name': history_data['benchmark'].name if history_data['benchmark'] else None,
-                })
+                }
     else:
         portfolios = Portfolio.objects.none()
         selected_portfolio = None
@@ -938,6 +944,7 @@ def history_view(request):
     """
     from datetime import datetime
     from decimal import Decimal, InvalidOperation
+    from django.core.exceptions import ValidationError
     from .models import (Benchmark, BenchmarkValue, HistoricalCashFlow,
                          HistoricalValue, FLOW_TYPE_CHOICES)
     from .history_service import user_cash_flow_totals
@@ -1014,6 +1021,9 @@ def history_view(request):
             else:
                 raise ValueError("Unknown action.")
             return redirect('history')
+        except ValidationError:
+            # Malformed UUID in entry_id/benchmark_id (stale or mangled form).
+            error = "That entry no longer exists — refresh the page and try again."
         except (ValueError, InvalidOperation) as exc:
             error = str(exc) or "Invalid input."
 

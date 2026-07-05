@@ -3,11 +3,18 @@
 Intended to run in early January (cron or by hand) so each year's Dec-31
 value is captured from the most recent upload. Existing entries are never
 overwritten — manual backfills win.
+
+Only uploads made during the target year (through January of the next year)
+qualify: an account whose newest upload is older than that — e.g. closed or
+transferred — is skipped with a notice instead of being snapshotted at a
+stale value that would then stick forever.
 """
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
+from django.conf import settings
 from django.core.management.base import BaseCommand
+from django.utils import timezone
 
 from glidepath_app.models import (
     AccountPosition, AccountUpload, HistoricalValue, User,
@@ -22,11 +29,23 @@ def _clean_value(raw: str) -> Decimal:
         return Decimal("0")
 
 
+def _year_window(year: int):
+    """[start, end) of upload datetimes considered representative of the
+    year's Dec-31 value: the year itself plus January of the next year."""
+    start = datetime(year, 1, 1)
+    end = datetime(year + 1, 2, 1)
+    if settings.USE_TZ:
+        start = timezone.make_aware(start)
+        end = timezone.make_aware(end)
+    return start, end
+
+
 class Command(BaseCommand):
     help = (
-        "Capture each account's value (from its latest upload) as the "
-        "year-end HistoricalValue. Skips accounts that already have an "
-        "entry for the year."
+        "Capture each account's value (from its latest upload within the "
+        "target year, through January of the next year) as the year-end "
+        "HistoricalValue. Skips accounts that already have an entry for the "
+        "year, and accounts with no upload in that window."
     )
 
     def add_arguments(self, parser):
@@ -41,11 +60,12 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         year = options["year"] or (datetime.now().year - 1)
+        window_start, window_end = _year_window(year)
         users = User.objects.filter(disabled=False)
         if options["username"]:
             users = users.filter(username=options["username"])
 
-        created = skipped = 0
+        created = skipped = stale = 0
         for user in users:
             account_numbers = (
                 AccountPosition.objects.filter(upload__user=user)
@@ -59,10 +79,19 @@ class Command(BaseCommand):
                     continue
                 latest_upload = (
                     AccountUpload.objects.filter(
-                        user=user, positions__account_number=account_number
+                        user=user,
+                        positions__account_number=account_number,
+                        upload_datetime__gte=window_start,
+                        upload_datetime__lt=window_end,
                     ).order_by("-upload_datetime").first()
                 )
                 if latest_upload is None:
+                    stale += 1
+                    self.stdout.write(
+                        f"  {user.username} {account_number}: no upload in "
+                        f"{year} window — skipped (closed account or backfill "
+                        f"needed manually)."
+                    )
                     continue
                 total = sum(
                     (_clean_value(p.current_value) for p in
@@ -83,5 +112,5 @@ class Command(BaseCommand):
 
         self.stdout.write(self.style.SUCCESS(
             f"Captured {created} account value(s) for {year}; "
-            f"{skipped} already existed."
+            f"{skipped} already existed; {stale} had no upload in the window."
         ))
