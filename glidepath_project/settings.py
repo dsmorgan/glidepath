@@ -25,6 +25,11 @@ MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
+    # Validates the {% csrf_token %} every POST form already renders. The
+    # token-authenticated bookmarklet endpoint stays @csrf_exempt. Same-origin
+    # POSTs behind the HTTPS proxy pass Django's Origin check because
+    # SECURE_PROXY_SSL_HEADER (above) makes request.scheme match the Origin.
+    'django.middleware.csrf.CsrfViewMiddleware',
     'glidepath_app.middleware.AuthenticationMiddleware',
 ]
 
