@@ -1008,16 +1008,62 @@ def history_view(request):
                 name = (request.POST.get('name') or '').strip()
                 if not name:
                     raise ValueError("Benchmark name is required.")
-                Benchmark.objects.get_or_create(name=name)
+                Benchmark.objects.get_or_create(
+                    name=name,
+                    defaults={'lookup_ticker': (request.POST.get('lookup_ticker') or '').strip()},
+                )
+            elif action == 'set_benchmark_ticker':
+                if not is_admin:
+                    return HttpResponse(status=403)
+                benchmark = Benchmark.objects.filter(id=request.POST.get('benchmark_id')).first()
+                if benchmark is None:
+                    raise ValueError("Unknown benchmark.")
+                benchmark.lookup_ticker = (request.POST.get('lookup_ticker') or '').strip()
+                benchmark.save()
+            elif action == 'fetch_benchmark_value':
+                if not is_admin:
+                    return HttpResponse(status=403)
+                benchmark = Benchmark.objects.filter(id=request.POST.get('benchmark_id')).first()
+                if benchmark is None:
+                    raise ValueError("Unknown benchmark.")
+                if not benchmark.lookup_ticker:
+                    raise ValueError("Set a lookup ticker on this benchmark first.")
+                from .ticker_service import query_yfinance
+                result = query_yfinance(benchmark.lookup_ticker)
+                if not result.get('success'):
+                    raise ValueError(f"Lookup failed: {result.get('error', 'no data returned')}")
+                price = (result['data'].get('current_price')
+                         or result['data'].get('previous_close'))
+                if not price:
+                    raise ValueError(f"No price returned for {benchmark.lookup_ticker}.")
+                current_year = datetime.now().year
+                existing = BenchmarkValue.objects.filter(
+                    benchmark=benchmark, year=current_year).first()
+                if existing and not existing.is_provisional:
+                    raise ValueError(
+                        f"{benchmark.name} already has a final {current_year} value; "
+                        "delete it first if you want a live estimate instead."
+                    )
+                BenchmarkValue.objects.update_or_create(
+                    benchmark=benchmark, year=current_year,
+                    defaults={
+                        'value': Decimal(str(price)),
+                        'is_provisional': True,
+                        'as_of': datetime.now().date(),
+                    },
+                )
             elif action == 'set_benchmark_value':
                 if not is_admin:
                     return HttpResponse(status=403)
                 benchmark = Benchmark.objects.filter(id=request.POST.get('benchmark_id')).first()
                 if benchmark is None:
                     raise ValueError("Unknown benchmark.")
+                # A manually-entered close is the published number: it replaces
+                # any fetched estimate and clears the provisional flag.
                 BenchmarkValue.objects.update_or_create(
                     benchmark=benchmark, year=_year(),
-                    defaults={'value': _amount('value')},
+                    defaults={'value': _amount('value'),
+                              'is_provisional': False, 'as_of': None},
                 )
             elif action == 'delete_benchmark_value':
                 if not is_admin:

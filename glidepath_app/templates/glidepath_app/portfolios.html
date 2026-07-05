@@ -693,7 +693,7 @@
                         <td class="px-4 py-2 text-right font-mono text-gray-900">{% if row.value is not None %}${{ row.value|floatformat:2 }}{% else %}&mdash;{% endif %}</td>
                         <td class="px-4 py-2 text-right font-mono {% if row.contributions %}text-green-700{% else %}text-gray-400{% endif %}">{% if row.contributions %}${{ row.contributions|floatformat:2 }}{% else %}&mdash;{% endif %}</td>
                         <td class="px-4 py-2 text-right font-mono {% if row.withdrawals %}text-red-700{% else %}text-gray-400{% endif %}">{% if row.withdrawals %}${{ row.withdrawals|floatformat:2 }}{% else %}&mdash;{% endif %}</td>
-                        {% if history_data.benchmark %}<td class="px-4 py-2 text-right font-mono text-gray-600">{% if row.benchmark is not None %}${{ row.benchmark|floatformat:2 }}{% else %}&mdash;{% endif %}</td>{% endif %}
+                        {% if history_data.benchmark %}<td class="px-4 py-2 text-right font-mono text-gray-600">{% if row.benchmark is not None %}${{ row.benchmark|floatformat:2 }}{% if row.benchmark_estimated %} <span class="text-xs text-gray-400 font-sans">(est.)</span>{% endif %}{% else %}&mdash;{% endif %}</td>{% endif %}
                     </tr>
                     {% endfor %}
                 </tbody>

@@ -1505,6 +1505,95 @@ class HistoryTests(TestCase):
         self.assertEqual(rows[current_year]["value"], 1500.0)
         self.assertContains(resp, "flow-adjusted")
 
+    def test_fetch_benchmark_value_stores_provisional_current_year(self):
+        from .models import Benchmark, BenchmarkValue
+        self.bench.lookup_ticker = "^TEST"
+        self.bench.save()
+        admin = User.objects.create(username="fadmin", email="fadmin@example.com", role=0)
+        self._login(user=admin, admin=True)
+        fake = {"success": True, "data": {"current_price": 6900.25}, "warnings": []}
+        with mock.patch("glidepath_app.ticker_service.query_yfinance", return_value=fake):
+            resp = self.client.post(reverse("history"), {
+                "action": "fetch_benchmark_value", "benchmark_id": str(self.bench.id),
+            })
+        self.assertEqual(resp.status_code, 302)
+        bv = BenchmarkValue.objects.get(benchmark=self.bench, year=datetime.now().year)
+        self.assertEqual(bv.value, Decimal("6900.25"))
+        self.assertTrue(bv.is_provisional)
+        self.assertIsNotNone(bv.as_of)
+        # Re-fetch updates the same provisional row (no duplicate).
+        fake2 = {"success": True, "data": {"current_price": 7000.00}, "warnings": []}
+        with mock.patch("glidepath_app.ticker_service.query_yfinance", return_value=fake2):
+            self.client.post(reverse("history"), {
+                "action": "fetch_benchmark_value", "benchmark_id": str(self.bench.id),
+            })
+        self.assertEqual(BenchmarkValue.objects.filter(
+            benchmark=self.bench, year=datetime.now().year).count(), 1)
+
+    def test_fetch_refuses_to_clobber_final_value_and_requires_admin(self):
+        from .models import BenchmarkValue
+        self.bench.lookup_ticker = "^TEST"
+        self.bench.save()
+        # Non-admin: 403 before any lookup happens.
+        self._login()
+        resp = self.client.post(reverse("history"), {
+            "action": "fetch_benchmark_value", "benchmark_id": str(self.bench.id),
+        })
+        self.assertEqual(resp.status_code, 403)
+        # A final (non-provisional) current-year value is never overwritten.
+        year = datetime.now().year
+        BenchmarkValue.objects.create(benchmark=self.bench, year=year,
+                                      value=Decimal("5000"), is_provisional=False)
+        admin = User.objects.create(username="fadmin2", email="fadmin2@example.com", role=0)
+        self._login(user=admin, admin=True)
+        fake = {"success": True, "data": {"current_price": 9999}, "warnings": []}
+        with mock.patch("glidepath_app.ticker_service.query_yfinance", return_value=fake):
+            resp = self.client.post(reverse("history"), {
+                "action": "fetch_benchmark_value", "benchmark_id": str(self.bench.id),
+            })
+        self.assertContains(resp, "already has a final")
+        self.assertEqual(BenchmarkValue.objects.get(benchmark=self.bench, year=year).value,
+                         Decimal("5000"))
+
+    def test_manual_set_replaces_provisional_and_clears_flag(self):
+        from .models import BenchmarkValue
+        year = datetime.now().year
+        BenchmarkValue.objects.create(benchmark=self.bench, year=year,
+                                      value=Decimal("6900"), is_provisional=True,
+                                      as_of=date(2026, 7, 5))
+        admin = User.objects.create(username="fadmin3", email="fadmin3@example.com", role=0)
+        self._login(user=admin, admin=True)
+        resp = self.client.post(reverse("history"), {
+            "action": "set_benchmark_value", "benchmark_id": str(self.bench.id),
+            "year": str(year), "value": "7100.10",
+        })
+        self.assertEqual(resp.status_code, 302)
+        bv = BenchmarkValue.objects.get(benchmark=self.bench, year=year)
+        self.assertEqual(bv.value, Decimal("7100.10"))
+        self.assertFalse(bv.is_provisional)
+        self.assertIsNone(bv.as_of)
+
+    def test_provisional_year_marked_estimated_in_portfolio_history(self):
+        from .models import BenchmarkValue, HistoricalValue
+        from .history_service import portfolio_history
+        year = datetime.now().year
+        BenchmarkValue.objects.create(benchmark=self.bench, year=year,
+                                      value=Decimal("120"), is_provisional=True,
+                                      as_of=date(2026, 7, 5))
+        pf = self._portfolio([("A1", "VTI")])
+        HistoricalValue.objects.create(user=self.user, year=2020, account_number="A1",
+                                       value=Decimal("1000"))
+        history = portfolio_history(pf, benchmark=self.bench)
+        rows = {r["year"]: r for r in history["rows"]}
+        # Benchmark line reaches the current year, flagged as an estimate.
+        self.assertIsNotNone(rows[year]["benchmark"])
+        self.assertTrue(rows[year]["benchmark_estimated"])
+        self.assertFalse(rows[2022]["benchmark_estimated"])
+
+    def test_sp500_lookup_ticker_seeded(self):
+        from .models import Benchmark
+        self.assertEqual(Benchmark.objects.get(name="S&P 500").lookup_ticker, "^GSPC")
+
     def test_capture_year_end_values_command(self):
         from django.core.management import call_command
         from .models import HistoricalValue

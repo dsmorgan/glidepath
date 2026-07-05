@@ -615,6 +615,11 @@ class Benchmark(models.Model):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     name = models.CharField(max_length=100, unique=True)
+    lookup_ticker = models.CharField(
+        max_length=20, blank=True, default="",
+        help_text='Symbol for live lookups via yfinance (e.g. "^GSPC"). '
+                  "Blank disables the fetch button.",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -631,6 +636,10 @@ class BenchmarkValue(models.Model):
     benchmark = models.ForeignKey(Benchmark, on_delete=models.CASCADE, related_name="values")
     year = models.IntegerField()
     value = models.DecimalField(max_digits=14, decimal_places=4)
+    # A mid-year fetched price standing in for the year's close until the
+    # published EOY value replaces it (manual set / CSV clears the flag).
+    is_provisional = models.BooleanField(default=False)
+    as_of = models.DateField(null=True, blank=True)
 
     class Meta:
         unique_together = ("benchmark", "year")
