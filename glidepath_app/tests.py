@@ -1635,3 +1635,36 @@ class HistoryTests(TestCase):
         # The JSON payload must not contain a raw close-script breakout.
         self.assertNotIn('"benchmark_name": "</script>', content)
         self.assertIn('\\u003C/script', content)  # json_script escaping applied
+
+
+class CsrfEnforcementTests(TestCase):
+    """CsrfViewMiddleware is enabled: the {% csrf_token %} tags rendered by every
+    POST form are actually validated (they were decorative before)."""
+
+    def test_post_without_token_is_rejected(self):
+        from django.test import Client
+        client = Client(enforce_csrf_checks=True)
+        resp = client.post(reverse("login"), {"username": "x", "password": "y"})
+        self.assertEqual(resp.status_code, 403)
+
+    def test_post_with_token_passes_csrf(self):
+        from django.test import Client
+        client = Client(enforce_csrf_checks=True)
+        get_resp = client.get(reverse("login"))
+        self.assertIn("csrftoken", get_resp.cookies)
+        token = get_resp.cookies["csrftoken"].value
+        resp = client.post(reverse("login"), {
+            "username": "x", "password": "y", "csrfmiddlewaretoken": token,
+        })
+        # Past CSRF: a failed login renders the page (200), never 403.
+        self.assertNotEqual(resp.status_code, 403)
+
+    def test_bookmarklet_submit_stays_exempt(self):
+        from django.test import Client
+        client = Client(enforce_csrf_checks=True)
+        resp = client.post(reverse("nysaves_import_submit"),
+                           data='{"token": "nope"}', content_type="text/plain")
+        # Token-authenticated endpoint: bad token is a 401 *from the view's own
+        # auth*, and the JSON body proves CSRF middleware didn't reject it first.
+        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp["Content-Type"], "application/json")
