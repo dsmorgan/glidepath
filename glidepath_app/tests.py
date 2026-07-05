@@ -1505,6 +1505,85 @@ class HistoryTests(TestCase):
         self.assertEqual(rows[current_year]["value"], 1500.0)
         self.assertContains(resp, "flow-adjusted")
 
+    def test_history_csv_templates_download(self):
+        self._login()
+        resp = self.client.get(reverse("history_csv_template"))
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("Year,Type,Account Number,Symbol,Label,Amount", resp.content.decode())
+        resp = self.client.get(reverse("benchmark_csv_template"))
+        self.assertIn("Benchmark,Year,Value", resp.content.decode())
+
+    def test_history_csv_import_values_and_flows_idempotent(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from .models import HistoricalCashFlow, HistoricalValue
+        self._login()
+        csv_bytes = (
+            "Year,Type,Account Number,Symbol,Label,Amount\n"
+            "2022,value,A1,,,\"$100,000.00\"\n"
+            "2022,value,,VTI,,25000\n"
+            "2022,contribution,A1,,Annual,6000\n"
+            "2022,withdrawal,A1,,Spring semester,4000\n"
+        ).encode()
+        resp = self.client.post(reverse("history_csv_upload"),
+                                {"file": SimpleUploadedFile("h.csv", csv_bytes)})
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(HistoricalValue.objects.filter(user=self.user, year=2022).count(), 2)
+        self.assertEqual(
+            HistoricalValue.objects.get(user=self.user, year=2022, account_number="A1").value,
+            Decimal("100000.00"))
+        self.assertEqual(HistoricalCashFlow.objects.filter(user=self.user, year=2022).count(), 2)
+        # Re-upload the identical file: values update in place, flows are skipped.
+        resp = self.client.post(reverse("history_csv_upload"),
+                                {"file": SimpleUploadedFile("h.csv", csv_bytes)}, follow=True)
+        self.assertEqual(HistoricalValue.objects.filter(user=self.user, year=2022).count(), 2)
+        self.assertEqual(HistoricalCashFlow.objects.filter(user=self.user, year=2022).count(), 2)
+        self.assertContains(resp, "2 duplicate flow row(s) skipped")
+
+    def test_history_csv_import_is_all_or_nothing(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from .models import HistoricalValue
+        self._login()
+        csv_bytes = (
+            "Year,Type,Account Number,Symbol,Label,Amount\n"
+            "2022,value,A1,,,50000\n"
+            "2022,bogus,A1,,,1\n"          # bad type
+            "20xx,value,A2,,,1\n"           # bad year
+            "2022,value,A3,VTI,,1\n"        # both account and symbol
+        ).encode()
+        resp = self.client.post(reverse("history_csv_upload"),
+                                {"file": SimpleUploadedFile("h.csv", csv_bytes)}, follow=True)
+        self.assertContains(resp, "Nothing imported")
+        self.assertContains(resp, "Row 3")
+        self.assertFalse(HistoricalValue.objects.filter(user=self.user).exists())
+
+    def test_benchmark_csv_upload_admin_only_and_clears_provisional(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from .models import Benchmark, BenchmarkValue
+        self._login()  # plain user
+        csv_bytes = ("Benchmark,Year,Value\nTestIndex,2023,105.5\nNewIndex,2020,50\n").encode()
+        resp = self.client.post(reverse("benchmark_csv_upload"),
+                                {"file": SimpleUploadedFile("b.csv", csv_bytes)})
+        self.assertEqual(resp.status_code, 403)
+
+        BenchmarkValue.objects.filter(benchmark=self.bench, year=2022).update(
+            is_provisional=True, as_of=date(2026, 7, 1))
+        admin = User.objects.create(username="badmin", email="badmin@example.com", role=0)
+        self._login(user=admin, admin=True)
+        csv_bytes = (
+            "Benchmark,Year,Value\n"
+            "TestIndex,2022,101.25\n"      # overwrites the provisional estimate
+            "NewIndex,2020,50\n"            # creates a new benchmark
+        ).encode()
+        resp = self.client.post(reverse("benchmark_csv_upload"),
+                                {"file": SimpleUploadedFile("b.csv", csv_bytes)})
+        self.assertEqual(resp.status_code, 302)
+        bv = BenchmarkValue.objects.get(benchmark=self.bench, year=2022)
+        self.assertEqual(bv.value, Decimal("101.25"))
+        self.assertFalse(bv.is_provisional)
+        self.assertTrue(Benchmark.objects.filter(name="NewIndex").exists())
+        self.assertEqual(BenchmarkValue.objects.get(
+            benchmark__name="NewIndex", year=2020).value, Decimal("50"))
+
     def test_fetch_benchmark_value_stores_provisional_current_year(self):
         from .models import Benchmark, BenchmarkValue
         self.bench.lookup_ticker = "^TEST"

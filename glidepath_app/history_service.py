@@ -148,3 +148,176 @@ def portfolio_history(portfolio: Portfolio, benchmark: Benchmark | None = None,
         "values": [r["value"] for r in rows],
         "benchmark_values": [r["benchmark"] for r in rows],
     }
+
+
+def import_history_csv(file_obj, user) -> dict:
+    """Import year-end values and cash flows from a CSV (all-or-nothing).
+
+    Columns: Year, Type (value|contribution|withdrawal), Account Number,
+    Symbol, Label, Amount. Value rows update-or-create (same as the form);
+    flow rows that exactly match an existing one are skipped, so re-uploading
+    a file never double-counts. Raises ValueError listing every bad row.
+    """
+    import csv
+    import io
+
+    from django.db import transaction
+
+    from .account_services import _parse_money
+    from .models import HistoricalCashFlow, HistoricalValue
+
+    data = file_obj.read()
+    if isinstance(data, bytes):
+        data = data.decode("utf-8-sig")
+    reader = csv.DictReader(io.StringIO(data))
+    if reader.fieldnames is None:
+        raise ValueError("The CSV file is empty.")
+    headers = {(h or "").strip().lower(): h for h in reader.fieldnames}
+    required = ["year", "type", "amount"]
+    missing = [h for h in required if h not in headers]
+    if missing:
+        raise ValueError(
+            f"Missing column(s): {', '.join(missing)}. Expected: "
+            "Year, Type, Account Number, Symbol, Label, Amount."
+        )
+
+    def _cell(row, name):
+        header = headers.get(name)
+        return (row.get(header) or "").strip() if header else ""
+
+    errors = []
+    parsed_rows = []
+    for line_no, row in enumerate(reader, start=2):  # 1 is the header line
+        if not any((v or "").strip() for v in row.values()):
+            continue  # blank line
+        row_type = _cell(row, "type").lower()
+        year_raw = _cell(row, "year")
+        account = _cell(row, "account number")
+        symbol = _cell(row, "symbol")
+        label = _cell(row, "label")
+        amount = _parse_money(_cell(row, "amount"))
+
+        problems = []
+        try:
+            year = int(year_raw)
+            if not 1900 <= year <= 2100:
+                problems.append("year out of range")
+        except ValueError:
+            year = None
+            problems.append(f"bad year '{year_raw}'")
+        if row_type not in ("value", "contribution", "withdrawal"):
+            problems.append(f"bad type '{row_type}' (use value/contribution/withdrawal)")
+        if amount is None or amount <= 0:
+            problems.append("amount must be a positive dollar value")
+        if row_type == "value" and bool(account) == bool(symbol):
+            problems.append("value rows need an Account Number OR a Symbol (exactly one)")
+        if row_type in ("contribution", "withdrawal") and symbol:
+            problems.append("flow rows use Account Number, not Symbol")
+
+        if problems:
+            errors.append(f"Row {line_no}: {'; '.join(problems)}")
+        else:
+            parsed_rows.append((row_type, year, account, symbol, label, amount))
+
+    if errors:
+        raise ValueError("Nothing imported. " + " | ".join(errors[:10])
+                         + (f" | …and {len(errors) - 10} more" if len(errors) > 10 else ""))
+    if not parsed_rows:
+        raise ValueError("No data rows found in the CSV.")
+
+    created = updated = skipped = 0
+    with transaction.atomic():
+        for row_type, year, account, symbol, label, amount in parsed_rows:
+            if row_type == "value":
+                _, was_created = HistoricalValue.objects.update_or_create(
+                    user=user, year=year, account_number=account, symbol=symbol,
+                    defaults={"value": amount},
+                )
+                created += was_created
+                updated += not was_created
+            else:
+                exists = HistoricalCashFlow.objects.filter(
+                    user=user, year=year, flow_type=row_type,
+                    account_number=account, label=label, amount=amount,
+                ).exists()
+                if exists:
+                    skipped += 1
+                else:
+                    HistoricalCashFlow.objects.create(
+                        user=user, year=year, flow_type=row_type,
+                        account_number=account, label=label, amount=amount,
+                    )
+                    created += 1
+    return {"created": created, "updated": updated, "skipped": skipped}
+
+
+def import_benchmark_csv(file_obj) -> dict:
+    """Import benchmark year-end closes from a CSV (all-or-nothing, admin).
+
+    Columns: Benchmark, Year, Value. Unknown benchmarks are created; values
+    update-or-create and clear any provisional (fetched) flag.
+    """
+    import csv
+    import io
+
+    from django.db import transaction
+
+    from .account_services import _parse_money
+    from .models import BenchmarkValue
+
+    data = file_obj.read()
+    if isinstance(data, bytes):
+        data = data.decode("utf-8-sig")
+    reader = csv.DictReader(io.StringIO(data))
+    if reader.fieldnames is None:
+        raise ValueError("The CSV file is empty.")
+    headers = {(h or "").strip().lower(): h for h in reader.fieldnames}
+    missing = [h for h in ("benchmark", "year", "value") if h not in headers]
+    if missing:
+        raise ValueError(f"Missing column(s): {', '.join(missing)}. "
+                         "Expected: Benchmark, Year, Value.")
+
+    def _cell(row, name):
+        return (row.get(headers[name]) or "").strip()
+
+    errors = []
+    parsed_rows = []
+    for line_no, row in enumerate(reader, start=2):
+        if not any((v or "").strip() for v in row.values()):
+            continue
+        name = _cell(row, "benchmark")
+        value = _parse_money(_cell(row, "value"))
+        problems = []
+        try:
+            year = int(_cell(row, "year"))
+            if not 1900 <= year <= 2100:
+                problems.append("year out of range")
+        except ValueError:
+            year = None
+            problems.append(f"bad year '{_cell(row, 'year')}'")
+        if not name:
+            problems.append("benchmark name is required")
+        if value is None or value <= 0:
+            problems.append("value must be a positive number")
+        if problems:
+            errors.append(f"Row {line_no}: {'; '.join(problems)}")
+        else:
+            parsed_rows.append((name, year, value))
+
+    if errors:
+        raise ValueError("Nothing imported. " + " | ".join(errors[:10])
+                         + (f" | …and {len(errors) - 10} more" if len(errors) > 10 else ""))
+    if not parsed_rows:
+        raise ValueError("No data rows found in the CSV.")
+
+    created = updated = 0
+    with transaction.atomic():
+        for name, year, value in parsed_rows:
+            benchmark, _ = Benchmark.objects.get_or_create(name=name)
+            _, was_created = BenchmarkValue.objects.update_or_create(
+                benchmark=benchmark, year=year,
+                defaults={"value": value, "is_provisional": False, "as_of": None},
+            )
+            created += was_created
+            updated += not was_created
+    return {"created": created, "updated": updated}
