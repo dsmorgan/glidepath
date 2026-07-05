@@ -947,7 +947,7 @@ def history_view(request):
     from django.core.exceptions import ValidationError
     from .models import (Benchmark, BenchmarkValue, HistoricalCashFlow,
                          HistoricalValue, FLOW_TYPE_CHOICES)
-    from .history_service import user_cash_flow_totals
+    from .account_services import _parse_money
 
     current_user, is_admin = _acting_user(request)
     if current_user is None:
@@ -956,14 +956,21 @@ def history_view(request):
     error = None
 
     def _year(field='year'):
-        year = int(request.POST.get(field, ''))
+        try:
+            year = int(request.POST.get(field, ''))
+        except (TypeError, ValueError):
+            raise ValueError("Enter a valid year (e.g. 2024).")
         if not 1900 <= year <= 2100:
-            raise ValueError(f"Year {year} is out of range.")
+            raise ValueError("Year must be between 1900 and 2100.")
         return year
 
     def _amount(field):
-        raw = (request.POST.get(field, '') or '').replace('$', '').replace(',', '').strip()
-        return Decimal(raw)
+        amount = _parse_money(request.POST.get(field))
+        if amount is None:
+            raise ValueError("Enter a valid dollar amount (e.g. 12345.67).")
+        if amount <= 0:
+            raise ValueError("Amount must be greater than zero.")
+        return amount
 
     if request.method == 'POST':
         action = request.POST.get('action', '')
@@ -986,8 +993,6 @@ def history_view(request):
                 if flow_type not in dict(FLOW_TYPE_CHOICES):
                     raise ValueError("Pick contribution or withdrawal.")
                 amount = _amount('amount')
-                if amount <= 0:
-                    raise ValueError("Amount must be positive.")
                 HistoricalCashFlow.objects.create(
                     user=current_user, year=_year(), flow_type=flow_type,
                     account_number=(request.POST.get('account_number') or '').strip(),
@@ -1027,42 +1032,41 @@ def history_view(request):
         except (ValueError, InvalidOperation) as exc:
             error = str(exc) or "Invalid input."
 
-    # Group entries per year for display.
+    # Group entries per year for display; totals accumulate in the same pass
+    # so the headers always agree with the rows beneath them.
     values = HistoricalValue.objects.filter(user=current_user)
     flows = HistoricalCashFlow.objects.filter(user=current_user)
-    totals = user_cash_flow_totals(current_user)
     years = {}
-    for entry in values:
-        bucket = years.setdefault(entry.year, {
-            'year': entry.year, 'values': [], 'value_total': Decimal('0'), 'flows': [],
+
+    def _bucket(year):
+        return years.setdefault(year, {
+            'year': year, 'values': [], 'value_total': Decimal('0'), 'flows': [],
             'contributions': Decimal('0'), 'withdrawals': Decimal('0'),
         })
+
+    for entry in values:
+        bucket = _bucket(entry.year)
         bucket['values'].append(entry)
         bucket['value_total'] += entry.value
     for flow in flows:
-        bucket = years.setdefault(flow.year, {
-            'year': flow.year, 'values': [], 'value_total': Decimal('0'), 'flows': [],
-            'contributions': Decimal('0'), 'withdrawals': Decimal('0'),
-        })
+        bucket = _bucket(flow.year)
         bucket['flows'].append(flow)
-    for year, flow_totals in totals.items():
-        if year in years:
-            years[year]['contributions'] = flow_totals['contributions']
-            years[year]['withdrawals'] = flow_totals['withdrawals']
+        key = 'contributions' if flow.flow_type == 'contribution' else 'withdrawals'
+        bucket[key] += flow.amount
     year_groups = sorted(years.values(), key=lambda b: b['year'], reverse=True)
 
     # Datalist suggestions from data the user already has in the app.
     known_accounts = sorted(
         set(AccountPosition.objects.filter(upload__user=current_user)
-            .values_list('account_number', flat=True))
+            .values_list('account_number', flat=True).distinct())
         | set(PortfolioItem.objects.filter(portfolio__user=current_user)
-              .values_list('account_number', flat=True))
+              .values_list('account_number', flat=True).distinct())
     )
     known_symbols = sorted(
         set(AccountPosition.objects.filter(upload__user=current_user)
-            .values_list('symbol', flat=True))
+            .values_list('symbol', flat=True).distinct())
         | set(PortfolioItem.objects.filter(portfolio__user=current_user)
-              .values_list('symbol', flat=True))
+              .values_list('symbol', flat=True).distinct())
     )
 
     context = {

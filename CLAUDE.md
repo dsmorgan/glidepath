@@ -533,6 +533,7 @@ Multi-account-type / 529 coverage (same file):
 - **EducationRulesetTests** — account-type on import + example seed
 - **VirtualFundAdminTests** — admin CRUD for providers/funds/compositions and price-refresh cooldown
 - **AccessControlTests** — owner-only scoping (IDOR hardening) on portfolio/upload routes
+- **HistoryTests** — year-end value XOR constraint and account-beats-symbol precedence, cash-flow attribution, flow-adjusted benchmark math, History page CRUD + admin-only benchmark gating, `capture_year_end_values` window/idempotency, chart-payload XSS hardening
 
 Run tests with: `docker-compose run --rm web python manage.py test`
 
@@ -684,7 +685,7 @@ the views, not by hiding the page.
 - **Nav (`base.html`)** keeps the restricted pages visible to everyone for
   read-only review.
 - **Home dashboard (`home.html`)** is curated: a non-admin sees only the areas
-  they act in — **Accounts, Portfolios, Modeling**. The admin-oriented tiles
+  they act in — **Accounts, Portfolios, History, Modeling**. The admin-oriented tiles
   (Rules, Funds, Virtual Funds, Assumptions, Settings) are gated with `{% if is_admin %}`.
 - **Edit-gating** lives in the views: the `@admin_required` decorator (see
   `decorators.py`), explicit `is_admin` checks, and `@require_POST` on mutating

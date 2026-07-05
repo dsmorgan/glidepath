@@ -1526,6 +1526,65 @@ class HistoryTests(TestCase):
         call_command("capture_year_end_values", "--year", "2025", "--username", "h")
         self.assertEqual(HistoricalValue.objects.filter(user=self.user, year=2025).count(), 2)
 
+    def test_gap_year_flows_carry_to_next_benchmark_year(self):
+        # A contribution made in a year the benchmark has no value for must be
+        # applied at the next benchmark year, not silently dropped.
+        from .models import Benchmark, BenchmarkValue
+        from .history_service import flow_adjusted_benchmark
+        gappy = Benchmark.objects.create(name="GappyIndex")
+        BenchmarkValue.objects.create(benchmark=gappy, year=2020, value=Decimal("100"))
+        BenchmarkValue.objects.create(benchmark=gappy, year=2022, value=Decimal("99"))
+        values = {2020: Decimal("1000")}
+        flows = {2021: {"contributions": Decimal("10000"), "withdrawals": Decimal("0")}}
+        sim = flow_adjusted_benchmark(values, flows, gappy)
+        # 2022: 1000 * 99/100 (return spans the gap) + 10000 (carried 2021 flow)
+        self.assertEqual(sim[2022], Decimal("10990"))
+
+    def test_add_value_rejects_zero_and_negative(self):
+        from .models import HistoricalValue
+        self._login()
+        for bad in ("0", "-5000"):
+            resp = self.client.post(reverse("history"), {
+                "action": "add_value", "year": "2023",
+                "account_number": "A1", "value": bad,
+            })
+            self.assertEqual(resp.status_code, 200)
+            self.assertContains(resp, "greater than zero")
+        self.assertFalse(HistoricalValue.objects.filter(user=self.user).exists())
+
+    def test_validation_messages_are_friendly(self):
+        self._login()
+        resp = self.client.post(reverse("history"), {
+            "action": "add_flow", "year": "2023", "flow_type": "contribution",
+            "amount": "abc",
+        })
+        self.assertContains(resp, "valid dollar amount")
+        self.assertNotContains(resp, "ConversionSyntax")
+        resp = self.client.post(reverse("history"), {
+            "action": "add_value", "year": "20xx", "account_number": "A1", "value": "1",
+        })
+        self.assertContains(resp, "valid year")
+        self.assertNotContains(resp, "invalid literal")
+
+    def test_capture_command_skips_unparseable_position_values(self):
+        # Junk values like '--' must not silently understate a permanent
+        # snapshot; the account is skipped with a warning instead.
+        from django.core.management import call_command
+        from io import StringIO
+        from .models import HistoricalValue
+        upload = AccountUpload.objects.create(user=self.user, file_datetime="x",
+                                              upload_type="fidelity", filename="junk.csv", entry_count=2)
+        AccountUpload.objects.filter(id=upload.id).update(upload_datetime=datetime(2025, 12, 30))
+        AccountPosition.objects.create(upload=upload, account_number="J1", symbol="VTI",
+                                       description="", quantity="10", current_value="1500")
+        AccountPosition.objects.create(upload=upload, account_number="J1", symbol="XX",
+                                       description="", quantity="1", current_value="--")
+        out = StringIO()
+        call_command("capture_year_end_values", "--year", "2025", "--username", "h", stdout=out)
+        self.assertFalse(HistoricalValue.objects.filter(
+            user=self.user, year=2025, account_number="J1").exists())
+        self.assertIn("unparseable", out.getvalue())
+
     def test_capture_command_skips_accounts_with_no_upload_in_year(self):
         # A closed account whose newest upload predates the target year must NOT
         # be snapshotted from that stale upload (the value would stick forever).

@@ -10,23 +10,16 @@ transferred — is skipped with a notice instead of being snapshotted at a
 stale value that would then stick forever.
 """
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 
 from django.conf import settings
 from django.core.management.base import BaseCommand
 from django.utils import timezone
 
+from glidepath_app.account_services import _parse_money
 from glidepath_app.models import (
     AccountPosition, AccountUpload, HistoricalValue, User,
 )
-
-
-def _clean_value(raw: str) -> Decimal:
-    raw = (raw or "").replace("$", "").replace(",", "").strip()
-    try:
-        return Decimal(raw) if raw else Decimal("0")
-    except InvalidOperation:
-        return Decimal("0")
 
 
 def _year_window(year: int):
@@ -93,12 +86,24 @@ class Command(BaseCommand):
                         f"needed manually)."
                     )
                     continue
-                total = sum(
-                    (_clean_value(p.current_value) for p in
-                     AccountPosition.objects.filter(
-                         upload=latest_upload, account_number=account_number)),
-                    Decimal("0"),
-                )
+                total = Decimal("0")
+                unparseable = 0
+                for position in AccountPosition.objects.filter(
+                        upload=latest_upload, account_number=account_number):
+                    parsed = _parse_money(position.current_value)
+                    if parsed is None and (position.current_value or "").strip():
+                        unparseable += 1  # junk like '--' or 'n/a', not just blank
+                    else:
+                        total += parsed or Decimal("0")
+                if unparseable:
+                    self.stdout.write(self.style.WARNING(
+                        f"  {user.username} {account_number}: {unparseable} "
+                        f"position(s) in {latest_upload.filename} have "
+                        f"unparseable values — skipped rather than recording "
+                        f"an understated total; enter the year-end value "
+                        f"manually on the History page."
+                    ))
+                    continue
                 if total <= 0:
                     continue
                 HistoricalValue.objects.create(

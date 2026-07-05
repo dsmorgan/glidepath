@@ -60,19 +60,6 @@ def portfolio_cash_flows(portfolio: Portfolio) -> dict:
     return flows
 
 
-def user_cash_flow_totals(user) -> dict:
-    """{year: {'contributions': .., 'withdrawals': ..}} across ALL the user's
-    flow rows, attributed or not — for the History page summary."""
-    totals: dict[int, dict] = {}
-    for flow in HistoricalCashFlow.objects.filter(user=user):
-        year = totals.setdefault(
-            flow.year, {"contributions": Decimal("0"), "withdrawals": Decimal("0")}
-        )
-        key = "contributions" if flow.flow_type == "contribution" else "withdrawals"
-        year[key] += flow.amount
-    return totals
-
-
 def flow_adjusted_benchmark(values_by_year: dict, flows_by_year: dict,
                             benchmark: Benchmark) -> dict:
     """Simulate 'the same dollars in the benchmark': {year: float}.
@@ -94,13 +81,19 @@ def flow_adjusted_benchmark(values_by_year: dict, flows_by_year: dict,
     sim = {start_year: Decimal(values_by_year[start_year])}
     position = sim[start_year]
     prev_bench = bench[start_year]
+    pending_flows = Decimal("0")
     for year in range(start_year + 1, last_bench_year + 1):
+        year_flows = flows_by_year.get(year, {})
+        net_flow = (year_flows.get("contributions", Decimal("0"))
+                    - year_flows.get("withdrawals", Decimal("0")))
         if year not in bench:
-            continue  # gap in benchmark data: skip (return spans the gap)
+            # Benchmark-data gap: the return spans the gap, but the year's
+            # flows must not vanish — carry them to the next benchmark year.
+            pending_flows += net_flow
+            continue
         growth = bench[year] / prev_bench
-        flows = flows_by_year.get(year, {})
-        net_flow = flows.get("contributions", Decimal("0")) - flows.get("withdrawals", Decimal("0"))
-        position = position * growth + net_flow
+        position = position * growth + net_flow + pending_flows
+        pending_flows = Decimal("0")
         sim[year] = position
         prev_bench = bench[year]
     return sim
