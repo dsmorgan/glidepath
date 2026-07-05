@@ -205,7 +205,13 @@
                         {% for bv in benchmark.values.all %}
                         <tr>
                             <td class="px-3 py-1.5 text-gray-900">{{ bv.year }}</td>
-                            <td class="px-3 py-1.5 text-gray-900 text-right font-mono">{{ bv.value|floatformat:2|intcomma }}</td>
+                            <td class="px-3 py-1.5 text-gray-900 text-right font-mono">
+                                {{ bv.value|floatformat:2|intcomma }}
+                                {% if bv.is_provisional %}
+                                <span class="inline-block bg-amber-100 text-amber-700 rounded px-1 text-[10px] font-semibold align-middle ml-1"
+                                      title="Fetched live price standing in until the published year-end close is entered">est. {{ bv.as_of|date:"M j" }}</span>
+                                {% endif %}
+                            </td>
                             {% if is_admin %}
                             <td class="px-3 py-1.5 text-right">
                                 <form method="post" class="inline" onsubmit="return confirm('Delete {{ benchmark.name }} {{ bv.year }}?');">
@@ -222,22 +228,48 @@
                 </table>
             </div>
             {% if is_admin %}
-            <form method="post" class="mt-2 flex items-end gap-2">
-                {% csrf_token %}
-                <input type="hidden" name="action" value="set_benchmark_value">
-                <input type="hidden" name="benchmark_id" value="{{ benchmark.id }}">
-                <div>
-                    <label class="block text-xs font-medium text-gray-600 mb-1">Year</label>
-                    <input type="number" name="year" required min="1900" max="2100" value="{{ current_year|add:"-1" }}"
-                           class="w-28 border border-gray-300 rounded-md px-2 py-1.5 text-sm">
-                </div>
-                <div>
-                    <label class="block text-xs font-medium text-gray-600 mb-1">Dec 31 close</label>
-                    <input type="text" name="value" required placeholder="6845.50"
-                           class="w-36 border border-gray-300 rounded-md px-2 py-1.5 text-sm">
-                </div>
-                <button type="submit" class="px-3 py-1.5 bg-gray-700 text-white text-sm rounded hover:bg-gray-800">Set value</button>
-            </form>
+            <div class="mt-2 flex flex-wrap items-end gap-x-6 gap-y-2">
+                <form method="post" class="flex items-end gap-2">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="set_benchmark_value">
+                    <input type="hidden" name="benchmark_id" value="{{ benchmark.id }}">
+                    <div>
+                        <label class="block text-xs font-medium text-gray-600 mb-1">Year</label>
+                        <input type="number" name="year" required min="1900" max="2100" value="{{ current_year|add:"-1" }}"
+                               class="w-28 border border-gray-300 rounded-md px-2 py-1.5 text-sm">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-medium text-gray-600 mb-1">Dec 31 close</label>
+                        <input type="text" name="value" required placeholder="6845.50"
+                               class="w-36 border border-gray-300 rounded-md px-2 py-1.5 text-sm">
+                    </div>
+                    <button type="submit" class="px-3 py-1.5 bg-gray-700 text-white text-sm rounded hover:bg-gray-800">Set value</button>
+                </form>
+
+                <form method="post" class="flex items-end gap-2">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="set_benchmark_ticker">
+                    <input type="hidden" name="benchmark_id" value="{{ benchmark.id }}">
+                    <div>
+                        <label class="block text-xs font-medium text-gray-600 mb-1">Lookup ticker (yfinance)</label>
+                        <input type="text" name="lookup_ticker" value="{{ benchmark.lookup_ticker }}" placeholder="^GSPC"
+                               class="w-28 border border-gray-300 rounded-md px-2 py-1.5 text-sm">
+                    </div>
+                    <button type="submit" class="px-3 py-1.5 bg-gray-200 text-gray-800 text-sm rounded hover:bg-gray-300">Save ticker</button>
+                </form>
+
+                {% if benchmark.lookup_ticker %}
+                <form method="post">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="fetch_benchmark_value">
+                    <input type="hidden" name="benchmark_id" value="{{ benchmark.id }}">
+                    <button type="submit" class="px-3 py-1.5 bg-indigo-600 text-white text-sm rounded hover:bg-indigo-700"
+                            title="Store today's {{ benchmark.lookup_ticker }} price as this year's provisional value">
+                        Fetch current value
+                    </button>
+                </form>
+                {% endif %}
+            </div>
             {% endif %}
         </details>
         {% empty %}
@@ -252,6 +284,11 @@
                 <label class="block text-xs font-medium text-gray-600 mb-1">New benchmark name</label>
                 <input type="text" name="name" required placeholder="e.g. NASDAQ Composite"
                        class="w-64 border border-gray-300 rounded-md px-3 py-2 text-sm">
+            </div>
+            <div>
+                <label class="block text-xs font-medium text-gray-600 mb-1">Lookup ticker (optional)</label>
+                <input type="text" name="lookup_ticker" placeholder="^IXIC"
+                       class="w-28 border border-gray-300 rounded-md px-3 py-2 text-sm">
             </div>
             <button type="submit" class="px-4 py-2 bg-indigo-600 text-white text-sm font-medium rounded hover:bg-indigo-700">Add benchmark</button>
         </form>

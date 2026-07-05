@@ -112,6 +112,10 @@ def portfolio_history(portfolio: Portfolio, benchmark: Benchmark | None = None,
     if benchmark is None:
         benchmark = Benchmark.objects.filter(name="S&P 500").first() or Benchmark.objects.first()
     sim = flow_adjusted_benchmark(values, flows, benchmark) if benchmark else {}
+    # Years whose benchmark value is a fetched mid-year estimate, not a close.
+    provisional_years = set(
+        benchmark.values.filter(is_provisional=True).values_list("year", flat=True)
+    ) if benchmark else set()
 
     years = sorted(set(values) | set(flows) | set(sim))
     current_year = datetime.now().year
@@ -132,6 +136,7 @@ def portfolio_history(portfolio: Portfolio, benchmark: Benchmark | None = None,
             "contributions": float(year_flows.get("contributions", 0)),
             "withdrawals": float(year_flows.get("withdrawals", 0)),
             "benchmark": float(sim[year]) if year in sim else None,
+            "benchmark_estimated": year in sim and year in provisional_years,
         })
 
     return {
