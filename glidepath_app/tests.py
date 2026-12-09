@@ -1836,3 +1836,223 @@ class CsrfEnforcementTests(TestCase):
         # auth*, and the JSON body proves CSRF middleware didn't reject it first.
         self.assertEqual(resp.status_code, 401)
         self.assertEqual(resp["Content-Type"], "application/json")
+
+
+class MonteCarloRetirementTimingTests(TestCase):
+    """Monte Carlo must handle portfolios at or past retirement age, and its
+    reported contribution total must match what the simulation adds.
+
+    Returns are patched to 0% so every path is deterministic."""
+
+    START = 100000.0
+    RULES = "gt-retire-age,lt-retire-age,Stocks,Stocks:Large Cap\n-100,100,100,100\n"
+
+    def setUp(self):
+        self.user = User.objects.create(username="mc", email="mc@example.com")
+
+    def _portfolio(self, current_age, retirement_age=65):
+        rs = import_glidepath_rules(_csv_file(self.RULES, name="mc-rules.csv"))
+        cat = AssetCategory.objects.get(name="Large Cap")
+        Fund.objects.create(ticker="LC", name="Large Cap Fund", category=cat)
+        upload = AccountUpload.objects.create(user=self.user, file_datetime="x",
+                                              upload_type="fidelity", filename="f.csv",
+                                              entry_count=1)
+        AccountPosition.objects.create(upload=upload, account_number="ACC1", symbol="LC",
+                                       description="", quantity="1",
+                                       current_value=str(self.START))
+        pf = Portfolio.objects.create(user=self.user, name="mc", account_type="retirement",
+                                      ruleset=rs, retirement_age=retirement_age,
+                                      year_born=datetime.now().year - current_age)
+        PortfolioItem.objects.create(portfolio=pf, account_number="ACC1", symbol="LC")
+        return pf
+
+    def _run(self, pf, mode, amount, contribution=0, end_age=95):
+        from .monte_carlo import run_monte_carlo_simulation
+        with mock.patch("glidepath_app.monte_carlo._sample_portfolio_return", return_value=0.0):
+            return run_monte_carlo_simulation(
+                pf, Decimal(contribution), mode, amount, inflation_rate=0.03,
+                num_simulations=3, end_age=end_age,
+            )
+
+    def _path(self, result):
+        return dict(result["percentile_50"])
+
+    def _assert_drawdown_from_now(self, result, current_age, first_withdrawal):
+        """Withdrawals start in the first simulated year at `first_withdrawal`,
+        then grow with inflation; the balance at retirement is today's balance."""
+        self.assertTrue(result["already_retired"])
+        self.assertAlmostEqual(result["expected_balance_at_retirement"], self.START, places=2)
+        self.assertAlmostEqual(result["annual_withdrawal_at_retirement"], first_withdrawal, places=2)
+        self.assertEqual(result["total_additional_contributions"], 0)
+        path = self._path(result)
+        self.assertEqual(min(path), current_age)
+        self.assertAlmostEqual(path[current_age], self.START, places=2)
+        self.assertAlmostEqual(path[current_age + 1], self.START - first_withdrawal, places=2)
+        self.assertAlmostEqual(
+            path[current_age + 2],
+            self.START - first_withdrawal - first_withdrawal * 1.03, places=2,
+        )
+
+    def test_percent_mode_at_retirement_age(self):
+        result = self._run(self._portfolio(current_age=65), "percent", 4.0)
+        self._assert_drawdown_from_now(result, 65, first_withdrawal=4000.0)
+
+    def test_percent_mode_past_retirement_age(self):
+        result = self._run(self._portfolio(current_age=70), "percent", 4.0)
+        self._assert_drawdown_from_now(result, 70, first_withdrawal=4000.0)
+
+    def test_dollar_mode_at_retirement_age(self):
+        result = self._run(self._portfolio(current_age=65), "dollar", 5000.0)
+        self._assert_drawdown_from_now(result, 65, first_withdrawal=5000.0)
+
+    def test_dollar_mode_past_retirement_age(self):
+        # Before the fix this deflated the withdrawal (1.03 ** -5) and read
+        # path[-5] -- the age-91 balance -- as the "balance at retirement".
+        result = self._run(self._portfolio(current_age=70), "dollar", 5000.0)
+        self._assert_drawdown_from_now(result, 70, first_withdrawal=5000.0)
+
+    def test_pre_retiree_unchanged(self):
+        result = self._run(self._portfolio(current_age=60), "dollar", 5000.0)
+        self.assertFalse(result["already_retired"])
+        withdrawal_at_65 = 5000.0 * 1.03 ** 5
+        self.assertAlmostEqual(result["annual_withdrawal_at_retirement"], withdrawal_at_65, places=2)
+        path = self._path(result)
+        self.assertAlmostEqual(path[64], self.START, places=2)
+        self.assertAlmostEqual(path[65], self.START - withdrawal_at_65, places=2)
+
+    def test_total_contributions_match_simulated_deposits(self):
+        # Age 60, retiring at 65: the simulation deposits at ages 61-64 (four
+        # contributions, growing 3%/yr); age 65 is the first withdrawal year.
+        result = self._run(self._portfolio(current_age=60), "dollar", 5000.0,
+                           contribution=1000)
+        path = self._path(result)
+        deposited = path[64] - path[60]
+        expected = sum(1000 * 1.03 ** k for k in range(4))
+        self.assertAlmostEqual(deposited, expected, places=2)
+        self.assertAlmostEqual(result["total_additional_contributions"], expected, places=2)
+
+    def test_one_year_to_retirement_has_no_contributions(self):
+        result = self._run(self._portfolio(current_age=64), "dollar", 5000.0,
+                           contribution=1000)
+        self.assertEqual(result["total_additional_contributions"], 0)
+
+
+class BalanceInfoUnmappedTests(TestCase):
+    """Portfolio.get_balance_info derives unmapped positions from the analysis's
+    "Unknown" bucket so the modeling page's guard actually fires."""
+
+    def setUp(self):
+        self.user = User.objects.create(username="bi", email="bi@example.com")
+        cat = AssetCategory.objects.create(
+            name="Large Cap", asset_class=AssetClass.objects.get_or_create(name="Stocks")[0])
+        Fund.objects.create(ticker="LC", name="Large Cap Fund", category=cat)
+        upload = AccountUpload.objects.create(user=self.user, file_datetime="x",
+                                              upload_type="fidelity", filename="f.csv",
+                                              entry_count=2)
+        self.pf = Portfolio.objects.create(user=self.user, name="bi",
+                                           account_type="retirement")
+        for symbol, value in (("LC", "600"), ("ZZZ", "400")):
+            AccountPosition.objects.create(upload=upload, account_number="ACC1", symbol=symbol,
+                                           description="", quantity="1", current_value=value)
+            PortfolioItem.objects.create(portfolio=self.pf, account_number="ACC1", symbol=symbol)
+
+    def test_unknown_symbols_reported_as_unmapped(self):
+        info = self.pf.get_balance_info()
+        self.assertEqual(
+            [(p["symbol"], p["account_number"]) for p in info["unmapped_positions"]],
+            [("ZZZ", "ACC1")],
+        )
+        self.assertAlmostEqual(info["unmapped_positions"][0]["value"], 400.0)
+        self.assertEqual(info["allocation"], {"Stocks": 600.0, "Unknown": 400.0})
+        self.assertAlmostEqual(info["total_balance"], 1000.0)
+
+    def test_fully_mapped_portfolio_has_no_unmapped(self):
+        PortfolioItem.objects.filter(portfolio=self.pf, symbol="ZZZ").delete()
+        self.assertEqual(self.pf.get_balance_info()["unmapped_positions"], [])
+
+
+class RuleImportAtomicityTests(TestCase):
+    """A failed rule import leaves no RuleSet behind and reports a friendly
+    error instead of a 500, including for non-numeric percentage cells."""
+
+    GOOD_HEADER = "gt-retire-age,lt-retire-age,Stocks,Stocks:Large Cap\n"
+
+    def test_failed_validation_leaves_no_ruleset(self):
+        bad = self.GOOD_HEADER + "-100,50,100,100\n"  # missing 50..100
+        with self.assertRaises(ValueError):
+            import_glidepath_rules(_csv_file(bad, name="gap.csv"))
+        self.assertFalse(RuleSet.objects.filter(name="gap").exists())
+
+    def test_failed_allocation_leaves_no_ruleset(self):
+        bad = self.GOOD_HEADER + "-100,100,100,90\n"  # categories total 90%
+        rules_before = GlidepathRule.objects.count()  # migrations seed an example set
+        with self.assertRaises(ValueError):
+            import_glidepath_rules(_csv_file(bad, name="short.csv"))
+        self.assertFalse(RuleSet.objects.filter(name="short").exists())
+        self.assertEqual(GlidepathRule.objects.count(), rules_before)
+
+    def test_non_numeric_percent_is_value_error(self):
+        bad = self.GOOD_HEADER + "-100,100,abc%,100\n"
+        with self.assertRaises(ValueError) as ctx:
+            import_glidepath_rules(_csv_file(bad, name="abc.csv"))
+        self.assertIn("abc%", str(ctx.exception))
+        self.assertFalse(RuleSet.objects.filter(name="abc").exists())
+
+    def test_non_numeric_age_is_value_error(self):
+        bad = self.GOOD_HEADER + "-100,,100,100\n"
+        with self.assertRaises(ValueError):
+            import_glidepath_rules(_csv_file(bad, name="age.csv"))
+        self.assertFalse(RuleSet.objects.filter(name="age").exists())
+
+    def test_rules_view_shows_friendly_error_for_bad_percent(self):
+        admin = User.objects.create(username="ra", email="ra@example.com", role=0)
+        session = self.client.session
+        session["user_id"] = str(admin.id)
+        session["is_admin"] = True
+        session.save()
+        upload = _csv_file(self.GOOD_HEADER + "-100,100,abc%,100\n", name="viewbad.csv")
+        resp = self.client.post(reverse("rules"), {"file": upload})
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, "abc%")
+        self.assertFalse(RuleSet.objects.filter(name="viewbad").exists())
+
+
+class RebalanceRoundingTests(TestCase):
+    """total_sells and total_buys are summed in whole cents, so a plan whose
+    trades net out is reported as balanced even when per-account allocations
+    each round off a fraction of a cent."""
+
+    def test_sub_cent_remainders_do_not_unbalance_plan(self):
+        user = User.objects.create(username="rr", email="rr@example.com")
+        pf = Portfolio.objects.create(user=user, name="rr", account_type="retirement")
+
+        def cat(name, asset_class, subtotal, target_pct, account):
+            return {
+                "category": name, "asset_class": asset_class, "subtotal": subtotal,
+                "current_pct": subtotal / 10.0, "target_pct": target_pct,
+                "symbols": [{"account_number": account, "ticker": name.upper(),
+                             "value": subtotal, "preference": None}],
+            }
+
+        # Three over-weight categories, each in its own account, each needing a
+        # $100.004 sale; one under-weight category absorbs all $300.012.
+        analysis = {
+            "total_value": 1000.0,
+            "target_category_breakdown": {"x": 1},
+            "category_details": [
+                cat("S1", "Stocks", 300.0, 19.9996, "A1"),
+                cat("S2", "Stocks", 300.0, 19.9996, "A2"),
+                cat("S3", "Stocks", 300.0, 19.9996, "A3"),
+                cat("B1", "Bonds", 100.0, 40.0012, "A1"),
+            ],
+        }
+        with mock.patch("glidepath_app.account_services.get_portfolio_analysis",
+                        return_value=analysis):
+            rb = calculate_rebalance_recommendations(pf, tolerance=2.0)
+
+        self.assertTrue(rb["net_balanced"])
+        self.assertEqual(rb["total_sells"], rb["total_buys"])
+        sells = [r for r in rb["recommendations"] if r["action"] == "Sell"]
+        buys = [r for r in rb["recommendations"] if r["action"] == "Buy"]
+        self.assertEqual(round(sum(r["amount"] for r in sells), 2), rb["total_sells"])
+        self.assertEqual(round(sum(r["amount"] for r in buys), 2), rb["total_buys"])
