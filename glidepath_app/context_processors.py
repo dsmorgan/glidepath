@@ -12,7 +12,9 @@ def users_context(request):
     selected_user = None
     all_users = []
 
-    if user_id:
+    # AuthenticationMiddleware already loaded (and validated) the user.
+    current_user = getattr(request, 'logged_in_user', None)
+    if current_user is None and user_id:
         try:
             current_user = User.objects.get(id=user_id)
         except User.DoesNotExist:

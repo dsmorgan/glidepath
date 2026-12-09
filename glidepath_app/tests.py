@@ -1016,11 +1016,15 @@ class VirtualFundAdminTests(TestCase):
 
     def setUp(self):
         self.admin = User.objects.create(username="adm", email="adm@example.com", role=0)
+        self.member = User.objects.create(username="mem", email="mem@example.com", role=1)
         self.provider = FundProvider.objects.get(slug="nysaves")  # seeded
 
     def _login(self, admin=True):
+        # Admin rights come from User.role (re-read every request), so a
+        # non-admin login must use a role=1 user, not just omit the session flag.
+        user = self.admin if admin else self.member
         session = self.client.session
-        session["user_id"] = str(self.admin.id)
+        session["user_id"] = str(user.id)
         if admin:
             session["is_admin"] = True
         session.save()
@@ -1836,3 +1840,239 @@ class CsrfEnforcementTests(TestCase):
         # auth*, and the JSON body proves CSRF middleware didn't reject it first.
         self.assertEqual(resp.status_code, 401)
         self.assertEqual(resp["Content-Type"], "application/json")
+
+
+def _json_script_payload(content, element_id):
+    """Parse the JSON inside a ``{{ value|json_script:"element_id" }}`` tag."""
+    m = re.search(
+        r'<script id="%s" type="application/json">(.*?)</script>' % re.escape(element_id),
+        content, re.S,
+    )
+    assert m, f"json_script tag {element_id!r} not rendered"
+    return json.loads(m.group(1))
+
+
+class ChartPayloadXssTests(TestCase):
+    """Chart payloads reach <script> only through |json_script, so user-supplied
+    strings (account numbers, tickers, labels) cannot close the script tag."""
+
+    EVIL = "</script><script>alert(1)</script>"
+
+    def setUp(self):
+        self.user = User.objects.create(username="xss", email="xss@example.com", role=0)
+        session = self.client.session
+        session["user_id"] = str(self.user.id)
+        session["is_admin"] = True
+        session.save()
+
+    def _ruleset(self):
+        stocks = AssetClass.objects.get(name="Stocks")
+        cat = AssetCategory.objects.create(name="XSS Large Cap", asset_class=stocks)
+        rs = RuleSet.objects.create(name="xss-rs")
+        rule = GlidepathRule.objects.create(ruleset=rs, gt_retire_age=-100, lt_retire_age=100)
+        ClassAllocation.objects.create(rule=rule, asset_class=stocks, percentage=Decimal("100"))
+        return rs, cat
+
+    def _portfolio_with_position(self, account_number, symbol="VTI"):
+        rs, cat = self._ruleset()
+        Fund.objects.create(ticker=symbol, name="Total Market", category=cat)
+        upload = AccountUpload.objects.create(user=self.user, file_datetime="x",
+                                              upload_type="fidelity", filename="f.csv",
+                                              entry_count=1)
+        AccountPosition.objects.create(upload=upload, account_number=account_number,
+                                       symbol=symbol, description="", quantity="10",
+                                       last_price="100", current_value="1000")
+        pf = Portfolio.objects.create(user=self.user, name="xss-pf", account_type="retirement",
+                                      ruleset=rs, year_born=1990, retirement_age=65)
+        PortfolioItem.objects.create(portfolio=pf, account_number=account_number, symbol=symbol)
+        return pf
+
+    def test_account_number_cannot_inject_script_on_portfolios_page(self):
+        pf = self._portfolio_with_position(self.EVIL)
+        resp = self.client.get(reverse("portfolios"), {"portfolio": str(pf.id)})
+        self.assertEqual(resp.status_code, 200)
+        content = resp.content.decode()
+        self.assertNotIn("</script><script>", content)
+        self.assertIn("\\u003C/script\\u003E\\u003Cscript\\u003E", content)
+        # The payload still round-trips to the original value for the charts.
+        details = _json_script_payload(content, "analysis-category-details")
+        accounts = {s["account_number"] for d in details for s in d["symbols"]}
+        self.assertIn(self.EVIL, accounts)
+        self.assertEqual(_json_script_payload(content, "analysis-total-value"), 1000.0)
+        self.assertEqual(_json_script_payload(content, "analysis-class-breakdown"),
+                         {"Stocks": 1000.0})
+        self.assertEqual(_json_script_payload(content, "analysis-target-class-breakdown"),
+                         {"Stocks": 100.0})
+
+    def test_rules_page_chart_payload_uses_json_script(self):
+        rs, _cat = self._ruleset()
+        resp = self.client.get(reverse("rules"), {"ruleset": str(rs.id)})
+        self.assertEqual(resp.status_code, 200)
+        content = resp.content.decode()
+        class_chart = _json_script_payload(content, "rules-class-chart-data")
+        self.assertTrue(class_chart["labels"])
+        self.assertEqual([d["label"] for d in class_chart["datasets"]], ["Stocks"])
+        self.assertIn("labels", _json_script_payload(content, "rules-category-chart-data"))
+        self.assertIn("labels", _json_script_payload(content, "rules-pie-chart-data"))
+        # HTMX partial carries the same payload.
+        partial = self.client.get(reverse("rules"), {"ruleset": str(rs.id)},
+                                  HTTP_HX_REQUEST="true").content.decode()
+        self.assertEqual(_json_script_payload(partial, "rules-class-chart-data"), class_chart)
+
+    def test_assumptions_page_payload_uses_json_script(self):
+        resp = self.client.get(reverse("assumptions"))
+        self.assertEqual(resp.status_code, 200)
+        content = resp.content.decode()
+        self.assertEqual(_json_script_payload(content, "assumption-data"), {})
+        defaults = _json_script_payload(content, "default-assumptions-data")
+        self.assertIn("mean_return", next(iter(defaults.values())))
+
+    def test_modeling_chart_payload_uses_json_script(self):
+        pf = self._portfolio_with_position("ACC1")
+        resp = self.client.post(reverse("modeling"), {
+            "portfolio": str(pf.id), "annual_contribution": "0",
+            "withdrawal_mode": "percent", "withdrawal_amount": "4.0",
+            "inflation_rate": "3.0", "expected_lifespan": "95",
+            "pessimistic_percentile": "30", "optimistic_percentile": "70",
+        })
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.context["errors"], [])
+        chart = _json_script_payload(resp.content.decode(), "monte-carlo-chart-data")
+        self.assertTrue(chart["percentile_50"])
+        self.assertIn("Pessimistic", chart["pessimistic_label"])
+
+    def test_education_dashboard_payload_uses_json_script(self):
+        pf = Portfolio.objects.create(
+            user=self.user, name="529xss", account_type="education",
+            year_born=_year_born_for(8), enrollment_age=18,
+            annual_withdrawal=Decimal("15000"), return_assumption=Decimal("6"),
+        )
+        resp = self.client.get(reverse("education_dashboard", args=[pf.id]))
+        self.assertEqual(resp.status_code, 200)
+        data = _json_script_payload(resp.content.decode(), "projection-chart-data")
+        self.assertTrue(data["years"])
+        self.assertEqual(len(data["years"]), len(data["balances"]))
+
+
+class SessionHardeningTests(TestCase):
+    """Session fixation, per-request account re-validation, and select_user."""
+
+    def setUp(self):
+        from django.contrib.auth.hashers import make_password
+        self.member = User.objects.create(username="member", email="member@example.com",
+                                          role=1, password=make_password("pw-123456"))
+        self.admin = User.objects.create(username="boss", email="boss@example.com", role=0)
+
+    def _login(self, user, is_admin=None):
+        session = self.client.session
+        session["user_id"] = str(user.id)
+        session["is_admin"] = user.is_admin() if is_admin is None else is_admin
+        session.save()
+
+    def test_password_login_cycles_session_key(self):
+        session = self.client.session
+        session["pre_login"] = "x"
+        session.save()
+        before = self.client.session.session_key
+        resp = self.client.post(reverse("login"),
+                                {"username": "member", "password": "pw-123456"})
+        self.assertRedirects(resp, reverse("home"), fetch_redirect_response=False)
+        self.assertNotEqual(self.client.session.session_key, before)
+        self.assertEqual(self.client.session["user_id"], str(self.member.id))
+
+    def test_oauth_callback_cycles_session_key_and_sets_timeouts(self):
+        import base64
+        from .models import IdentityProvider
+        provider = IdentityProvider.objects.create(
+            name="idp", client_id="c", client_secret="s",
+            authorization_url="https://idp.example/authorize",
+            token_url="https://idp.example/token",
+            identity_path="sub", email_path="email", scopes="openid",
+        )
+        self.member.identity_provider = provider
+        self.member.external_provider_id = "sub-1"
+        self.member.save()
+        session = self.client.session
+        session["oauth_state"] = "st"
+        session["oauth_provider_id"] = str(provider.id)
+        session.save()
+        before = self.client.session.session_key
+
+        claims = base64.urlsafe_b64encode(
+            json.dumps({"sub": "sub-1", "email": "member@example.com"}).encode()
+        ).decode().rstrip("=")
+        token_resp = mock.Mock(status_code=200)
+        token_resp.json.return_value = {"id_token": f"h.{claims}.s", "access_token": "a"}
+        with mock.patch("requests.post", return_value=token_resp) as post:
+            resp = self.client.get(
+                reverse("oauth_callback", args=[provider.id]), {"state": "st", "code": "c"}
+            )
+        self.assertRedirects(resp, reverse("home"), fetch_redirect_response=False)
+        self.assertEqual(post.call_args.kwargs["timeout"], 15)
+        self.assertNotEqual(self.client.session.session_key, before)
+        self.assertEqual(self.client.session["user_id"], str(self.member.id))
+
+    def test_disabled_user_is_logged_out(self):
+        self._login(self.member)
+        self.assertEqual(self.client.get(reverse("home")).status_code, 200)
+        self.member.disabled = True
+        self.member.save()
+        resp = self.client.get(reverse("home"))
+        self.assertRedirects(resp, reverse("login"), fetch_redirect_response=False)
+        self.assertNotIn("user_id", self.client.session)
+
+    def test_deleted_user_is_logged_out(self):
+        self._login(self.member)
+        self.member.delete()
+        resp = self.client.get(reverse("home"))
+        self.assertRedirects(resp, reverse("login"), fetch_redirect_response=False)
+        self.assertNotIn("user_id", self.client.session)
+
+    def test_demoted_admin_gets_403(self):
+        self._login(self.admin)
+        self.admin.role = 1
+        self.admin.save()
+        resp = self.client.post(reverse("fund_provider_add"),
+                                {"name": "X", "slug": "x", "price_source_url": "",
+                                 "price_scraper": "", "notes": ""})
+        self.assertEqual(resp.status_code, 403)
+        self.assertFalse(FundProvider.objects.filter(slug="x").exists())
+        # Views that read the session flag see the refreshed value too.
+        self.assertFalse(self.client.session["is_admin"])
+
+    def test_stale_session_admin_flag_is_ignored(self):
+        self._login(self.member, is_admin=True)  # forged/stale flag
+        resp = self.client.post(reverse("fund_provider_add"),
+                                {"name": "X", "slug": "x", "price_source_url": "",
+                                 "price_scraper": "", "notes": ""})
+        self.assertEqual(resp.status_code, 403)
+
+    def test_one_user_query_per_request(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        self._login(self.member)
+        with CaptureQueriesContext(connection) as ctx:
+            self.assertEqual(self.client.get(reverse("home")).status_code, 200)
+        user_queries = [q for q in ctx.captured_queries
+                        if 'FROM "glidepath_app_user"' in q["sql"]]
+        self.assertEqual(len(user_queries), 1)
+
+    def test_select_user_requires_admin(self):
+        self._login(self.member)
+        resp = self.client.post(reverse("select_user", args=[self.admin.id]))
+        self.assertEqual(resp.status_code, 403)
+        self.assertNotIn("selected_user_id", self.client.session)
+
+    def test_select_user_ignores_offsite_referer(self):
+        self._login(self.admin)
+        resp = self.client.post(reverse("select_user", args=[self.member.id]),
+                                HTTP_REFERER="https://evil.example/phish")
+        self.assertRedirects(resp, reverse("home"), fetch_redirect_response=False)
+        self.assertEqual(self.client.session["selected_user_id"], str(self.member.id))
+
+    def test_select_user_returns_to_same_site_referer(self):
+        self._login(self.admin)
+        resp = self.client.post(reverse("select_user", args=[self.member.id]),
+                                HTTP_REFERER="http://testserver/portfolios/")
+        self.assertRedirects(resp, "http://testserver/portfolios/",
+                             fetch_redirect_response=False)
