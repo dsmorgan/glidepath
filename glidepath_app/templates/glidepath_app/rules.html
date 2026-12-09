@@ -1,9 +1,13 @@
 <!-- Set chart data in window for access by initializeCharts() -->
+{# |json_script (never |safe) so imported rule labels cannot break out of the <script>. #}
+{{ class_chart|json_script:"rules-class-chart-data" }}
+{{ category_chart|json_script:"rules-category-chart-data" }}
+{{ class_pie_chart|json_script:"rules-pie-chart-data" }}
 <script>
 window.chartDataStaged = {
-    classChart: {{ class_chart|safe }},
-    categoryChart: {{ category_chart|safe }},
-    pieChart: {{ class_pie_chart|safe }}
+    classChart: JSON.parse(document.getElementById('rules-class-chart-data').textContent),
+    categoryChart: JSON.parse(document.getElementById('rules-category-chart-data').textContent),
+    pieChart: JSON.parse(document.getElementById('rules-pie-chart-data').textContent)
 };
 // Account-type-specific chart framing. The glide-path math is identical for
 // retirement and education; only the milestone marker text and the default

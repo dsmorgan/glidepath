@@ -1,7 +1,10 @@
 """Authentication middleware for Glidepath application."""
 
+from django.core.exceptions import ValidationError
 from django.shortcuts import redirect
 from django.urls import reverse
+
+from .models import User
 
 
 class AuthenticationMiddleware:
@@ -31,9 +34,28 @@ class AuthenticationMiddleware:
 
         if not is_public:
             # Check if user is authenticated
-            if not request.session.get('user_id'):
+            user_id = request.session.get('user_id')
+            if not user_id:
                 # Redirect to login page
                 return redirect('login')
+
+            # Re-check the account on every request (one query) instead of
+            # trusting what the session cached at login: a deleted or disabled
+            # user is logged out, and a role change takes effect immediately.
+            try:
+                user = User.objects.filter(id=user_id).first()
+            except (ValidationError, ValueError):
+                user = None  # malformed id in the session
+            if user is None or user.disabled:
+                request.session.flush()
+                return redirect('login')
+
+            is_admin = user.is_admin()
+            if request.session.get('is_admin') != is_admin:
+                request.session['is_admin'] = is_admin
+            # Reused by admin_required and the users_context processor so the
+            # account is loaded once per request.
+            request.logged_in_user = user
 
         response = self.get_response(request)
         return response

@@ -272,10 +272,13 @@
         </div>
     </div>
 
+    {% if simulation_results.chart_data %}
+    {{ simulation_results.chart_data|json_script:"monte-carlo-chart-data" }}
+    {% endif %}
     <script>
         // Chart rendering
         {% if simulation_results.chart_data %}
-        const chartData = {{ simulation_results.chart_data|safe }};
+        const chartData = JSON.parse(document.getElementById('monte-carlo-chart-data').textContent);
         const ctx = document.getElementById('monteCarloChart').getContext('2d');
         const currentAge = {{ simulation_results.current_age }};
         const retirementAge = {{ simulation_results.retirement_age }};

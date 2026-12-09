@@ -248,6 +248,10 @@
     </div>
 </div>
 
+{# |json_script (never |safe): uploaded assumption labels must not break out of the <script>. #}
+{{ assumption_data|json_script:"assumption-data" }}
+{{ default_assumptions|json_script:"default-assumptions-data" }}
+
 <!-- JavaScript to convert UTC to local time -->
 <script>
 document.addEventListener('DOMContentLoaded', function() {
@@ -262,8 +266,8 @@ document.addEventListener('DOMContentLoaded', function() {
     });
 
     // Assumption mapping JavaScript
-    const assumptionData = {{ assumption_data_json|safe }};
-    const defaultAssumptions = {{ default_assumptions_json|safe }};
+    const assumptionData = JSON.parse(document.getElementById('assumption-data').textContent);
+    const defaultAssumptions = JSON.parse(document.getElementById('default-assumptions-data').textContent);
 
     // Handle mapping select changes
     document.querySelectorAll('.mapping-select').forEach(function(select) {
