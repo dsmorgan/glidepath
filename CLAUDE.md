@@ -534,6 +534,10 @@ Multi-account-type / 529 coverage (same file):
 - **EducationRulesetTests** — account-type on import + example seed
 - **VirtualFundAdminTests** — admin CRUD for providers/funds/compositions and price-refresh cooldown
 - **AccessControlTests** — owner-only scoping (IDOR hardening) on portfolio/upload routes
+- **MonteCarloRetirementTimingTests** — simulation for users at/past retirement age (drawdown starts now, both withdrawal modes) and contribution totals matching the simulated deposits
+- **BalanceInfoUnmappedTests** — `get_balance_info` reports "Unknown" positions as unmapped (modeling-page guard)
+- **RuleImportAtomicityTests** — failed rule imports leave no RuleSet; bad percent/age cells give a friendly error, not a 500
+- **RebalanceRoundingTests** — rebalance totals are summed in whole cents so a netted plan reports balanced
 - **HistoryTests** — year-end value XOR constraint and account-beats-symbol precedence, cash-flow attribution, flow-adjusted benchmark math, History page CRUD + admin-only benchmark gating, `capture_year_end_values` window/idempotency, chart-payload XSS hardening
 - **ChartPayloadXssTests** — every chart payload (portfolios, rules, assumptions, modeling, 529 dashboard) renders via `|json_script`; a `</script>` account number cannot break out
 - **InlineHandlerXssTests** — user data reaches inline `on*=` handlers only through `data-*` attributes (portfolio create/edit account numbers, fund tickers, benchmark names), and the funds sort/order query params are whitelisted

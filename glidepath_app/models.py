@@ -470,7 +470,8 @@ class Portfolio(models.Model):
         Reuses existing get_portfolio_analysis() logic.
 
         Returns:
-            dict with keys: total_balance, allocation, upload_date, days_since_upload, unmapped_positions
+            dict with keys: total_balance, allocation, upload_date, days_since_upload,
+            unmapped_positions (list of {'symbol', 'account_number', 'value'})
         """
         from .account_services import get_portfolio_analysis
         from django.utils import timezone
@@ -490,12 +491,27 @@ class Portfolio(models.Model):
         upload_date = latest_upload.upload_datetime if latest_upload else None
         days_since_upload = (timezone.now() - upload_date).days if upload_date else None
 
+        # get_portfolio_analysis puts symbols missing from the fund catalog in an
+        # "Unknown" asset class; those positions are unmapped. (Funds that exist
+        # but lack a category land in "Other" and are not counted here.)
+        unmapped_positions = [
+            {
+                'symbol': symbol['ticker'],
+                'account_number': symbol['account_number'],
+                'value': symbol['value'],
+            }
+            for detail in analysis.get('category_details', [])
+            if detail['asset_class'] == 'Unknown'
+            for symbol in detail['symbols']
+        ]
+
         return {
             'total_balance': analysis.get('total_value', 0),
-            'allocation': analysis.get('allocation', {}),
+            # Current dollar value by asset class (includes "Other"/"Unknown").
+            'allocation': analysis.get('class_breakdown', {}),
             'upload_date': upload_date,
             'days_since_upload': days_since_upload,
-            'unmapped_positions': analysis.get('unmapped_positions', [])
+            'unmapped_positions': unmapped_positions,
         }
 
     def get_current_age(self):

@@ -107,12 +107,15 @@ def run_monte_carlo_simulation(
     # Get current portfolio state
     analysis = get_portfolio_analysis(portfolio)
     starting_balance = float(analysis.get('total_value', 0))
-    current_allocation = analysis.get('allocation', {})
 
-    # Calculate age information
+    # Calculate age information. years_to_retirement is 0 or negative for
+    # someone already at or past retirement age; the simulation then draws down
+    # from today's balance, so "retirement" is clamped to now (path index 0).
     current_age = portfolio.get_current_age()
     retirement_age = portfolio.retirement_age
     years_to_retirement = retirement_age - current_age
+    already_retired = years_to_retirement <= 0
+    retirement_index = max(years_to_retirement, 0)
 
     # Get most recent upload date
     from .models import AccountUpload
@@ -128,14 +131,19 @@ def run_monte_carlo_simulation(
     upload_date = latest_upload.upload_datetime if latest_upload else None
     days_since_upload = (timezone.now() - upload_date).days if upload_date else None
 
-    # Calculate inflation-adjusted withdrawal amount for dollar mode
+    # First-year withdrawal. Later withdrawals grow with inflation.
+    withdrawal_percentage = None
     if withdrawal_mode == 'dollar':
-        # Project forward to retirement with inflation
-        base_withdrawal_amount = withdrawal_amount * ((1 + inflation_rate) ** years_to_retirement)
+        # The amount is in today's dollars: inflate it to the retirement year
+        # (no adjustment when already retired -- withdrawals start now).
+        base_withdrawal_amount = withdrawal_amount * ((1 + inflation_rate) ** retirement_index)
     else:
-        # For percent mode, we'll calculate based on retirement balance
         withdrawal_percentage = withdrawal_amount / 100.0
-        base_withdrawal_amount = None  # Will be calculated at retirement
+        if already_retired:
+            # Withdrawals start now, so the base is today's balance.
+            base_withdrawal_amount = starting_balance * withdrawal_percentage
+        else:
+            base_withdrawal_amount = None  # Set per path from the balance at retirement
 
     # Get glidepath rules
     ruleset = portfolio.ruleset
@@ -155,9 +163,8 @@ def run_monte_carlo_simulation(
             retirement_age=retirement_age,
             end_age=end_age,
             annual_contribution=float(annual_contribution),
-            withdrawal_mode=withdrawal_mode,
             base_withdrawal_amount=base_withdrawal_amount,
-            withdrawal_percentage=withdrawal_percentage if withdrawal_mode == 'percent' else None,
+            withdrawal_percentage=withdrawal_percentage,
             inflation_rate=inflation_rate,
             rules_by_age=rules_by_age,
             category_assumptions_cache=category_assumptions_cache
@@ -173,22 +180,14 @@ def run_monte_carlo_simulation(
     percentile_50 = _calculate_percentile_path(all_paths, 50)
     percentile_optimistic = _calculate_percentile_path(all_paths, optimistic_percentile)
 
-    # Calculate expected balances at key milestones
-    retirement_balances = [path[years_to_retirement][1] for path in all_paths]
+    # Calculate expected balances at key milestones. For someone already
+    # retired, the "balance at retirement" is today's balance (path index 0).
+    retirement_balances = [path[retirement_index][1] for path in all_paths]
     end_balances = [path[-1][1] for path in all_paths]
 
-    # Calculate total additional contributions (sum of all inflation-adjusted contributions until retirement)
-    # This is a geometric series: contribution * sum((1+inflation)^i for i in 0..years-1)
-    # Formula: contribution * ((1+r)^n - 1) / r
-    if inflation_rate > 0 and years_to_retirement > 0:
-        total_additional_contributions = float(annual_contribution) * (
-            ((1 + inflation_rate) ** years_to_retirement - 1) / inflation_rate
-        )
-    elif years_to_retirement > 0:
-        # If inflation is 0, just multiply
-        total_additional_contributions = float(annual_contribution) * years_to_retirement
-    else:
-        total_additional_contributions = 0
+    total_additional_contributions = _total_contributions(
+        current_age, retirement_age, float(annual_contribution), inflation_rate
+    )
 
     # Calculate inflation-adjusted annual withdrawal at retirement
     median_retirement_balance = np.median(retirement_balances)
@@ -209,11 +208,32 @@ def run_monte_carlo_simulation(
         'starting_balance': starting_balance,
         'current_age': current_age,
         'retirement_age': retirement_age,
+        'already_retired': already_retired,
         'upload_date': upload_date,
         'days_since_upload': days_since_upload,
         'total_additional_contributions': total_additional_contributions,
         'annual_withdrawal_at_retirement': annual_withdrawal_at_retirement
     }
+
+
+def _total_contributions(current_age, retirement_age, annual_contribution, inflation_rate):
+    """
+    Sum the contributions _run_single_simulation deposits before retirement.
+
+    The simulation steps one year at a time from current_age. A contribution is
+    deposited at the end of each year whose ending age is before retirement_age:
+    ages current_age + 1 through retirement_age - 1. That is
+    retirement_age - current_age - 1 contributions, not retirement_age - current_age:
+    today's balance already reflects the current year, and the year ending at
+    retirement_age is the first withdrawal year. Each contribution grows with
+    inflation. This mirrors the loop so the reported total matches the paths.
+    """
+    total = 0.0
+    contribution = annual_contribution
+    for _age in range(current_age + 1, retirement_age):
+        total += contribution
+        contribution *= (1 + inflation_rate)
+    return total
 
 
 def _build_category_assumptions_cache(rules_by_age):
@@ -320,7 +340,6 @@ def _run_single_simulation(
     retirement_age,
     end_age,
     annual_contribution,
-    withdrawal_mode,
     base_withdrawal_amount,
     withdrawal_percentage,
     inflation_rate,
@@ -330,6 +349,13 @@ def _run_single_simulation(
     """
     Run a single Monte Carlo simulation path.
 
+    Each step is one year. Years ending before retirement_age add a
+    contribution; every later year subtracts a withdrawal. The first withdrawal
+    is base_withdrawal_amount, or, in percent mode when it is None, the balance
+    reached at retirement times withdrawal_percentage. Each later withdrawal is
+    the previous one grown by inflation. When current_age is already at or past
+    retirement_age, withdrawals start in the first simulated year.
+
     Returns:
         list of (age, balance) tuples
     """
@@ -338,6 +364,7 @@ def _run_single_simulation(
 
     # Track the withdrawal amount (for inflation adjustment)
     current_withdrawal = base_withdrawal_amount
+    withdrawals_started = False
 
     # Track the contribution amount (for inflation adjustment)
     current_contribution = annual_contribution
@@ -360,19 +387,14 @@ def _run_single_simulation(
             balance += current_contribution
             # Inflate contribution for next year
             current_contribution = current_contribution * (1 + inflation_rate)
-        elif age >= retirement_age:
-            # Calculate withdrawal amount
-            if withdrawal_mode == 'percent':
-                # First year of retirement: calculate based on balance
-                if age == retirement_age:
-                    current_withdrawal = balance * withdrawal_percentage
-                else:
-                    # Subsequent years: inflate previous withdrawal
-                    current_withdrawal = current_withdrawal * (1 + inflation_rate)
-            else:
-                # Dollar mode: already inflation-adjusted to retirement, now continue inflating
-                if age > retirement_age:
-                    current_withdrawal = current_withdrawal * (1 + inflation_rate)
+        else:
+            if withdrawals_started:
+                # Subsequent years: inflate previous withdrawal
+                current_withdrawal = current_withdrawal * (1 + inflation_rate)
+            elif current_withdrawal is None:
+                # Percent mode, first year of retirement: based on the balance reached
+                current_withdrawal = balance * withdrawal_percentage
+            withdrawals_started = True
 
             # Subtract withdrawal
             balance -= current_withdrawal

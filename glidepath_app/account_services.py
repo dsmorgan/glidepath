@@ -4,7 +4,7 @@ import csv
 import logging
 import re
 from io import StringIO
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from django.db import transaction
 from django.db.models import Sum, DecimalField
 from django.db.models.functions import Coalesce
@@ -1063,6 +1063,16 @@ def _recommended_funds_for_category(portfolio: Portfolio, asset_class_name: str,
     ]
 
 
+def _to_cents(amount) -> int:
+    """Dollar amount (float or Decimal) -> whole cents, rounded half-up."""
+    return int(Decimal(str(amount)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP) * 100)
+
+
+def _from_cents(cents: int) -> float:
+    """Whole cents -> dollars as a float with exactly two decimal places."""
+    return float(Decimal(cents) / 100)
+
+
 def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) -> dict:
     """
     Calculate rebalance recommendations based on tolerance threshold with account-aware allocation.
@@ -1080,6 +1090,10 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
         - total_buys: total dollar amount to buy
         - total_sells: total dollar amount to sell
         - net_balanced: whether sells and buys are balanced
+
+    Trade amounts are computed in whole cents, so every reported amount is the
+    exact sum of its account allocations and net_balanced compares the totals
+    the user sees, not unrounded floats.
     """
     # Get portfolio analysis data
     analysis_data = get_portfolio_analysis(portfolio)
@@ -1134,6 +1148,7 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
             'target_dollar': target_dollar,
             'pct_diff': pct_diff,
             'dollar_diff': dollar_diff,
+            'diff_cents': _to_cents(dollar_diff),
             'exceeds_tolerance': exceeds_tolerance,
         })
 
@@ -1159,24 +1174,24 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
         if include:
             rebalance_categories.append(cat)
 
-    # Calculate recommendations from rebalance categories with account-aware allocation
+    # Calculate recommendations from rebalance categories with account-aware allocation.
+    # All money below is integer cents (see _to_cents) so sums are exact.
     recommendations = []
     total_sells = 0
-    total_buys = 0
 
-    # Track available cash in each account from sells
+    # Track available cash (cents) in each account from sells
     account_cash_available = {}
 
     # Process SELLS first to determine account allocations
     for cat in rebalance_categories:
-        if cat['dollar_diff'] < 0:
+        if cat['diff_cents'] < 0:
             # Need to sell
             category_name = cat['category']
             asset_class_name = cat['asset_class']
-            sell_amount_needed = abs(cat['dollar_diff'])
+            sell_amount_needed = -cat['diff_cents']
 
             # Find all accounts with holdings in this category
-            account_holdings = {}  # account_number -> value
+            account_holdings = {}  # account_number -> value in cents
             category_funds = []
 
             for cat_detail in analysis_data['category_details']:
@@ -1185,7 +1200,7 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
                     # Collect holdings by account
                     for symbol_item in symbols:
                         acct = symbol_item.get('account_number')
-                        value = symbol_item.get('value', 0)
+                        value = _to_cents(symbol_item.get('value', 0))
                         if acct not in account_holdings:
                             account_holdings[acct] = 0
                         account_holdings[acct] += value
@@ -1213,7 +1228,7 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
                 sell_from_account = min(remaining_to_sell, account_balance)
                 account_allocations.append({
                     'account_number': account_number,
-                    'amount': round(sell_from_account, 2)
+                    'amount': _from_cents(sell_from_account)
                 })
 
                 # Track available cash for buying
@@ -1226,7 +1241,7 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
             total_sells += sell_amount_needed
             recommendations.append({
                 'action': 'Sell',
-                'amount': round(sell_amount_needed, 2),
+                'amount': _from_cents(sell_amount_needed),
                 'category': category_name,
                 'asset_class': asset_class_name,
                 'tagged': True,
@@ -1235,7 +1250,7 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
             })
 
     # Process BUYS with account-aware allocation
-    buy_list = [cat for cat in rebalance_categories if cat['dollar_diff'] > 0]
+    buy_list = [cat for cat in rebalance_categories if cat['diff_cents'] > 0]
 
     # Also add untagged categories that need balancing
     untagged_categories = [cat for cat in all_categories if cat not in rebalance_categories]
@@ -1243,7 +1258,7 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
     # Net the tagged sells against the tagged buy deficits. Rebalancing is a
     # cash-neutral exchange, so any imbalance is closed by also trading
     # categories that are within tolerance (never past their own target).
-    planned_buys = sum(cat['dollar_diff'] for cat in buy_list)
+    planned_buys = sum(cat['diff_cents'] for cat in buy_list)
     net = total_sells - planned_buys
     if net > 0:
         # More sells than buys - add buy recommendations for untagged categories
@@ -1251,13 +1266,13 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
         for cat in reversed(untagged_categories):
             if remaining <= 0:
                 break
-            max_buy = cat['target_dollar'] - cat['actual_dollar']
+            max_buy = cat['diff_cents']
             if max_buy > 0:
                 buy_amount = min(remaining, max_buy)
                 buy_list.append({
                     'category': cat['category'],
                     'asset_class': cat['asset_class'],
-                    'dollar_diff': buy_amount,
+                    'diff_cents': buy_amount,
                     'is_untagged': True
                 })
                 remaining -= buy_amount
@@ -1268,7 +1283,7 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
         for cat in untagged_categories:
             if remaining <= 0:
                 break
-            max_sell = cat['actual_dollar'] - cat['target_dollar']
+            max_sell = -cat['diff_cents']
             if max_sell > 0:
                 sell_amount = min(remaining, max_sell)
 
@@ -1280,7 +1295,7 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
                         symbols = cat_detail.get('symbols', [])
                         for symbol_item in symbols:
                             acct = symbol_item.get('account_number')
-                            value = symbol_item.get('value', 0)
+                            value = _to_cents(symbol_item.get('value', 0))
                             if acct not in account_holdings:
                                 account_holdings[acct] = 0
                             account_holdings[acct] += value
@@ -1300,7 +1315,7 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
                     sell_from_account = min(remaining_to_sell, account_balance)
                     account_allocations.append({
                         'account_number': account_number,
-                        'amount': round(sell_from_account, 2)
+                        'amount': _from_cents(sell_from_account)
                     })
                     if account_number not in account_cash_available:
                         account_cash_available[account_number] = 0
@@ -1310,7 +1325,7 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
                 total_sells += sell_amount
                 recommendations.append({
                     'action': 'Sell',
-                    'amount': round(sell_amount, 2),
+                    'amount': _from_cents(sell_amount),
                     'category': cat['category'],
                     'asset_class': cat['asset_class'],
                     'tagged': False,
@@ -1320,7 +1335,7 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
                 remaining -= sell_amount
 
     # Sort buy_list by deficit amount (largest first)
-    buy_list.sort(key=lambda x: x['dollar_diff'], reverse=True)
+    buy_list.sort(key=lambda x: x['diff_cents'], reverse=True)
 
     # Now allocate available cash to buys
     # Sort accounts by available cash (smallest first)
@@ -1331,6 +1346,9 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
         _education_provider_ids(portfolio) if portfolio.account_type == 'education' else None
     )
 
+    # Cents already allocated to each buy recommendation, keyed by (asset_class, category)
+    buy_allocated = {}
+
     for account_number, available_cash in sorted_accounts_by_cash:
         remaining_cash = available_cash
 
@@ -1339,7 +1357,8 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
             if remaining_cash <= 0:
                 break
 
-            buy_amount = buy_cat['dollar_diff']
+            buy_amount = buy_cat['diff_cents']
+            buy_key = (buy_cat['asset_class'], buy_cat['category'])
             # Check if this buy recommendation already exists
             existing_rec = next((r for r in recommendations if r['action'] == 'Buy' and
                                r['category'] == buy_cat['category'] and
@@ -1351,16 +1370,16 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
                     existing_rec['account_allocations'] = []
 
                 # Calculate how much has already been allocated to this category
-                already_allocated = sum(alloc['amount'] for alloc in existing_rec['account_allocations'])
-                remaining_to_allocate = buy_amount - already_allocated
+                remaining_to_allocate = buy_amount - buy_allocated[buy_key]
 
                 # Only allocate if we haven't reached the category target yet
                 if remaining_to_allocate > 0:
                     allocate_amount = min(remaining_cash, remaining_to_allocate)
                     existing_rec['account_allocations'].append({
                         'account_number': account_number,
-                        'amount': round(allocate_amount, 2)
+                        'amount': _from_cents(allocate_amount)
                     })
+                    buy_allocated[buy_key] += allocate_amount
                     remaining_cash -= allocate_amount
             else:
                 # Create new buy recommendation
@@ -1380,29 +1399,31 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
 
                 recommendations.append({
                     'action': 'Buy',
-                    'amount': round(buy_amount, 2),
+                    'amount': _from_cents(allocate_amount),  # final funded total set below
                     'category': buy_cat['category'],
                     'asset_class': buy_cat['asset_class'],
                     'tagged': not buy_cat.get('is_untagged', False),
                     'account_allocations': [{
                         'account_number': account_number,
-                        'amount': round(allocate_amount, 2)
+                        'amount': _from_cents(allocate_amount)
                     }],
                     'funds': recommended_funds
                 })
+                buy_allocated[buy_key] = allocate_amount
                 remaining_cash -= allocate_amount
 
     # A buy is only actionable up to the cash the sells free — report the funded
     # amount (not the raw category deficit) so the plan stays cash-neutral.
+    total_buys = 0
     for rec in recommendations:
         if rec['action'] == 'Buy':
-            funded = sum(alloc['amount'] for alloc in rec.get('account_allocations', []))
-            rec['amount'] = round(funded, 2)
-    total_buys = sum(rec['amount'] for rec in recommendations if rec['action'] == 'Buy')
+            funded = buy_allocated[(rec['asset_class'], rec['category'])]
+            rec['amount'] = _from_cents(funded)
+            total_buys += funded
 
     return {
         'recommendations': recommendations,
-        'total_buys': total_buys,
-        'total_sells': total_sells,
-        'net_balanced': abs(total_sells - total_buys) < 0.01,
+        'total_buys': _from_cents(total_buys),
+        'total_sells': _from_cents(total_sells),
+        'net_balanced': total_sells == total_buys,
     }
