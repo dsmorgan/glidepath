@@ -108,6 +108,29 @@ docker-compose run --rm web python manage.py test
 
 ## Configuration
 
+### Environment variables
+
+Glidepath reads its deployment settings from the environment. Local development
+needs none of them: `docker-compose up` runs in development mode by default.
+For a deployment, copy `.env.example` to `.env`, fill it in, and pass it to the
+container (for example with `env_file: .env` in `docker-compose.yml`).
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `GLIDEPATH_DEBUG` | `true` | Set `false` in production. Makes the secret key and allowed hosts required and marks cookies Secure. |
+| `GLIDEPATH_SECRET_KEY` | dev-only key | Django secret key. Required when `GLIDEPATH_DEBUG=false`. |
+| `GLIDEPATH_ALLOWED_HOSTS` | `localhost,127.0.0.1` | Comma-separated host names. Required when `GLIDEPATH_DEBUG=false`. |
+| `GLIDEPATH_CSRF_TRUSTED_ORIGINS` | empty | Comma-separated origins, such as `https://glidepath.example.com`. |
+| `GLIDEPATH_DB_PATH` | `db.sqlite3` in the source tree | SQLite file. In production, put it on a volume outside the source tree. |
+| `GLIDEPATH_HSTS_SECONDS` | `0` | HSTS max-age. Off by default because the HTTPS proxy usually sends HSTS. |
+
+Run Glidepath behind an HTTPS reverse proxy that sets `X-Forwarded-Proto`.
+`docker-compose.yml` publishes port 8000 on `127.0.0.1` only, so the proxy is
+the only way in. To check a production configuration, run
+`python manage.py check --deploy` with the production environment set. Expect
+two warnings, both handled by the proxy: `security.W004` (HSTS) and
+`security.W008` (HTTPS redirect).
+
 ### OAuth2/OIDC Setup
 
 To enable OAuth authentication:
