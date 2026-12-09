@@ -5,7 +5,18 @@
 services:
   web:
     build: .
+    # Published on loopback only. Expose the app through an HTTPS reverse proxy,
+    # never directly: Django trusts the proxy's X-Forwarded-Proto header.
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - .:/app:Z
+    # With no environment the app runs in development mode (DEBUG on). For a
+    # deployment, set these (see .env.example), for example through `env_file: .env`:
+    # environment:
+    #   GLIDEPATH_DEBUG: "false"
+    #   GLIDEPATH_SECRET_KEY: "<50+ random characters>"
+    #   GLIDEPATH_ALLOWED_HOSTS: "glidepath.example.com"
+    #   GLIDEPATH_CSRF_TRUSTED_ORIGINS: "https://glidepath.example.com"
+    #   GLIDEPATH_DB_PATH: "/data/db.sqlite3"
+    #   GLIDEPATH_HSTS_SECONDS: "0"
