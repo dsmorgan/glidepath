@@ -2,7 +2,7 @@ import csv
 import io
 import os
 import re
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Dict, Optional
 
 import openpyxl
@@ -26,10 +26,23 @@ ASSET_CLASSES = ["Stocks", "Bonds", "Crypto", "Other"]
 def _parse_percent(value: str) -> Decimal:
     if value is None or value == "":
         return Decimal("0")
+    raw = value
     value = value.strip()
     if value.endswith("%"):
         value = value[:-1]
-    return Decimal(value).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    # decimal.InvalidOperation is an ArithmeticError, not a ValueError; convert
+    # it so callers report a validation message instead of crashing.
+    try:
+        return Decimal(value).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        raise ValueError(f"Invalid percentage '{raw}'") from None
+
+
+def _parse_age(value, column: str) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"Invalid {column} value '{value or ''}'") from None
 
 
 def _normalize_header(header: str) -> str:
@@ -52,9 +65,6 @@ def import_glidepath_rules(file_obj, account_type: str = "retirement") -> RuleSe
         account_type = "retirement"
     name = os.path.splitext(os.path.basename(getattr(file_obj, "name", "") or "rules"))[0]
     name = name or "rules"
-    ruleset = RuleSet.objects.create(
-        name=_unique_ruleset_name(name), account_type=account_type
-    )
 
     text = io.TextIOWrapper(file_obj, encoding="utf-8")
     reader = csv.DictReader(text)
@@ -69,8 +79,8 @@ def import_glidepath_rules(file_obj, account_type: str = "retirement") -> RuleSe
 
     rows = []
     for row in reader:
-        gt = int(row["gt-retire-age"])
-        lt = int(row["lt-retire-age"])
+        gt = _parse_age(row["gt-retire-age"], "gt-retire-age")
+        lt = _parse_age(row["lt-retire-age"], "lt-retire-age")
         gt = max(-100, gt)
         lt = min(100, lt)
         if gt >= lt:
@@ -88,7 +98,12 @@ def import_glidepath_rules(file_obj, account_type: str = "retirement") -> RuleSe
     if current != 100:
         raise ValueError(f"Missing rules for ages {current} to 100")
 
+    # Create the RuleSet inside the transaction: any validation error below
+    # rolls it back with the rules, so a failed import leaves nothing behind.
     with transaction.atomic():
+        ruleset = RuleSet.objects.create(
+            name=_unique_ruleset_name(name), account_type=account_type
+        )
         for gt, lt, row in rows:
             rule = GlidepathRule.objects.create(
                 ruleset=ruleset, gt_retire_age=gt, lt_retire_age=lt
