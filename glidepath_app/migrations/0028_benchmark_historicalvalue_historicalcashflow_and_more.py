@@ -69,7 +69,7 @@ class Migration(migrations.Migration):
         ),
         migrations.AddConstraint(
             model_name='historicalvalue',
-            constraint=models.CheckConstraint(check=models.Q(models.Q(('account_number', ''), models.Q(('symbol', ''), _negated=True)), models.Q(models.Q(('account_number', ''), _negated=True), ('symbol', '')), _connector='OR'), name='historicalvalue_account_xor_symbol'),
+            constraint=models.CheckConstraint(condition=models.Q(models.Q(('account_number', ''), models.Q(('symbol', ''), _negated=True)), models.Q(models.Q(('account_number', ''), _negated=True), ('symbol', '')), _connector='OR'), name='historicalvalue_account_xor_symbol'),
         ),
         migrations.AddConstraint(
             model_name='historicalvalue',

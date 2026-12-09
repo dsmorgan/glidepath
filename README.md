@@ -15,7 +15,7 @@ Glidepath allows users to:
 
 ## Architecture
 
-- **Backend**: Django 4.2 with SQLite database
+- **Backend**: Django 5.2 LTS with SQLite database
 - **Frontend**: HTML/Tailwind CSS with HTMX for dynamic interactions
 - **Authentication**: OAuth2/OIDC or local authentication
 - **Deployment**: Docker/Podman with docker-compose

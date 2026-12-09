@@ -562,7 +562,7 @@ class HistoricalValue(models.Model):
         constraints = [
             models.CheckConstraint(
                 name="historicalvalue_account_xor_symbol",
-                check=(
+                condition=(
                     (models.Q(account_number="") & ~models.Q(symbol=""))
                     | (~models.Q(account_number="") & models.Q(symbol=""))
                 ),

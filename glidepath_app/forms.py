@@ -1,5 +1,6 @@
 from decimal import Decimal
 from django import forms
+from django.db import models
 from .models import (
     APISettings, Fund, AssetCategory, User, IdentityProvider, AccountUpload,
     Portfolio, RuleSet, AssumptionUpload, SessionSettings,
@@ -9,6 +10,17 @@ from django.contrib.auth.hashers import make_password
 
 
 _INPUT = 'w-full border border-gray-300 rounded-md p-2'
+
+
+def _https_url_formfield(db_field, **kwargs):
+    """ModelForm formfield_callback: scheme-less URLs get https://.
+
+    Django 6.0 changes forms.URLField's default scheme from http to https;
+    opting in now matches that default and silences the 5.x deprecation.
+    """
+    if isinstance(db_field, models.URLField):
+        kwargs.setdefault('assume_scheme', 'https')
+    return db_field.formfield(**kwargs)
 
 
 class GlidepathRuleUploadForm(forms.Form):
@@ -222,6 +234,7 @@ class IdentityProviderForm(forms.ModelForm):
 
     class Meta:
         model = IdentityProvider
+        formfield_callback = _https_url_formfield
         fields = [
             'name', 'type', 'auto_provision_users', 'disabled',
             'client_id', 'client_secret', 'authorization_url', 'token_url',
@@ -461,6 +474,7 @@ class FundProviderForm(forms.ModelForm):
 
     class Meta:
         model = FundProvider
+        formfield_callback = _https_url_formfield
         fields = ['name', 'slug', 'price_source_url', 'price_scraper', 'notes']
         widgets = {
             'name': forms.TextInput(attrs={'class': _INPUT, 'placeholder': 'NY 529 Direct Plan'}),

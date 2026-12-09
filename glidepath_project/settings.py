@@ -59,6 +59,12 @@ DATABASES = {
 
 STATIC_URL = 'static/'
 
+# Django 5.0 changed the USE_TZ default from False to True. This app stores and
+# compares naive local datetimes (auto_now fields, datetime.now()), so keep the
+# pre-5.0 behavior explicitly. Moving to timezone-aware datetimes is a deliberate
+# later migration: it needs a data conversion for existing rows, not a flag flip.
+USE_TZ = False
+
 # Logging configuration for debugging
 LOGGING = {
     'version': 1,
