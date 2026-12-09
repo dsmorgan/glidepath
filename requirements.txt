@@ -1,9 +1,10 @@
-Django>=4.2,<5.0
+Django>=5.2,<5.3
 
 # Financial data libraries
-yfinance>=0.2.40
-pandas>=2.0.0
-lxml[html_clean]>=4.9.0
-beautifulsoup4>=4.12.0
-requests>=2.31.0
-openpyxl>=3.1.0
+yfinance>=0.2.40,<0.3
+pandas>=2.2,<3
+numpy<3
+lxml[html_clean]>=4.9.0,<7
+beautifulsoup4>=4.12.0,<5
+requests>=2.31.0,<3
+openpyxl>=3.1.0,<4
