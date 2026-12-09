@@ -201,9 +201,10 @@
 
 {% if projection.available %}
 <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+{{ projection_chart|json_script:"projection-chart-data" }}
 <script>
 (function () {
-    const data = {{ projection_json|safe }};
+    const data = JSON.parse(document.getElementById('projection-chart-data').textContent);
     const ctx = document.getElementById('projectionChart');
     if (!ctx || !data.years.length) return;
     new Chart(ctx, {

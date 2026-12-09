@@ -9,6 +9,7 @@ from django.db import transaction
 from django.http import HttpResponse, JsonResponse, HttpResponseForbidden
 from django.shortcuts import render, redirect
 from django.urls import reverse
+from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.http import require_POST, require_http_methods
 from django.views.decorators.csrf import csrf_exempt
 from django.core.paginator import Paginator, EmptyPage, PageNotAnInteger
@@ -362,9 +363,10 @@ def rules_view(request):
         "selected_set": selected_set,
         "is_education": is_education,
         "time_window_label": time_window_label,
-        "class_chart": json.dumps(class_chart),
-        "category_chart": json.dumps(category_chart),
-        "class_pie_chart": json.dumps(pie_chart),
+        # Rendered with |json_script in rules.html (never |safe).
+        "class_chart": class_chart,
+        "category_chart": category_chart,
+        "class_pie_chart": pie_chart,
         "years_born": years_born,
         "age_options": age_options,
         "age_label": age_label,
@@ -784,14 +786,15 @@ def assumptions_view(request):
         'current_user': current_user,
         'is_admin': is_admin,
         'assumptions_mapping': assumptions_mapping,
-        'assumption_data_json': json.dumps(assumption_data_json),
-        'default_assumptions_json': json.dumps({
+        # Rendered with |json_script in assumptions.html (never |safe).
+        'assumption_data': assumption_data_json,
+        'default_assumptions': {
             class_name: {
                 'mean_return': assump['mean_return'] * 100,
                 'std_dev': assump['std_dev'] * 100
             }
             for class_name, assump in ASSET_CLASS_ASSUMPTIONS.items()
-        }),
+        },
     }
 
     return render(request, "glidepath_app/assumptions.html", context)
@@ -885,10 +888,9 @@ def portfolios_view(request):
 
         # Get portfolio analysis if a portfolio is selected
         if selected_portfolio:
+            # The template serializes the chart payloads with |json_script:
+            # account numbers and tickers come from user uploads.
             analysis_data = get_portfolio_analysis(selected_portfolio)
-            # Serialize category_details to JSON for JavaScript consumption
-            if analysis_data and 'category_details' in analysis_data:
-                analysis_data['category_details_json'] = json.dumps(analysis_data['category_details'])
 
             # Rebalance recommendations for every account type. For 529s these are
             # advisory: you rebalance by exchanging whole portfolios (NYSaves caps
@@ -1265,10 +1267,11 @@ def education_dashboard(request, portfolio_id):
         'portfolio': portfolio,
         'analysis_data': analysis_data,
         'projection': projection,
-        'projection_json': json.dumps({
+        # Rendered with |json_script in education_dashboard.html (never |safe).
+        'projection_chart': {
             'years': projection.get('years', []),
             'balances': projection.get('balances', []),
-        }),
+        },
         'holdings': holdings,
         'provider': provider,
         'price_age_days': price_age_days,
@@ -1525,11 +1528,6 @@ def download_portfolio_csv(request, portfolio_id):
     return response
 
 
-def modeling_view(request):
-    """Modeling view - run investment simulations and modeling."""
-    return render(request, "glidepath_app/modeling.html")
-
-
 def login_view(request):
     """Login view - handle user authentication."""
     # If already logged in, redirect to home
@@ -1557,7 +1555,8 @@ def login_view(request):
                 error = "This account uses external authentication."
             # Verify password
             elif check_password(password, user.password):
-                # Set session
+                # New session key on login (prevents session fixation).
+                request.session.cycle_key()
                 request.session['user_id'] = str(user.id)
                 request.session['username'] = user.username
                 request.session['user_email'] = user.email
@@ -1796,7 +1795,7 @@ def oauth_callback(request, provider_id):
     logger.info(f"Exchanging code for tokens at: {provider.token_url}")
 
     try:
-        token_response = requests.post(provider.token_url, data=token_data)
+        token_response = requests.post(provider.token_url, data=token_data, timeout=15)
         logger.info(f"Token response status: {token_response.status_code}")
 
         token_response.raise_for_status()
@@ -1832,7 +1831,7 @@ def oauth_callback(request, provider_id):
             userinfo_url = provider.authorization_url.replace('/authorize', '/userinfo').replace('/oauth/authorize', '/oauth/userinfo')
             logger.info(f"Userinfo URL: {userinfo_url}")
             headers = {'Authorization': f'Bearer {access_token}'}
-            userinfo_response = requests.get(userinfo_url, headers=headers)
+            userinfo_response = requests.get(userinfo_url, headers=headers, timeout=15)
             logger.info(f"Userinfo response status: {userinfo_response.status_code}")
             if userinfo_response.status_code == 200:
                 user_info = userinfo_response.json()
@@ -1923,7 +1922,8 @@ def oauth_callback(request, provider_id):
         if user.disabled:
             return HttpResponseForbidden("This account has been disabled.")
 
-        # Log the user in
+        # Log the user in under a new session key (prevents session fixation).
+        request.session.cycle_key()
         request.session['user_id'] = str(user.id)
         request.session['username'] = user.username
         request.session['user_email'] = user.email
@@ -2148,17 +2148,22 @@ def delete_identity_provider(request, provider_id):
 
 
 @require_POST
+@admin_required
 def select_user(request, user_id):
-    """Select a user for filtering accounts, portfolios, and models."""
+    """Select a user for filtering accounts, portfolios, and models (admin only)."""
     try:
         user = User.objects.get(id=user_id)
         request.session['selected_user_id'] = str(user.id)
     except User.DoesNotExist:
         pass
 
-    # Get the referer URL or default to home
-    referer = request.META.get('HTTP_REFERER', '/')
-    return redirect(referer)
+    # Return to the referring page only if it is on this site (no open redirect).
+    referer = request.META.get('HTTP_REFERER', '')
+    if url_has_allowed_host_and_scheme(
+        referer, allowed_hosts={request.get_host()}, require_https=request.is_secure()
+    ):
+        return redirect(referer)
+    return redirect('home')
 
 
 def download_funds_csv(request):
@@ -2418,13 +2423,14 @@ def modeling_view(request):
                     )
 
                     # Prepare chart data
-                    simulation_results['chart_data'] = json.dumps({
+                    # Rendered with |json_script in modeling.html (never |safe).
+                    simulation_results['chart_data'] = {
                         'percentile_pessimistic': simulation_results['percentile_pessimistic'],
                         'percentile_50': simulation_results['percentile_50'],
                         'percentile_optimistic': simulation_results['percentile_optimistic'],
                         'pessimistic_label': f'{pessimistic_percentile}th Percentile (Pessimistic)',
                         'optimistic_label': f'{optimistic_percentile}th Percentile (Optimistic)',
-                    })
+                    }
             except (ValueError, InvalidOperation) as e:
                 errors.append(f"Invalid input: {str(e)}")
             except Exception as e:
