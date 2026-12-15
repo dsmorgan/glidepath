@@ -274,6 +274,9 @@ class PushTests(SimpleTestCase):
         self.assertNotIn("secret-token", "\n".join(logs.output))
 
 
+CAPTURE = "glidepath_app.management.commands.capture_year_end_values"
+
+
 class CaptureYearEndPickTests(TestCase):
     """capture_year_end_values takes the upload closest to midnight on Jan 1.
 
@@ -284,35 +287,43 @@ class CaptureYearEndPickTests(TestCase):
         from glidepath_app.models import User
         self.user = User.objects.create(username="ye", email="ye@example.com")
 
-    def upload(self, when, value):
+    def upload(self, when, value, account="A1", symbols=("VTI",)):
         from glidepath_app.models import AccountPosition, AccountUpload
         up = AccountUpload.objects.create(user=self.user, file_datetime="x",
                                           upload_type="fidelity", filename="f.csv",
-                                          entry_count=1)
+                                          entry_count=len(symbols))
         # upload_datetime is auto_now_add, so set it with update().
         AccountUpload.objects.filter(id=up.id).update(upload_datetime=when)
-        AccountPosition.objects.create(upload=up, account_number="A1", symbol="VTI",
-                                       description="", quantity="1", current_value=value)
+        for symbol in symbols:
+            AccountPosition.objects.create(upload=up, account_number=account, symbol=symbol,
+                                           description="", quantity="1", current_value=value)
 
-    def capture(self):
+    def capture(self, *args, today=date(2026, 3, 1)):
+        """Run the command as if on ``today``; return (value, output, error)."""
         from glidepath_app.models import HistoricalValue
         out = StringIO()
-        call_command("capture_year_end_values", "--year", "2025", "--username", "ye",
-                     stdout=out)
+        error = None
+        with mock.patch(CAPTURE + "._today", return_value=today):
+            try:
+                call_command("capture_year_end_values", "--username", "ye", *args,
+                             stdout=out)
+            except CommandError as exc:
+                error = str(exc)
         entry = HistoricalValue.objects.filter(user=self.user, year=2025,
                                                account_number="A1").first()
-        return (entry.value if entry else None), out.getvalue()
+        return (entry.value if entry else None), out.getvalue(), error
 
     def test_december_only(self):
         self.upload(datetime(2025, 12, 29, 18, 0), "100")
-        value, out = self.capture()
+        value, out, error = self.capture()
         self.assertEqual(value, Decimal("100.00"))
         self.assertIn("upload of 2025-12-29, 2.2 days", out)
         self.assertNotIn("may differ", out)
+        self.assertIsNone(error)
 
     def test_january_only(self):
         self.upload(datetime(2026, 1, 3, 12, 0), "200")
-        value, out = self.capture()
+        value, out, error = self.capture()
         self.assertEqual(value, Decimal("200.00"))
         self.assertIn("upload of 2026-01-03, 2.5 days", out)
 
@@ -326,14 +337,69 @@ class CaptureYearEndPickTests(TestCase):
         self.upload(datetime(2025, 12, 20, 12, 0), "100")   # 11.5 days before
         self.upload(datetime(2026, 1, 2, 9, 0), "200")      # 1.4 days after
         self.upload(datetime(2026, 1, 25, 9, 0), "300")
-        value, out = self.capture()
+        value, out, error = self.capture()
         self.assertEqual(value, Decimal("200.00"))
         self.assertNotIn("may differ", out)
+        self.assertIsNone(error)
 
-    def test_gap_over_seven_days_warns(self):
+    def test_far_upload_waits_before_last_day(self):
+        self.upload(datetime(2025, 12, 15, 12, 0), "100")   # 16.5 days before
+        for day in (8, 20):
+            value, out, error = self.capture(today=date(2026, 1, day))
+            self.assertIsNone(value)
+            self.assertIsNone(error)
+            self.assertIn("waiting for a closer upload", out)
+            self.assertIn("1 waiting for a closer upload", out)
+
+    def test_close_upload_recorded_before_last_day(self):
+        self.upload(datetime(2025, 12, 30, 12, 0), "100")
+        value, _, error = self.capture(today=date(2026, 1, 8))
+        self.assertEqual(value, Decimal("100.00"))
+        self.assertIsNone(error)
+
+    def test_last_day_records_best_and_exits_non_zero(self):
         self.upload(datetime(2025, 12, 15, 12, 0), "100")   # 16.5 days before
         self.upload(datetime(2026, 1, 20, 12, 0), "200")    # 19.5 days after
-        value, out = self.capture()
+        value, out, error = self.capture(today=date(2026, 1, 21))
         self.assertEqual(value, Decimal("100.00"))
         self.assertIn("16.5 days from the year end, so", out)
         self.assertIn("may differ", out)
+        self.assertIn("more than 7 days", error)
+        self.assertIn("ye A1 (16.5 days)", error)
+
+    def test_explicit_final_or_year_records_far_upload(self):
+        from glidepath_app.models import HistoricalValue
+        self.upload(datetime(2025, 12, 15, 12, 0), "100")
+        for args in (("--final",), ("--year", "2025")):
+            HistoricalValue.objects.all().delete()
+            value, _, error = self.capture(*args, today=date(2026, 1, 9))
+            self.assertEqual(value, Decimal("100.00"), args)
+            self.assertIn("more than 7 days", error)
+
+    def test_blank_closest_upload_falls_back_to_next_closest(self):
+        self.upload(datetime(2025, 12, 31, 12, 0), "")      # closest, no value
+        self.upload(datetime(2026, 1, 2, 12, 0), "0")       # next, zero
+        self.upload(datetime(2025, 12, 28, 12, 0), "150")   # next, usable
+        value, out, error = self.capture()
+        self.assertEqual(value, Decimal("150.00"))
+        self.assertIn("upload of 2025-12-28", out)
+
+    def test_no_usable_value_is_counted(self):
+        self.upload(datetime(2025, 12, 31, 12, 0), "")
+        self.upload(datetime(2026, 1, 2, 12, 0), "-5")
+        value, out, error = self.capture()
+        self.assertIsNone(value)
+        self.assertIn("1 had no usable value", out)
+
+    def test_already_existed_counts_each_account_once(self):
+        from glidepath_app.models import HistoricalValue
+        # Several uploads and positions per account: Meta.ordering must not
+        # turn DISTINCT into one row per position.
+        for when in (datetime(2025, 12, 30), datetime(2026, 1, 2)):
+            self.upload(when, "10", account="A1", symbols=("VTI", "BND", "VXUS"))
+            self.upload(when, "10", account="B2", symbols=("VTI", "BND"))
+        HistoricalValue.objects.create(user=self.user, year=2025, account_number="A1",
+                                       value=Decimal("1"))
+        _, out, error = self.capture()
+        self.assertIn("Captured 1 account value(s) for 2025; 1 already existed;", out)
+        self.assertIsNone(error)

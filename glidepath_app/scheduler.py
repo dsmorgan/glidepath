@@ -23,6 +23,8 @@ from typing import Callable, Optional
 from django.conf import settings
 from django.utils import timezone
 
+from glidepath_app.management.commands import capture_year_end_values
+
 # Under glidepath_app, so the LOGGING setting's console handler prints it once.
 logger = logging.getLogger(__name__)
 
@@ -74,11 +76,13 @@ def parse_time(raw: str) -> dtime:
 
 def _year_end_window(day: date) -> bool:
     # capture_year_end_values records the upload closest to midnight on
-    # January 1 and never overwrites: the first successful run wins for good.
-    # Starting on January 8 gives early-January uploads (which can be closer
-    # than the last December one) a week to arrive. The daily repeats through
-    # January 21 only retry a run that failed or found no upload.
-    return day.month == 1 and 8 <= day.day <= 21
+    # January 1 and never overwrites. Starting on January 8 gives
+    # early-January uploads a week to arrive. Until the last day it waits for
+    # an upload within 7 days of the year end; on January 21 it records the
+    # best one it has.
+    return (day.month == 1
+            and capture_year_end_values.WINDOW_FIRST_DAY <= day.day
+            <= capture_year_end_values.WINDOW_LAST_DAY)
 
 
 JOB_DEFAULTS = [

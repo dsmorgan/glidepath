@@ -295,10 +295,10 @@ encrypts the stored secrets in place; without the key it refuses to run.
 git pull
 GLIDEPATH_BUILD_COMMIT=$(git rev-parse --short HEAD) podman compose -f compose.prod.yml build
 
-# Stop the app, then back up the database before migrating.
+# Stop the app (and the scheduler, if you run it), then back up the database
+# before migrating.
 podman compose -f compose.prod.yml stop web
-podman compose -f compose.prod.yml run --rm web python -c \
-  "import sqlite3, time; sqlite3.connect('file:/data/db.sqlite3?mode=ro', uri=True).backup(sqlite3.connect(time.strftime('/data/pre-upgrade-%Y%m%d-%H%M%S.sqlite3')))"
+podman compose -f compose.prod.yml run --rm web python manage.py backup_db --dest /data/pre-upgrade
 podman compose -f compose.prod.yml run --rm web python manage.py migrate
 
 # --force-recreate starts the new image, not the old one.
@@ -306,11 +306,12 @@ podman compose -f compose.prod.yml up -d --force-recreate
 curl -H 'Host: glidepath.example.com' http://127.0.0.1:8000/healthz
 ```
 
-The backup opens the database read-only (`mode=ro`), so a wrong path fails
-with an error instead of backing up a new, empty database. The copy lands next
-to the database on the volume, so you can restore it if a migration goes
-wrong. It doesn't replace off-host backups, and the copies accumulate: one per
-upgrade. Delete old ones by hand for now.
+`backup_db` fails with an error when `/data/db.sqlite3` doesn't exist, instead
+of backing up a new, empty database, and it checks the copy before keeping it
+(see [Backing up the database](#backing-up-the-database)). The copy lands in
+`/data/pre-upgrade` on the volume, so you can restore it with `restore_db` if a
+migration goes wrong. It doesn't replace off-host backups. Retention keeps the
+newest copy of each of the last 14 days and 12 months in that directory.
 
 #### Database volume
 
@@ -500,6 +501,13 @@ commands through the `scheduler` service: it has the `/backups` mount, and
    of each table. It refuses to run when the database looks in use; pass
    `--force` only when you know both containers are stopped.
 
+   A restore briefly needs free space on the data volume of about 4 times the
+   database size: the verified copy of the backup, the staged database, and
+   the saved current database (a raw copy and a consistent one) all sit next
+   to the database for a moment. A backup run that was killed can also leave
+   a `.staging` file there, a full copy of the database, until the next backup
+   run deletes it.
+
    If the current database is corrupt, `restore_db` can't check whether it is
    in use, so it asks for `--force`. (When the database or its directory isn't
    writable by the user running the command, `restore_db` says so instead and
@@ -560,19 +568,29 @@ volume with the web container and adding the backup mount.
 |---|---|---|---|
 | `BACKUP_DB` | `02:30` | 1800 s | `backup_db` |
 | `CLEARSESSIONS` | `03:00` | 600 s | `clearsessions` (removes expired sessions) |
-| `CAPTURE_YEAR_END_VALUES` | `03:00` | 600 s | `capture_year_end_values`, only on January 8 to 21 |
+| `CAPTURE_YEAR_END_VALUES` | `03:00` | 600 s | `capture_year_end_values`, only on January 8 to 21 (see below) |
 | `REFRESH_FUND_PRICES` | `03:00` | 900 s | `refresh_fund_prices` |
 
 `capture_year_end_values` records last year's December 31 value for each
 account. Uploads are position exports valued on the day you upload them, not
 statements, so it uses the upload closest to midnight on January 1: the
 newest one on or before December 31, or the earliest January one if that is
-closer (or the only one). It logs the chosen upload's date and its distance
-from the year end in days, and warns when that is more than 7 days; correct
-such a value on the History page if needed. It never overwrites a value it
-already recorded, so the first run waits until January 8 to give early-January
-uploads time to arrive. The repeat runs through January 21 only retry a run
-that failed or found no upload.
+closer (or the only one). If that upload has no usable value for the account
+(blank, zero, negative, or unparseable), it tries the next-closest one, and
+reports an account with none as "no usable value". It never overwrites a value
+it already recorded.
+
+- **January 8 to 20:** an account whose best upload is more than 7 days from
+  the year end is skipped, with a log line saying it is waiting for a closer
+  upload. Upload your positions in the first week of January and the next run
+  records them.
+- **January 21, the last run:** records the best available upload, however far
+  from the year end. Running the command by hand with `--final` or `--year`
+  does the same.
+
+Whenever a run records a value more than 7 days from the year end, it logs a
+warning and exits non-zero, so the job's push reports `down`. Check that value
+on the History page and correct it if needed.
 
 `refresh_fund_prices` fails for a provider when the provider has active funds
 and the scrape updated none of them, which usually means the price page
