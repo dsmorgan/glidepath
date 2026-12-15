@@ -35,13 +35,13 @@
             {% for row in due %}
             <li>
                 {{ row.institution }} {{ row.masked_number }}{% if row.account.name %} ({{ row.account.name }}){% endif %}:
-                {{ row.age_days }} days old
+                {% if row.state == 'unparsed' %}{{ row.age_days }} days since upload (date unrecognized){% else %}{{ row.age_days }} days old{% endif %}
                 {% if row.login_url %}&middot; <a href="{{ row.login_url }}" target="_blank" rel="noopener noreferrer" class="underline text-indigo-700">Sign in to {{ row.institution }}<span class="sr-only"> (opens in a new tab)</span></a>{% endif %}
             </li>
             {% endfor %}
         </ul>
         {% else %}
-        <p class="text-gray-700"><span aria-hidden="true">&#10003;</span> Every account is within {{ stale_after_days }} days.</p>
+        <p class="text-gray-700"><span aria-hidden="true">&#10003;</span> No account is due for an update.</p>
         {% endif %}
     </div>
 
@@ -107,7 +107,7 @@
                     {% if row.state == 'current' %}<span aria-hidden="true">&#10003;</span>
                     {% elif row.state == 'stale' %}<span aria-hidden="true">&#9888;</span>
                     {% else %}<span aria-hidden="true">?</span>{% endif %}
-                    {{ row.state_label }}
+                    {{ row.state_label }}{% if row.state == 'unparsed' %}, {{ row.age_days }} days since upload{% endif %}
                 </td>
                 <td class="px-4 py-2 text-sm">{% if row.login_url %}<a href="{{ row.login_url }}" target="_blank" rel="noopener noreferrer" class="underline text-indigo-700">Sign in to {{ row.institution }}<span class="sr-only"> (opens in a new tab)</span></a>{% endif %}</td>
             </tr>

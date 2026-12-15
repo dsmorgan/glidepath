@@ -1176,6 +1176,7 @@ def analyze_portfolio(portfolio: Portfolio) -> dict:
             'unmapped_negative_total': Decimal('0'),
             'invested_total': Decimal('0'),
             'unvalued': [],
+            'unmapped': [],
             'excluded_holdings': [],
             'warnings': [],
             # Keys the full return has, so callers can read them either way.
@@ -1258,6 +1259,9 @@ def analyze_portfolio(portfolio: Portfolio) -> dict:
     # pending activity they count in the account total but not in the
     # allocation base, so they never skew the shares or turn into a "buy".
     unmapped_negative = []
+    # Holdings with no asset category, put in the "Other"/"Unknown" fallback
+    # buckets below (not the real "Other" asset class).
+    unmapped = []
 
     for (account_number, symbol), account_data in symbol_account_data.items():
         # Round each holding to whole cents once, so the parts shown and the
@@ -1366,6 +1370,7 @@ def analyze_portfolio(portfolio: Portfolio) -> dict:
             })
         elif fund:
             # Fund exists but has no category assigned - treat as "Other"
+            unmapped.append({'account_number': account_number, 'ticker': symbol})
             category_key = 'Other'
             if category_key not in category_details:
                 category_details[category_key] = {
@@ -1392,6 +1397,7 @@ def analyze_portfolio(portfolio: Portfolio) -> dict:
             category_breakdown['Other'] += value
         else:
             # Fund does not exist in database - treat as "Unknown"
+            unmapped.append({'account_number': account_number, 'ticker': symbol})
             category_key = 'Unknown'
             if category_key not in category_details:
                 category_details[category_key] = {
@@ -1582,6 +1588,7 @@ def analyze_portfolio(portfolio: Portfolio) -> dict:
             portfolio_accounts, latest_uploads,
             missing_from_newer_exports(portfolio.user, latest_uploads))),
         'unvalued': unvalued,
+        'unmapped': unmapped,
         'excluded_holdings': excluded,
     }
 

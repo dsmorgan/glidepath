@@ -10,7 +10,7 @@ from django.utils import timezone
 
 from .account_services import sync_accounts
 from .models import (
-    Account, AccountPosition, AccountUpload, HistoricalValue, Portfolio, PortfolioAccount,
+    Account, AccountPosition, AssetCategory, AssetClass, AccountUpload, HistoricalValue, Portfolio, PortfolioAccount,
     User,
 )
 from .sync_board import (
@@ -131,7 +131,7 @@ class BoardViewTests(TestCase):
 
     def test_nothing_due_when_current(self):
         make_account(self.user, "X1111", NOW - timedelta(days=3))
-        self.assertContains(self.get(), "Every account is within 30 days")
+        self.assertContains(self.get(), "No account is due for an update")
 
     def test_account_missing_from_newest_export_is_not_due(self):
         make_upload(self.user, ["A1", "B2"], NOW - timedelta(days=60))
@@ -142,12 +142,20 @@ class BoardViewTests(TestCase):
         self.assertEqual(r.context["due"], [])
         self.assertContains(r, "Not in newest export")
 
+    def test_old_unparsed_date_is_due(self):
+        make_account(self.user, "X1111", NOW - timedelta(days=60), source="unparsed")
+        make_account(self.user, "X2222", NOW - timedelta(days=5), source="unparsed")
+        r = self.get()
+        self.assertEqual([x["account"].account_number for x in r.context["due"]], ["X1111"])
+        self.assertContains(r, "Date unrecognized, 60 days since upload")
+
     def test_unparsed_date_is_flagged_not_current(self):
         make_account(self.user, "X1111", NOW, source="unparsed")
         r = self.get()
         self.assertEqual(r.context["accounts"][0]["state"], "unparsed")
         self.assertContains(r, "Date unrecognized")
-        self.assertNotContains(r, "Current\n")
+        self.assertNotContains(r, "Current</")
+        self.assertNotContains(r, "&#10003;\n                    Current")
 
     def test_portfolio_rows_on_plan_and_rebalance(self):
         build_portfolio(self.user, [("LC", "Large Cap", 6000, True),
@@ -189,6 +197,11 @@ class BoardViewTests(TestCase):
         self.assertNotContains(self.get(datetime(2027, 1, 5, 12, tzinfo=ET)),
                                'id="year-end-prompt"')
 
+    def test_january_prompt_uses_any_upload_before_new_year(self):
+        make_upload(self.user, ["A1"], datetime(2026, 12, 20, 12, tzinfo=ET))
+        make_upload(self.user, ["A1"], datetime(2027, 1, 2, 12, tzinfo=ET))  # now current
+        self.assertContains(self.get(datetime(2027, 1, 5, 12, tzinfo=ET)), 'id="year-end-prompt"')
+
     def test_january_prompt_only_for_accounts_older_than_new_year(self):
         make_account(self.user, "X1111", datetime(2027, 1, 3, 12, tzinfo=ET))  # new this year
         self.assertNotContains(self.get(datetime(2027, 1, 5, 12, tzinfo=ET)),
@@ -228,6 +241,24 @@ class BoardViewTests(TestCase):
         row = self.get().context["portfolios"][0]
         self.assertEqual(row["status"], STATUS_NEEDS_DATA)
         self.assertIn("unmapped funds", row["reasons"])
+
+    def test_other_asset_class_is_mapped_not_unmapped(self):
+        cls, _ = AssetClass.objects.get_or_create(name="Other")
+        AssetCategory.objects.get_or_create(name="Short-Term Reserves", asset_class=cls)
+        build_portfolio(self.user, [("LC", "Large Cap", 6000, True),
+                                    ("GV", "Govt", 3800, True),
+                                    ("MM", "Short-Term Reserves", 200, True)])
+        row = self.get().context["portfolios"][0]
+        self.assertIn(row["status"], (STATUS_ON_PLAN, STATUS_REBALANCE))
+        self.assertNotIn("unmapped", row["reasons"])
+
+    def test_zero_ages_count_as_missing(self):
+        pf = build_portfolio(self.user, [("LC", "Large Cap", 6000, True),
+                                         ("GV", "Govt", 4000, True)])
+        Portfolio.objects.filter(pk=pf.pk).update(retirement_age=0)
+        row = self.get().context["portfolios"][0]
+        self.assertEqual(row["status"], STATUS_NEEDS_DATA)
+        self.assertIn("missing birth year or age", row["reasons"])
 
     def test_portfolio_links_to_its_page(self):
         pf = build_portfolio(self.user, [("LC", "Large Cap", 6000, True)])

@@ -891,12 +891,12 @@ the views, not by hiding the page.
   "due"; accounts that will never update are not. One row per portfolio (one
   `analyze_portfolio` call each): value, data age, worst category drift, status.
   Needs data (with a reason shown) for no/unvalued holdings, stale or missing
-  snapshot, account missing from a newer export, unmapped funds, no rule set or
+  snapshot, account missing from a newer export, unmapped funds (`analysis["unmapped"]`: holdings in the no-category fallback buckets, not the real Other asset class), no rule set or
   band, or missing birth year/age; else Rebalance when worst drift exceeds
   `REBALANCE_DRIFT_POINTS` (5; the Rebalance page has its own tolerance), else
   On plan. 529 funding % and retirement success % are not shown (#141). In
   January (Eastern) a prompt links to History when an account whose snapshot is
-  dated before Jan 1 lacks last year's account-level `HistoricalValue`.
+  with an upload dated before Jan 1 lacks last year's account-level `HistoricalValue`.
 - **Edit-gating** lives in the views: the `@admin_required` decorator (see
   `decorators.py`), explicit `is_admin` checks, and `@require_POST` on mutating
   routes. A non-admin POST to an admin route returns 403. Examples:

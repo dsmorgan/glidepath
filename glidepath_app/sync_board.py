@@ -11,7 +11,7 @@ from django.utils import timezone
 
 from . import file_dates
 from .account_services import analyze_portfolio, current_uploads, missing_from_newer_exports
-from .models import Account, HistoricalValue, Portfolio
+from .models import Account, AccountPosition, HistoricalValue, Portfolio
 
 # Public sign-in pages, one per institution. Fixed constants: no user data
 # ever goes into a URL.
@@ -56,7 +56,7 @@ ACCOUNT_STATE_LABELS = {
     ACCT_STALE: 'Stale',
     ACCT_NO_UPLOADS: 'No uploads',
     ACCT_MISSING: 'Not in newest export',
-    ACCT_UNPARSED: 'Date unrecognized',
+    ACCT_UNPARSED: 'Date unrecognized',  # the page adds "N days since upload"
 }
 
 
@@ -92,7 +92,9 @@ def account_rows(user, now) -> list:
             'state_label': ACCOUNT_STATE_LABELS[state],
             # Accounts that will never be updated (no upload, left out of the
             # newest export) are not "due".
-            'due': state == ACCT_STALE,
+            # An unrecognized date falls back to the upload time, so its age
+            # counts the same way.
+            'due': state == ACCT_STALE or (state == ACCT_UNPARSED and stale),
             'login_url': INSTITUTION_LOGIN_URLS.get(account.institution),
         })
     # Most overdue first.
@@ -131,14 +133,13 @@ def portfolio_status(analysis: dict, portfolio=None):
     if portfolio is not None:
         if portfolio.ruleset_id is None:
             reasons.append('no rule set')
-        elif portfolio.year_born is None or (
+        elif not portfolio.year_born or not (
                 portfolio.enrollment_age if portfolio.account_type == 'education'
-                else portfolio.retirement_age) is None:
+                else portfolio.retirement_age):
             reasons.append('missing birth year or age')
     if not targets and 'no rule set' not in reasons and 'missing birth year or age' not in reasons:
         reasons.append('no rule set' if portfolio is None else 'no matching rule band')
-    if any(c.get('asset_class') in ('Unknown', 'Other') and c.get('subtotal', 0) > 0
-           for c in details):
+    if analysis.get('unmapped'):
         reasons.append('unmapped funds')
     if reasons:
         return STATUS_NEEDS_DATA, worst, reasons
@@ -167,7 +168,7 @@ def portfolio_rows(user, now) -> list:
 
 def year_end_prompt_year(user, accounts, now):
     """Last year, in January (Eastern), when an account that existed at the
-    year end (current snapshot dated before Jan 1) has no account-level
+    year end (any upload dated before Jan 1) (current snapshot dated before Jan 1) has no account-level
     year-end value for it; otherwise None. Accounts that will never be
     updated (no upload, left out of the newest export) are skipped."""
     local = timezone.localtime(now)
@@ -175,9 +176,12 @@ def year_end_prompt_year(user, accounts, now):
         return None
     year = local.year - 1
     new_year = timezone.make_aware(datetime(local.year, 1, 1))
-    due = [a['account'].account_number for a in accounts
-           if a['state'] not in (ACCT_NO_UPLOADS, ACCT_MISSING)
-           and a['as_of'] is not None and a['as_of'] < new_year]
+    candidates = {a['account'].account_number for a in accounts
+                  if a['state'] not in (ACCT_NO_UPLOADS, ACCT_MISSING)}
+    # Existed at the year end: any upload of the account dated before Jan 1.
+    due = set(AccountPosition.objects.filter(
+        upload__user=user, upload__as_of__lt=new_year, account_number__in=candidates,
+    ).values_list('account_number', flat=True))
     if not due:
         return None
     have = set(HistoricalValue.objects.filter(user=user, year=year)
