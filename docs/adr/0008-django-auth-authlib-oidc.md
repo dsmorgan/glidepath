@@ -89,9 +89,8 @@ and row counts before release.
   read `request.user`.
 - **`SessionSettings` timeout** still sets the session expiry at login.
 - **The bookmarklet endpoint** stays public, `@csrf_exempt`, and
-  authenticated by `import_token`; it rejects users who aren't active. #104
-  owns the token's storage, expiry, revocation, and scope, and encrypting
-  `client_secret`.
+  authenticated by an import token; it rejects users who aren't active. #104
+  hashes, expires, scopes, and revokes those tokens.
 
 ## Consequences
 

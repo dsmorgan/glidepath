@@ -59,8 +59,8 @@ from `GLIDEPATH_ENCRYPTION_KEY`.
 - Encrypted columns can't be searched or filtered; nothing needs to.
 - The key sits in the same environment as the app, so this protects copies of
   the database, not a compromised running host.
-- `User.import_token` is not covered. Bookmarklet tokens get expiry and
-  revocation once the authentication ADR settles how tokens work.
+- Bookmarklet import tokens aren't encrypted: since #104 the database keeps
+  only their SHA-256 (`ImportToken`), with expiry and revocation.
 
 Revisit this if Glidepath moves to a secrets manager or a KMS that can hold the
 key outside the host.

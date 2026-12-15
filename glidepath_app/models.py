@@ -326,10 +326,6 @@ class User(AbstractBaseUser):
     # Overrides AbstractBaseUser.password to keep the existing column. Django
     # password hash; unusable ("!...") for users without a local password.
     password = models.CharField(max_length=255, blank=True, help_text="Only used for internal users")
-    import_token = models.CharField(
-        max_length=64, blank=True, default="", db_index=True,
-        help_text="Bearer token for the bookmarklet holdings-import endpoint (per user; rotatable)."
-    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -340,12 +336,6 @@ class User(AbstractBaseUser):
                 fields=['identity_provider', 'external_provider_id'],
                 condition=models.Q(identity_provider__isnull=False, external_provider_id__gt=''),
                 name='unique_provider_external_id'
-            ),
-            # Generated tokens must be unique; the "" default is allowed on many rows.
-            models.UniqueConstraint(
-                fields=['import_token'],
-                condition=models.Q(import_token__gt=''),
-                name='unique_import_token'
             ),
         ]
 
@@ -372,19 +362,43 @@ class User(AbstractBaseUser):
         """Check if user is an internal (non-identity provider) user."""
         return self.identity_provider is None
 
-    def ensure_import_token(self) -> str:
-        """Return the user's import token, generating and saving one if absent."""
-        if not self.import_token:
-            self.rotate_import_token()
-        return self.import_token
 
-    def rotate_import_token(self) -> str:
-        """Generate a fresh import token and persist it."""
-        import secrets
-        self.import_token = secrets.token_urlsafe(32)
-        self.save(update_fields=["import_token"])
-        return self.import_token
+class ImportToken(models.Model):
+    """A bearer token for the bookmarklet holdings import (#104).
 
+    Only a SHA-256 of the token is stored, so a copy of the database yields
+    no usable token; the plaintext is shown once, when it is created. A token
+    works only for its scope (the NYSaves import endpoint), until it expires
+    or is revoked, and only while its user is active. Each user has at most
+    one; issuing a new one deletes the old. See import_tokens.py.
+    """
+    SCOPE_NYSAVES_IMPORT = 'nysaves_import'
+    SCOPE_CHOICES = [(SCOPE_NYSAVES_IMPORT, 'NYSaves holdings import')]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE,
+                             related_name='import_tokens')
+    # Who created it: the user, or an admin acting as them.
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
+                                   null=True, blank=True, related_name='+')
+    token_hash = models.CharField(max_length=64, unique=True)
+    # The first characters after the prefix, so the user can tell tokens apart.
+    hint = models.CharField(max_length=8)
+    scope = models.CharField(max_length=32, choices=SCOPE_CHOICES, default=SCOPE_NYSAVES_IMPORT)
+    created_at = models.DateTimeField(default=timezone.now)
+    expires_at = models.DateTimeField()
+    last_used_at = models.DateTimeField(null=True, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self) -> str:
+        return f'import token {self.pk}'
+
+    def is_usable(self, now=None) -> bool:
+        now = now or timezone.now()
+        return self.revoked_at is None and self.expires_at > now
 
 
 class StepUpFailure(models.Model):

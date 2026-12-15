@@ -27,6 +27,7 @@ from .models import (
     User, AccountUpload, AccountPosition, FundProvider, VirtualFund, Fund,
     Portfolio, PortfolioItem,
 )
+from . import import_tokens
 from .services import export_glidepath_rules, import_glidepath_rules
 from .account_services import (
     parse_nysaves_csv, get_portfolio_analysis, resolve_position_asset_categories,
@@ -1143,7 +1144,7 @@ class NYSavesBookmarkletImportTests(TestCase):
 
     def setUp(self):
         self.user = User.objects.create(username="bm", email="bm@example.com")
-        self.token = self.user.ensure_import_token()
+        _row, self.token = import_tokens.issue(self.user, created_by=self.user)
         self.url = reverse("nysaves_import_submit")
 
     def _post(self, payload):
@@ -1239,52 +1240,8 @@ class NYSavesBookmarkletImportTests(TestCase):
         self.assertEqual(body["matched"], 5)   # all 5 sample portfolios match seeded funds
         self.assertEqual(body["unmatched"], [])
 
-    def test_import_page_renders_and_rotate(self):
-        self.client.force_login(self.user)
-        resp = self.client.get(reverse("nysaves_import"))
-        self.assertEqual(resp.status_code, 200)
-        self.assertContains(resp, self.token)
-        # Rotate changes the token.
-        self.client.post(reverse("nysaves_import"), {"rotate": "1"})
-        self.user.refresh_from_db()
-        self.assertNotEqual(self.user.import_token, self.token)
-
-    def test_bookmarklet_submit_url_comes_from_base_url(self):
-        # The embedded submit URL is GLIDEPATH_BASE_URL plus the path, never the
-        # request's Host or scheme (ADR-0008). It must be https, or the HTTPS
-        # NYSaves page blocks the POST as mixed content.
-        self.client.force_login(self.user)
-        with self.settings(BASE_URL="https://glidepath.example.com",
-                           ALLOWED_HOSTS=["testserver", "evil.example"]):
-            body = self.client.get(reverse("nysaves_import"),
-                                   HTTP_HOST="evil.example").content.decode()
-        self.assertIn('U="https://glidepath.example.com/import/nysaves/submit/"', body)
-        self.assertNotIn("evil.example", body)
-
-    def test_admin_acting_as_user_imports_to_that_user(self):
-        # An admin working under another account (user-switcher) gets that account's
-        # token, so imports land there — matching how a CSV upload behaves.
-        admin = User.objects.create(username="adm2", email="adm2@example.com", role=0)
-        target = User.objects.create(username="dsm2", email="dsm2@example.com", role=1)
-        self.client.force_login(admin)
-        session = self.client.session
-        session["selected_user_id"] = str(target.id)
-        session.save()
-        page = self.client.get(reverse("nysaves_import")).content.decode()
-        target.refresh_from_db()
-        self.assertTrue(target.import_token)
-        self.assertIn(target.import_token, page)  # page embeds the acting user's token
-        body = self.client.post(
-            self.url,
-            data=json.dumps({"token": target.import_token, "account_number": "A1",
-                             "positions": [{"portfolio_name": "Income Portfolio", "units": "1",
-                                            "unit_price": "10", "current_value": "10"}]}),
-            content_type="text/plain",
-        ).json()
-        self.assertTrue(body["ok"])
-        self.assertEqual(AccountUpload.objects.get(id=body["upload_id"]).user, target)
-        admin.refresh_from_db()
-        self.assertFalse(admin.import_token)  # admin's own token was never used
+    # The import page (create, replace, revoke, step-up, admin acting as a
+    # user, the Send bookmarklet's submit URL) is tested in test_import_tokens.py.
 
 
 class UserIdentityDropdownTests(TestCase):

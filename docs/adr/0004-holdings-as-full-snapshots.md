@@ -32,7 +32,8 @@ Each import is a **complete snapshot** of the accounts it contains.
   `education_dashboard`). Older uploads stay stored and visible on the
   Accounts page.
 - The bookmarklet endpoint (`nysaves_import_submit` in `views.py`)
-  authenticates with a per-user `User.import_token` instead of the session.
+  authenticates with a per-user import token (`ImportToken`, stored hashed
+  since #104) instead of the session.
   It is CSRF-exempt, sends CORS headers, caps the body at 64 KB, and rejects
   disabled users (`c9bd5b2`). Imports land on the acting user, the same as a
   CSV upload (`9d0aec4`; see [ADR-0007](0007-admin-act-as-and-view-not-edit.md)).

@@ -1,0 +1,104 @@
+"""Bookmarklet import tokens (#104).
+
+A token is ``gpi_`` plus 32 random bytes (URL-safe base64). The database
+keeps only its SHA-256, so a copy of the database file yields no usable
+token; a fast hash is enough because the token is random, not a password.
+The plaintext exists once, in the response that creates it.
+
+Each user has at most one token: issuing a new one deletes the old row.
+A token authenticates only for its scope, until it expires or is revoked,
+and only while its user is active.
+
+Logs carry token and user ids and a fixed reason, never token text.
+"""
+
+import hashlib
+import logging
+import secrets
+from datetime import timedelta
+
+from django.conf import settings
+from django.db import transaction
+from django.utils import timezone
+
+from .models import ImportToken
+
+logger = logging.getLogger(__name__)
+
+TOKEN_PREFIX = 'gpi_'
+HINT_LENGTH = 6
+# token_urlsafe(32) is 43 characters; anything far off isn't one of ours.
+_MAX_TOKEN_LENGTH = 100
+# The page warns when a token expires within this many days.
+EXPIRY_WARNING_DAYS = 14
+
+
+def hash_token(token):
+    return hashlib.sha256(token.encode('utf-8')).hexdigest()
+
+
+def issue(user, created_by, scope=ImportToken.SCOPE_NYSAVES_IMPORT):
+    """Create a token for ``user`` and return ``(row, plaintext)``.
+
+    Deletes the user's other tokens, so the old bookmarklet stops working.
+    """
+    secret = secrets.token_urlsafe(32)
+    token = TOKEN_PREFIX + secret
+    now = timezone.now()
+    with transaction.atomic():
+        ImportToken.objects.filter(user=user).delete()
+        row = ImportToken.objects.create(
+            user=user, created_by=created_by, scope=scope,
+            token_hash=hash_token(token), hint=secret[:HINT_LENGTH],
+            created_at=now, expires_at=now + timedelta(days=settings.IMPORT_TOKEN_DAYS),
+        )
+    logger.info('Import token %s issued for user %s by user %s',
+                row.pk, user.pk, getattr(created_by, 'pk', None))
+    return row, token
+
+
+def revoke(user, revoked_by):
+    """Revoke the user's active tokens; return how many were revoked."""
+    count = ImportToken.objects.filter(user=user, revoked_at__isnull=True).update(
+        revoked_at=timezone.now())
+    if count:
+        logger.info('Import tokens revoked for user %s by user %s (%d)',
+                    user.pk, getattr(revoked_by, 'pk', None), count)
+    return count
+
+
+def current(user):
+    """The user's token row (usable or not), or None."""
+    return ImportToken.objects.filter(user=user).first()
+
+
+def authenticate(token, scope):
+    """Return the active user a token authenticates for ``scope``, else None.
+
+    Records the use in ``last_used_at``. Every failure looks the same to the
+    caller; the log says which check failed.
+    """
+    if not isinstance(token, str) or not token.startswith(TOKEN_PREFIX) \
+            or len(token) > _MAX_TOKEN_LENGTH:
+        logger.info('Import token rejected: malformed')
+        return None
+    row = ImportToken.objects.select_related('user').filter(token_hash=hash_token(token)).first()
+    if row is None:
+        logger.info('Import token rejected: unknown')
+        return None
+    now = timezone.now()
+    if row.scope != scope:
+        reason = 'wrong scope'
+    elif row.revoked_at is not None:
+        reason = 'revoked'
+    elif row.expires_at <= now:
+        reason = 'expired'
+    elif not row.user.is_active:
+        reason = 'user inactive'
+    else:
+        reason = None
+    if reason:
+        logger.warning('Import token %s (user %s) rejected: %s', row.pk, row.user_id, reason)
+        return None
+    ImportToken.objects.filter(pk=row.pk).update(last_used_at=now)
+    return row.user
