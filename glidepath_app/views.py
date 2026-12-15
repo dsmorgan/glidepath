@@ -2583,6 +2583,9 @@ def _refresh_provider_with_cooldown(provider):
         summary += f" No price for {len(result['not_updated'])} fund(s)."
     if result['unmatched_scraped']:
         summary += f" {len(result['unmatched_scraped'])} scraped row(s) matched no fund."
+    if result.get('undated'):
+        summary += (f" {len(result['undated'])} price(s) had no date, so they don't "
+                    "revalue holdings.")
     return ('success', summary)
 
 

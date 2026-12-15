@@ -582,9 +582,11 @@ def ingest_nysaves_rows(rows, user: User, filename: str,
                     )
 
         current_value = _parse_money(row.get('Current Value'))
+        price_from_fund = False
         if current_value is None:
             if unit_price is not None:
                 current_value = units * unit_price
+                price_from_fund = _parse_money(row.get('Unit Price')) is None
                 raw_value = str(row.get('Current Value') or '').strip()
                 if raw_value:
                     warnings.append(
@@ -612,6 +614,9 @@ def ingest_nysaves_rows(rows, user: User, filename: str,
             'quantity': str(units),
             'last_price': str(unit_price) if unit_price is not None else '',
             'current_value': str(current_value),
+            # A value computed from the fund's stored price is as of that
+            # price's date, not the import's (ADR-0014).
+            'price_as_of': fund.price_as_of if price_from_fund else None,
         })
 
     if not matched_positions:
@@ -655,6 +660,7 @@ def ingest_nysaves_rows(rows, user: User, filename: str,
             quantity=pos['quantity'],
             last_price=pos['last_price'],
             current_value=pos['current_value'],
+            price_as_of=pos['price_as_of'],
         )
 
     sync_accounts(user)
@@ -747,8 +753,9 @@ class Valuation:
 
     ``value`` is None when the holding can't be valued. ``priced_as_of`` is
     the date of the price behind ``value``: the refreshed unit price's date,
-    or the holdings date for an imported value. ``source`` is
-    ``PRICE_REFRESHED`` or ``PRICE_IMPORTED``. ``note`` says why a newer
+    or for an imported value the holdings date (or the older stored price's
+    date when the import valued the row at one, ``AccountPosition.price_as_of``).
+    ``source`` is ``PRICE_REFRESHED`` or ``PRICE_IMPORTED``. ``note`` says why a newer
     price on file wasn't used, else None.
     """
 
@@ -767,33 +774,77 @@ class Valuation:
         return self.source == PRICE_REFRESHED
 
 
+# A refreshed price more than this fraction above or below the price behind
+# the imported value looks wrong (a feed swap, a name collision, a typo such
+# as 2345 for 23.45), so the holding keeps its imported value (ADR-0014).
+PRICE_CHANGE_LIMIT = Decimal('0.25')
+
+
+def _day_text(day) -> str:
+    return f"{day:%b} {day.day}, {day.year}"
+
+
 def value_position(position) -> Valuation:
     """Value a holding from the newest price on file (ADR-0014).
 
     A virtual-fund (529) holding is worth units x the fund's refreshed
-    ``unit_price`` when that price's date is later than the holdings date
-    (the upload's ``as_of``, as a local date). Otherwise, and for every real
-    ticker (Glidepath stores no ticker prices), it keeps the value from the
-    import. A holding whose units can't be read keeps its imported value,
-    with a note. Exact Decimal; rounding is left to the caller.
+    ``unit_price`` when that price's date is later than the date of the
+    price behind the imported value: the position's own ``price_as_of`` when
+    the import valued it at an older stored price, else the holdings date
+    (the upload's ``as_of`` as a local date). Otherwise, and for every real
+    ticker (Glidepath stores no ticker prices), it keeps the imported value.
+
+    A newer price is also refused, keeping the imported value with a note,
+    when it is dated after today, when the units can't be read, or when it
+    is more than ``PRICE_CHANGE_LIMIT`` away from the imported price. Notes
+    are added only for holdings with an imported value; one without is
+    already reported as unvalued. Exact Decimal; rounding is left to the
+    caller.
     """
     holdings_day = file_dates.local_date(position.upload.as_of)
-    imported = Valuation(
-        position.current_value_decimal, position.quantity_decimal,
-        position.last_price_decimal, holdings_day, PRICE_IMPORTED)
+    imported_day = holdings_day
+    if position.price_as_of is not None and position.price_as_of < holdings_day:
+        imported_day = position.price_as_of
+    value = position.current_value_decimal
+    quantity = position.quantity_decimal
+    imported = Valuation(value, quantity, position.last_price_decimal, imported_day,
+                         PRICE_IMPORTED)
     fund = position.virtual_fund if position.virtual_fund_id else None
     if (fund is None or fund.unit_price is None or fund.unit_price <= 0
-            or fund.price_as_of is None or fund.price_as_of <= holdings_day):
+            or fund.price_as_of is None or fund.price_as_of <= imported_day):
         return imported
-    if position.quantity_decimal is None:
-        imported.note = (
-            f"{position.account_number} · {position.symbol}: units couldn't be "
-            f"read, so it keeps its imported value instead of the "
-            f"{fund.price_as_of:%b} {fund.price_as_of.day}, {fund.price_as_of.year} price.")
+
+    price, price_day = fund.unit_price, fund.price_as_of
+
+    def keep(reason):
+        if value is not None:
+            imported.note = f"{position.account_number} · {position.symbol}: {reason}"
         return imported
-    return Valuation(
-        position.quantity_decimal * fund.unit_price, position.quantity_decimal,
-        fund.unit_price, fund.price_as_of, PRICE_REFRESHED)
+
+    if price_day > timezone.localdate():
+        return keep(
+            f"the unit price {price} is dated {_day_text(price_day)}, after today, so "
+            "it keeps its imported value. Check the price on the Virtual Funds page.")
+    if quantity is None:
+        return keep(
+            "units couldn't be read, so it keeps its imported value instead of the "
+            f"{_day_text(price_day)} price.")
+    # The price behind the imported value: value / units, else the file's price.
+    reference = position.last_price_decimal
+    if value is not None and quantity > 0:
+        reference = value / quantity
+    if reference is not None and reference > 0:
+        change = abs(price / reference - 1)
+        if change > PRICE_CHANGE_LIMIT:
+            return keep(
+                f"price looks wrong: the {_day_text(price_day)} unit price {price} is "
+                f"{(change * 100).quantize(Decimal('1'), rounding=ROUND_HALF_UP)}% away "
+                f"from the imported price "
+                f"{reference.quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP)} of "
+                f"{_day_text(imported_day)} (limit {PRICE_CHANGE_LIMIT * 100:.0f}%), so it "
+                "keeps its imported value. Check the price on the Virtual Funds page, "
+                "or re-import the holdings if the price is right.")
+    return Valuation(quantity * price, quantity, price, price_day, PRICE_REFRESHED)
 
 
 def resolve_position_asset_categories(position) -> list:
@@ -1150,13 +1201,17 @@ def _as_of_summary(rows: list) -> dict:
     """The analysis keys that describe how current the holdings are. ``as_of``
     is the OLDEST current snapshot: a total is only as fresh as its stalest
     part. ``priced_as_of`` is the oldest refreshed price date in any account
-    (None when every value is as imported, ADR-0014)."""
+    (None when every value is as imported, ADR-0014); ``priced_partly`` is
+    True when some holdings kept imported values alongside it."""
     dated = [r['as_of'] for r in rows if r['as_of'] is not None]
     priced = [r['priced_as_of'] for r in rows if r.get('priced_as_of') is not None]
     return {
         'holdings_as_of': rows,
         'as_of': min(dated) if dated else None,
         'priced_as_of': min(priced) if priced else None,
+        'priced_partly': bool(priced) and any(
+            r.get('priced_as_of') is None or r.get('priced_partly')
+            for r in rows if r['as_of'] is not None),
         'as_of_stale': any(r['stale'] for r in rows),
         'as_of_missing': any(r['missing_from'] for r in rows),
         'stale_after_days': file_dates.STALE_AFTER_DAYS,

@@ -6,7 +6,8 @@ Proposed (2026-12-15)
 
 Builds on [ADR-0012](0012-current-holdings-by-file-date.md), which picks the
 holdings, and [ADR-0003](0003-virtual-funds-look-through.md), which stores
-529 unit prices.
+529 unit prices. It amends what ADR-0003's dashboard "price as of" means:
+the date of the price behind each value shown, not the fund's newest price.
 
 ## Context
 
@@ -14,10 +15,10 @@ A holding's value was the dollar amount stored at import. The 529 "Refresh
 prices" button and the nightly `refresh_fund_prices` job update
 `VirtualFund.unit_price` and `price_as_of`, but drift, totals, the 529
 dashboard, the projection's starting balance, rebalancing, modeling, and the
-live point in a portfolio's history all read the imported value. A refresh changed
-nothing on screen while the badge said prices were 0 days old (#112). The
-dashboard also showed the fund's newest price date next to the imported
-price and value, so the date didn't describe the number beside it.
+live point in a portfolio's history all read the imported value. A refresh
+changed nothing on screen while the badge said prices were 0 days old
+(#112). The dashboard also showed the fund's newest price date next to the
+imported price and value, so the date didn't describe the number beside it.
 
 Glidepath stores no prices for real tickers. The ticker lookup on the Funds
 page queries a source live and keeps nothing.
@@ -25,32 +26,38 @@ page queries a source live and keeps nothing.
 ## Decision
 
 **A holding's current value is its units times the newest unit price on
-file, when that price is newer than the holdings. Otherwise it is the
-imported value.**
+file, when that price is newer than the price behind the imported value and
+looks plausible. Otherwise it is the imported value.**
 
 - `account_services.value_position(position)` is the one valuation rule.
   A virtual-fund (529) holding is worth `quantity_decimal` x
   `VirtualFund.unit_price` when `price_as_of` is a later calendar day
-  (Eastern time) than the upload's `as_of`. On the same day or earlier, the
-  import is at least as current, so its value stands.
+  (Eastern time) than the imported value's price date. That date is the
+  upload's `as_of`, or `AccountPosition.price_as_of` when a NYSaves row
+  without a Unit Price was valued at an older stored fund price.
+- A newer price is refused, keeping the imported value with a warning, when:
+  - it is dated after today;
+  - the holding's units can't be read;
+  - it is more than 25% (`PRICE_CHANGE_LIMIT`) above or below the price
+    behind the imported value (value / units, else the file's price). A
+    feed swap, a name collision, or a typo such as 2345 for 23.45 would
+    otherwise rewrite drift, totals, projections and rebalancing for
+    everyone holding the fund. The warning says "price looks wrong" and
+    gives both prices and dates. A genuine move that large is rare between
+    imports; re-importing the holdings clears it.
+- A feed row without a price date stores no date (it never becomes
+  today's), so it can't revalue anything.
 - Real tickers keep their imported value. Revaluing them needs a stored
-  price per ticker, filled by a job; that is a separate issue, so this
-  change stays small.
-- A holding whose units can't be read keeps its imported value, and the
-  analysis warns that a newer price wasn't used. A holding with no
-  imported value but readable units is valued at a newer price.
+  price per ticker, filled by a job (#192).
 - `analyze_portfolio` values every member holding this way, so drift,
   totals, rebalancing, the 529 projection, modeling, and the live point in
-  a portfolio's history follow a refresh. Nothing is written back: the stored
-  upload stays the record of what the file said, and year-end capture
-  still records the imported value at the upload's date.
-- Every displayed value carries its price date and source. Symbol rows
-  have `priced_as_of` (the refreshed price's date, or the holdings date)
-  and `price_source` (`refreshed` or `imported`). Each account's
-  "holdings as of" line, the analysis CSV, the 529 dashboard, the
-  modeling balance, and the live history point add "priced as of" when a
-  refreshed price was used. Where holdings mix sources, the line says
-  "some holdings".
+  a portfolio's history follow a refresh. Nothing is written back: the
+  stored upload stays the record of what the file said.
+- Every displayed value carries its price date and source: symbol rows
+  (`priced_as_of`, `price_source`), each account's "holdings as of" line,
+  the analysis CSV, the 529 dashboard, the modeling balance, and the live
+  history point. Where some holdings use a refreshed price and others an
+  imported one, the text says "some holdings priced as of …".
 - Freshness still follows ADR-0012: the stale flag goes by the holdings
   date. A fresh price doesn't make old units current, because units change
   with contributions, withdrawals, and exchanges.
@@ -67,13 +74,18 @@ imported value.**
   dates show where they differ.
 - A NYSaves import records the import time, not the date of the price the
   plan used. A refreshed price dated the same day as the import is ignored,
-  so an import made before that day's prices post can lag one trading day
-  until the next day's price.
+  so an import made before that day's prices post can lag one trading day.
+- The live history point is revalued, but year-end rows
+  (`capture_year_end_values`) are imported values, so the chart's last
+  segment can rest on different prices. #196 tracks year-end unit prices.
+- Rows imported before `AccountPosition.price_as_of` existed carry no
+  price date and count as priced on the import day.
 - If units are wrong in an import, a revaluation repeats the error at the
-  new price. The imported value no longer cross-checks it.
+  new price. Within the 25% bound the imported value no longer
+  cross-checks it.
 - Retirement accounts still show values as of their last export.
-- Revisit this if Glidepath starts storing ticker prices, or a 529 source
-  starts reporting its own price date with holdings.
+- Revisit this if Glidepath stores ticker prices, a 529 source reports its
+  own price date with holdings, or the 25% bound refuses real moves.
 
 ## Alternatives considered
 
@@ -81,5 +93,7 @@ imported value.**
   file said and changes year-end capture after the fact.
 - **Revalue whenever any price exists.** A stale price would replace a
   newer imported value.
+- **No plausibility bound.** One bad feed row would silently change every
+  holder's numbers.
 - **Add a ticker price cache now.** It needs a model, a job, rate limits
   for each source, and failure handling. It's worth doing, but separately.

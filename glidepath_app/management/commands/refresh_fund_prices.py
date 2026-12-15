@@ -53,6 +53,10 @@ class Command(BaseCommand):
                     f"  {len(result['unmatched_scraped'])} scraped row(s) matched no fund: "
                     + ", ".join(result["unmatched_scraped"])
                 )
+            if result.get("undated"):
+                self.stdout.write(
+                    f"  {len(result['undated'])} price(s) had no date and don't "
+                    "revalue holdings.")
             if result["updated"] == 0 and result["not_updated"]:
                 # Active funds exist but the scrape priced none of them: most
                 # likely the provider changed its page layout.

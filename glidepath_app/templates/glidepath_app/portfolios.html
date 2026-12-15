@@ -737,7 +737,7 @@
                 <tbody class="bg-white divide-y divide-gray-200">
                     {% for row in history_data.rows %}
                     <tr>
-                        <td class="px-4 py-2 text-gray-900">{{ row.year }}{% if row.is_live %} <span class="text-xs text-indigo-500">(today{% if analysis_data.as_of %}, holdings as of {{ analysis_data.as_of|date:"M j, Y" }}{% endif %}{% if analysis_data.priced_as_of %}, priced as of {{ analysis_data.priced_as_of|date:"M j, Y" }}{% endif %})</span>{% endif %}</td>
+                        <td class="px-4 py-2 text-gray-900">{{ row.year }}{% if row.is_live %} <span class="text-xs text-indigo-500">(today{% if analysis_data.as_of %}, holdings as of {{ analysis_data.as_of|date:"M j, Y" }}{% endif %}{% if analysis_data.priced_as_of %}, {% if analysis_data.priced_partly %}some holdings {% endif %}priced as of {{ analysis_data.priced_as_of|date:"M j, Y" }}{% endif %})</span>{% endif %}</td>
                         <td class="px-4 py-2 text-right font-mono text-gray-900">{% if row.value is not None %}{{ row.value|dollars }}{% else %}&mdash;{% endif %}</td>
                         <td class="px-4 py-2 text-right font-mono {% if row.contributions %}text-green-700{% else %}text-gray-400{% endif %}">{% if row.contributions %}{{ row.contributions|dollars }}{% else %}&mdash;{% endif %}</td>
                         <td class="px-4 py-2 text-right font-mono {% if row.withdrawals %}text-red-700{% else %}text-gray-400{% endif %}">{% if row.withdrawals %}{{ row.withdrawals|dollars }}{% else %}&mdash;{% endif %}</td>

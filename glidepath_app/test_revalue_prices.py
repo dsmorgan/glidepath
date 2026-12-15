@@ -4,7 +4,7 @@ All fixtures are synthetic.
 """
 
 import io
-from datetime import date, timedelta
+from datetime import datetime, time, timedelta, timezone as dt_timezone
 from decimal import Decimal
 from unittest import mock
 
@@ -14,12 +14,14 @@ from django.utils import timezone
 
 from . import scraper_service
 from .account_services import (
-    PRICE_IMPORTED, PRICE_REFRESHED, analyze_portfolio, calculate_rebalance_recommendations,
-    parse_nysaves_csv, value_position,
+    PRICE_CHANGE_LIMIT, PRICE_IMPORTED, PRICE_REFRESHED, analyze_portfolio,
+    calculate_rebalance_recommendations, parse_nysaves_csv, value_position,
 )
+from .scraper_service import refresh_virtual_fund_prices
+from .services import import_glidepath_rules
 from .education_projection import calculate_education_projection
 from .models import (
-    AccountPosition, AccountUpload, Portfolio, PortfolioItem, User, VirtualFund,
+    AccountPosition, AccountUpload, FundProvider, Portfolio, PortfolioItem, User, VirtualFund,
 )
 from .timeutil import current_calendar_year
 
@@ -35,7 +37,13 @@ def _csv(text):
 
 
 def _days_ago(days):
-    return timezone.now() - timedelta(days=days)
+    """Noon local time, `days` local days ago (never near a day boundary)."""
+    day = timezone.localdate() - timedelta(days=days)
+    return timezone.make_aware(datetime.combine(day, time(12)))
+
+
+def _day_text(day):
+    return f"{day:%b} {day.day}, {day.year}"
 
 
 class RevalueTestCase(TestCase):
@@ -127,6 +135,108 @@ class ValuePositionTests(RevalueTestCase):
         self.assertEqual((v.value, v.source), (Decimal("200"), PRICE_IMPORTED))
         self.assertEqual(v.priced_as_of, timezone.localdate() - timedelta(days=3))
 
+    def test_eastern_day_decides_newer(self):
+        """Holdings uploaded at 02:00 UTC are from the previous Eastern day, so
+        a price dated the UTC day is newer and revalues them."""
+        price_day = timezone.localdate() - timedelta(days=2)
+        upload = self._import([("NYS-1", GROWTH, "10", "20.00", "")])
+        AccountUpload.objects.filter(pk=upload.pk).update(as_of=datetime(
+            price_day.year, price_day.month, price_day.day, 2, 0, tzinfo=dt_timezone.utc))
+        self._price(self.growth, "21.00", days_ago=2)
+        v = value_position(self._position())
+        self.assertEqual((v.source, v.value), (PRICE_REFRESHED, Decimal("210.00")))
+
+    def test_future_dated_price_is_refused_with_note(self):
+        self._import([("NYS-1", GROWTH, "10", "20.00", "")])
+        self._price(self.growth, "21.00", days_ago=-1)
+        v = value_position(self._position())
+        self.assertEqual((v.source, v.value), (PRICE_IMPORTED, Decimal("200")))
+        tomorrow = timezone.localdate() + timedelta(days=1)
+        self.assertIn(f"dated {_day_text(tomorrow)}, after today", v.note)
+
+    def test_price_far_from_imported_price_looks_wrong(self):
+        self._import([("NYS-1", GROWTH, "10", "20.00", "")])
+        self._price(self.growth, "200.00", days_ago=1)  # 10x: a typo or feed swap
+        v = value_position(self._position())
+        self.assertEqual((v.source, v.value), (PRICE_IMPORTED, Decimal("200")))
+        held = timezone.localdate() - timedelta(days=10)
+        priced = timezone.localdate() - timedelta(days=1)
+        self.assertIn(
+            f"price looks wrong: the {_day_text(priced)} unit price 200.0000 is 900% away "
+            f"from the imported price 20.0000 of {_day_text(held)} (limit 25%)", v.note)
+
+    def test_price_change_limit_boundary(self):
+        self.assertEqual(PRICE_CHANGE_LIMIT, Decimal("0.25"))
+        self._import([("NYS-1", GROWTH, "10", "20.00", "")])
+        for price, source in (("25.00", PRICE_REFRESHED), ("25.01", PRICE_IMPORTED),
+                              ("15.00", PRICE_REFRESHED), ("14.99", PRICE_IMPORTED)):
+            self._price(self.growth, price, days_ago=1)
+            self.assertEqual(value_position(self._position()).source, source, price)
+
+    def test_no_units_and_no_value_adds_no_units_note(self):
+        """Only the "could not be valued" warning, not a units note too."""
+        self._import([("NYS-1", GROWTH, "10", "20.00", "")])
+        AccountPosition.objects.filter(symbol=GROWTH_SLUG).update(
+            quantity="", quantity_decimal=None, current_value="", current_value_decimal=None)
+        self._price(self.growth, "21.00", days_ago=1)
+        self.assertIsNone(value_position(self._position()).note)
+        a = analyze_portfolio(self._portfolio([("NYS-1", GROWTH_SLUG)]))
+        self.assertEqual(len(a["unvalued"]), 1)
+        self.assertFalse(any("units couldn't be read" in w for w in a["warnings"]))
+
+    def test_value_from_stored_price_carries_that_price_date(self):
+        """A NYSaves row with no Unit Price was valued at the fund's stored
+        price: its value is as of that price's date, and a newer price the
+        same day as the import still revalues it."""
+        self._price(self.growth, "20.00", days_ago=5)
+        self._import([("NYS-1", GROWTH, "10", "", "")], held_days_ago=0)
+        position = self._position()
+        self.assertEqual(position.price_as_of, timezone.localdate() - timedelta(days=5))
+        v = value_position(position)
+        self.assertEqual((v.source, v.priced_as_of),
+                         (PRICE_IMPORTED, timezone.localdate() - timedelta(days=5)))
+        self._price(self.growth, "21.00", days_ago=0)
+        v = value_position(self._position())
+        self.assertEqual((v.source, v.value), (PRICE_REFRESHED, Decimal("210.00")))
+
+    def test_row_with_its_own_unit_price_has_no_position_price_date(self):
+        self._price(self.growth, "20.00", days_ago=5)
+        self._import([("NYS-1", GROWTH, "10", "20.50", "")])
+        self.assertIsNone(self._position().price_as_of)
+
+
+class UndatedFeedPriceTests(RevalueTestCase):
+    """A feed row without a price date stores no date and revalues nothing."""
+
+    def test_undated_price_is_stored_without_a_date(self):
+        self._import([("NYS-1", GROWTH, "10", "20.00", "")], held_days_ago=1)
+        feed = {GROWTH: (Decimal("19.00"), None)}
+        with mock.patch.dict(scraper_service.SCRAPERS, {"nysaves": lambda p: feed}):
+            result = refresh_virtual_fund_prices("nysaves")
+        self.growth.refresh_from_db()
+        self.assertEqual(self.growth.unit_price, Decimal("19.00"))
+        self.assertIsNone(self.growth.price_as_of)
+        self.assertEqual(result["updated"], 1)
+        self.assertEqual(result["undated"], [GROWTH])
+        # Still a retrieved price, so the cooldown starts.
+        self.assertIsNotNone(FundProvider.objects.get(slug="nysaves").last_price_refresh)
+        v = value_position(self._position())
+        self.assertEqual((v.source, v.value), (PRICE_IMPORTED, Decimal("200")))
+
+    def test_dashboard_refresh_says_undated_and_keeps_value(self):
+        self._import([("NYS-1", GROWTH, "10", "20.00", "")], held_days_ago=1)
+        pf = self._portfolio([("NYS-1", GROWTH_SLUG)])
+        self.client.force_login(self.user)
+        feed = {GROWTH: (Decimal("19.00"), None)}
+        with mock.patch.dict(scraper_service.SCRAPERS, {"nysaves": lambda p: feed}):
+            self.client.post(reverse("refresh_education_prices", args=[pf.id]))
+        page = self.client.get(reverse("education_dashboard", args=[pf.id]))
+        self.assertContains(page, "1 price(s) had no date, so they don&#x27;t revalue holdings.")
+        self.assertContains(page, "$200.00")
+        self.assertNotContains(page, "$190.00")
+        funds = self.client.get(reverse("virtual_funds"))
+        self.assertContains(funds, "no date")
+
 
 class AnalysisRevalueTests(RevalueTestCase):
     def test_analysis_totals_and_dates_follow_refreshed_price(self):
@@ -135,11 +245,12 @@ class AnalysisRevalueTests(RevalueTestCase):
         self.assertEqual(analyze_portfolio(pf)["total_value"], Decimal("200.00"))
         self.assertIsNone(analyze_portfolio(pf)["priced_as_of"])
 
-        self._price(self.growth, "25.005", days_ago=1)
+        self._price(self.growth, "24.005", days_ago=1)
         a = analyze_portfolio(pf)
-        # 10 x 25.005 = 250.05 exactly; drift and totals use it.
-        self.assertEqual(a["total_value"], Decimal("250.05"))
-        self.assertEqual(a["invested_total"], Decimal("250.05"))
+        # 10 x 24.005 = 240.05 exactly; drift and totals use it.
+        self.assertEqual(a["total_value"], Decimal("240.05"))
+        self.assertEqual(a["invested_total"], Decimal("240.05"))
+        self.assertFalse(a["priced_partly"])
         price_day = timezone.localdate() - timedelta(days=1)
         self.assertEqual(a["priced_as_of"], price_day)
         row = a["holdings_as_of"][0]
@@ -149,13 +260,13 @@ class AnalysisRevalueTests(RevalueTestCase):
         self.assertTrue(symbols)
         self.assertTrue(all(s["price_source"] == PRICE_REFRESHED for s in symbols))
         self.assertTrue(all(s["priced_as_of"] == price_day for s in symbols))
-        self.assertEqual(sum(c["subtotal"] for c in a["category_details"]), Decimal("250.05"))
+        self.assertEqual(sum(c["subtotal"] for c in a["category_details"]), Decimal("240.05"))
 
     def test_fresh_price_does_not_clear_stale_holdings_flag(self):
         self._import([("NYS-1", GROWTH, "10", "20.00", "")], held_days_ago=45)
-        self._price(self.growth, "25.00", days_ago=1)
+        self._price(self.growth, "24.00", days_ago=1)
         a = analyze_portfolio(self._portfolio([("NYS-1", GROWTH_SLUG)]))
-        self.assertEqual(a["total_value"], Decimal("250.00"))
+        self.assertEqual(a["total_value"], Decimal("240.00"))
         self.assertTrue(a["as_of_stale"])
         self.assertTrue(a["holdings_as_of"][0]["stale"])
 
@@ -191,6 +302,7 @@ class AnalysisRevalueTests(RevalueTestCase):
         self.assertEqual(rows["NYS-1"]["priced_as_of"], timezone.localdate() - timedelta(days=2))
         self.assertTrue(rows["NYS-1"]["priced_partly"])
         self.assertIsNone(rows["F1"]["priced_as_of"])
+        self.assertTrue(a["priced_partly"])
         by_ticker = {}
         for c in a["category_details"]:
             for s in c["symbols"]:
@@ -199,16 +311,61 @@ class AnalysisRevalueTests(RevalueTestCase):
         self.assertEqual(by_ticker[bond.slug], {PRICE_IMPORTED})
         self.assertEqual(by_ticker["VTI"], {PRICE_IMPORTED})
 
-    def test_rebalance_and_projection_start_use_revalued_total(self):
+    def test_projection_start_uses_revalued_total(self):
         self._import([("NYS-1", GROWTH, "10", "20.00", "")])
         pf = self._portfolio([("NYS-1", GROWTH_SLUG)])
-        self._price(self.growth, "30.00", days_ago=1)
+        self._price(self.growth, "24.00", days_ago=1)
         projection = calculate_education_projection(pf)
         self.assertTrue(projection["available"])
-        self.assertEqual(projection["current_balance"], 300.0)
-        self.assertEqual(projection["balances"][0], 300.0)
+        self.assertEqual(projection["current_balance"], 240.0)
+        self.assertEqual(projection["balances"][0], 240.0)
+
+    def test_rebalance_trades_follow_refresh(self):
+        """With a real 50/50 rule: balanced as imported; after Growth is
+        repriced to 24 (240 vs 200), sell $20 of stocks and buy $20 of bonds."""
+        self._import([("NYS-1", GROWTH, "10", "20.00", ""),
+                      ("NYS-1", BOND, "4", "50.00", "")])
+        rules = import_glidepath_rules(_csv(
+            "gt-retire-age,lt-retire-age,Stocks,Bonds,"
+            "Stocks:US Large-Cap,Bonds:US Investment Grade\n"
+            "-100,100,50,50,50,50\n"))
+        pf = self._portfolio([("NYS-1", GROWTH_SLUG), ("NYS-1", "bond-market-index")])
+        pf.ruleset = rules
+        pf.save()
+        self.assertEqual(calculate_rebalance_recommendations(pf, 2.0)["recommendations"], [])
+
+        self._price(self.growth, "24.00", days_ago=1)
         rb = calculate_rebalance_recommendations(pf, 2.0)
-        self.assertEqual(rb["message"], "No glidepath rule assigned or retirement age not set")
+        trades = {(r["action"], r["category"]): r["amount"] for r in rb["recommendations"]}
+        self.assertEqual(trades, {("Sell", "US Large-Cap"): 20.0,
+                                  ("Buy", "US Investment Grade"): 20.0})
+        self.assertTrue(rb["net_balanced"])
+
+    def test_excluded_holding_warning_uses_revalued_value(self):
+        """A fund in a member account that no portfolio includes is warned
+        about at its revalued amount."""
+        self._import([("NYS-1", GROWTH, "10", "20.00", ""),
+                      ("NYS-1", BOND, "4", "50.00", "")])
+        self._price(VirtualFund.objects.get(name=BOND), "55.00", days_ago=1)
+        a = analyze_portfolio(self._portfolio([("NYS-1", GROWTH_SLUG)]))
+        self.assertEqual(a["excluded_holdings"][0]["value"], Decimal("220.00"))
+        self.assertTrue(any("bond-market-index ($220.00)" in w for w in a["warnings"]))
+
+    def test_one_symbol_with_two_rows_shows_imported_and_older_date(self):
+        """Two rows for one (account, symbol), one repriced and one not: the
+        row reads as imported and carries the older date."""
+        upload = self._import([("NYS-1", GROWTH, "10", "20.00", "")])
+        AccountPosition.objects.create(
+            upload=upload, virtual_fund=self.growth, account_number="NYS-1",
+            account_name="Kid A", symbol=GROWTH_SLUG, description=GROWTH,
+            quantity="n/a", last_price="20", current_value="100")
+        self._price(self.growth, "22.00", days_ago=1)
+        a = analyze_portfolio(self._portfolio([("NYS-1", GROWTH_SLUG)]))
+        self.assertEqual(a["total_value"], Decimal("320.00"))  # 220 repriced + 100 imported
+        [row] = [s for c in a["category_details"] for s in c["symbols"]]
+        self.assertEqual(row["price_source"], PRICE_IMPORTED)
+        self.assertEqual(row["priced_as_of"], timezone.localdate() - timedelta(days=10))
+        self.assertTrue(a["holdings_as_of"][0]["priced_partly"])
 
 
 class RevalueDisplayTests(RevalueTestCase):
@@ -252,6 +409,14 @@ class RevalueDisplayTests(RevalueTestCase):
         csv = self.client.get(reverse("download_portfolio_csv", args=[self.pf.id]))
         self.assertIn(f"priced as of {price_day.isoformat()} (refreshed unit prices)",
                       csv.content.decode())
+
+    def test_mixed_total_says_some_holdings(self):
+        self._import([("NYS-2", BOND, "4", "50.00", "")])
+        PortfolioItem.objects.create(portfolio=self.pf, account_number="NYS-2",
+                                     symbol="bond-market-index")
+        self._price(self.growth, "22.00", days_ago=1)
+        day = _day_text(timezone.localdate() - timedelta(days=1))
+        self.assertContains(self._dashboard(), f"some holdings priced as of {day}")
 
     def test_imported_value_shows_holdings_date_as_price_date(self):
         held = timezone.localdate() - timedelta(days=10)

@@ -55,7 +55,7 @@
             <p class="text-xs uppercase text-gray-500">Current Balance</p>
             <p class="text-2xl font-bold text-gray-900">{{ projection.current_balance|dollars }}</p>
             {% if analysis_data.as_of %}
-            <p class="text-xs text-gray-500 mt-1" id="balance-as-of">Holdings as of {{ analysis_data.as_of|date:"M j, Y" }}{% if analysis_data.priced_as_of %}, priced as of {{ analysis_data.priced_as_of|date:"M j, Y" }}{% endif %}</p>
+            <p class="text-xs text-gray-500 mt-1" id="balance-as-of">Holdings as of {{ analysis_data.as_of|date:"M j, Y" }}{% if analysis_data.priced_as_of %}, {% if analysis_data.priced_partly %}some holdings {% endif %}priced as of {{ analysis_data.priced_as_of|date:"M j, Y" }}{% endif %}</p>
             {% endif %}
         </div>
         <div class="bg-white shadow rounded-lg p-5">

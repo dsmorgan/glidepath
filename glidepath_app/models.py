@@ -519,6 +519,12 @@ class AccountPosition(models.Model):
     cost_basis_total = models.CharField(max_length=50, blank=True)
     average_cost_basis = models.CharField(max_length=50, blank=True)
     type = models.CharField(max_length=50, blank=True)
+    price_as_of = models.DateField(
+        null=True, blank=True,
+        help_text="Date of the unit price behind current_value when it isn't the "
+                  "holdings date: a NYSaves row valued at the fund's stored price. "
+                  "NULL means the holdings date (ADR-0014)."
+    )
 
     # Parsed once from quantity / last_price / current_value when the row is
     # saved (see save()). NULL means the text was blank or not a number, so
@@ -689,6 +695,7 @@ class Portfolio(models.Model):
             dict with keys: total_balance, allocation, as_of (the oldest
             current snapshot's date), as_of_days, as_of_stale, as_of_missing,
             priced_as_of (the oldest refreshed 529 price date used, or None),
+            priced_partly (other holdings kept imported values),
             unmapped_positions (list of {'symbol', 'account_number', 'value'}),
             unvalued_positions (list of {'account_number', 'ticker', 'text'}:
             holdings whose value is blank or unreadable, left out of the balance),
@@ -737,6 +744,7 @@ class Portfolio(models.Model):
             'as_of_stale': analysis.get('as_of_stale', False),
             'as_of_missing': analysis.get('as_of_missing', False),
             'priced_as_of': analysis.get('priced_as_of'),
+            'priced_partly': analysis.get('priced_partly', False),
             'unmapped_positions': unmapped_positions,
             'unvalued_positions': analysis.get('unvalued', []),
             # Holdings in member accounts that no portfolio includes (#113).

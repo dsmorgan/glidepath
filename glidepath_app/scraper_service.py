@@ -107,7 +107,12 @@ def refresh_virtual_fund_prices(provider_slug: str) -> dict:
 
     Returns a summary dict:
         {updated: int, updated_funds: [name...], unmatched_scraped: [name...],
-         not_updated: [fund_name...], scraped_count: int}
+         not_updated: [fund_name...], undated: [fund_name...], scraped_count: int}
+
+    A feed row without a price date stores ``price_as_of`` = None, never
+    today: a price of unknown date can't revalue holdings (ADR-0014). It
+    still counts as updated, so it stamps ``last_price_refresh`` and starts
+    the cooldown like any other retrieved price.
     """
     provider = FundProvider.objects.filter(slug=provider_slug).first()
     if provider is None:
@@ -132,10 +137,10 @@ def refresh_virtual_fund_prices(provider_slug: str) -> dict:
         scraped_by_norm[norm] = (name, price, as_of)
 
     funds = list(VirtualFund.objects.filter(provider=provider, is_active=True))
-    today = timezone.localdate()
 
     updated_funds = []
     not_updated = []
+    undated = []
     matched_norms = set()
 
     for fund in funds:
@@ -146,9 +151,11 @@ def refresh_virtual_fund_prices(provider_slug: str) -> dict:
         _, price, as_of = match
         matched_norms.add(_normalize_name(fund.name))
         fund.unit_price = price
-        fund.price_as_of = as_of or today
+        fund.price_as_of = as_of
         fund.save(update_fields=["unit_price", "price_as_of"])
         updated_funds.append(fund.name)
+        if as_of is None:
+            undated.append(fund.name)
 
     unmatched_scraped = [
         raw for norm, (raw, _p, _d) in scraped_by_norm.items() if norm not in matched_norms
@@ -171,5 +178,6 @@ def refresh_virtual_fund_prices(provider_slug: str) -> dict:
         "updated_funds": updated_funds,
         "unmatched_scraped": unmatched_scraped,
         "not_updated": not_updated,
+        "undated": undated,
         "scraped_count": len(scraped),
     }
