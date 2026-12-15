@@ -2,11 +2,10 @@
 
 ## Status
 
-Proposed (2026-12-15)
+Accepted (2026-12-15)
 
-On acceptance, ADR-0012 becomes "Partly superseded by ADR-0013": positions
-stay keyed on account number and don't link to `Account`. The rest of
-ADR-0012 stands.
+Partly supersedes ADR-0012: positions stay keyed on account number and don't
+link to `Account`. The rest of ADR-0012 stands.
 
 ## Context
 

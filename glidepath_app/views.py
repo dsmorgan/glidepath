@@ -25,7 +25,7 @@ from .forms import GlidepathRuleUploadForm, APISettingsForm, FundForm, UserForm,
 from .models import GlidepathRule, RuleSet, APISettings, Fund, AssetCategory, User, IdentityProvider, Account, AccountUpload, AccountPosition, Portfolio, PortfolioAccount, PortfolioItem, AssumptionUpload, AssumptionData, SessionSettings, FundProvider, VirtualFund
 from .services import export_glidepath_rules, import_glidepath_rules, import_blackrock_assumptions
 from .ticker_service import query_ticker as query_ticker_service
-from .account_services import import_fidelity_csv, import_etrade_csv, parse_nysaves_csv, ingest_nysaves_rows, get_portfolio_analysis, analyze_portfolio, float_payload, calculate_rebalance_recommendations, describe_unvalued, unvalued_warning, current_uploads, missing_from_newer_exports, sync_accounts, member_holdings, portfolio_membership, excluded_warning, Membership
+from .account_services import import_fidelity_csv, NYSAVES_UNSTORABLE_SUFFIX, import_etrade_csv, parse_nysaves_csv, ingest_nysaves_rows, replaced_note, get_portfolio_analysis, analyze_portfolio, float_payload, calculate_rebalance_recommendations, describe_unvalued, unvalued_warning, current_uploads, missing_from_newer_exports, sync_accounts, member_holdings, portfolio_membership, excluded_warning, Membership
 from .scraper_service import refresh_virtual_fund_prices
 from .decorators import admin_required
 
@@ -512,7 +512,9 @@ def accounts_view(request):
                 if upload_type in ('fidelity', 'etrade'):
                     importer = import_fidelity_csv if upload_type == 'fidelity' else import_etrade_csv
                     upload = importer(file_obj, current_user, filename)
-                    success = f"Successfully uploaded {upload.entry_count} positions from {filename}"
+                    success = " ".join(filter(None, [
+                        f"Successfully uploaded {upload.entry_count} positions from {filename}.",
+                        replaced_note(upload.replaced_uploads)]))
                     unvalued = [
                         {'account_number': p.account_number, 'ticker': p.symbol,
                          'text': p.current_value}
@@ -526,7 +528,9 @@ def accounts_view(request):
                         )
                 elif upload_type == 'nysaves':
                     result = parse_nysaves_csv(file_obj, current_user, filename)
-                    success = f"Successfully uploaded {result['matched']} position(s) from {filename}"
+                    success = " ".join(filter(None, [
+                        f"Successfully uploaded {result['matched']} position(s) from {filename}.",
+                        replaced_note(result['replaced'])]))
                     warnings = []
                     if result['unmatched']:
                         unmatched = sorted(set(result['unmatched']))
@@ -535,11 +539,19 @@ def accounts_view(request):
                             f"NYSaves fund and were skipped: {', '.join(unmatched)}."
                         )
                     if result.get('errors'):
-                        warnings.append(
-                            f"{len(result['errors'])} position(s) could not be valued and were "
-                            f"skipped: {'; '.join(result['errors'])}. Refresh prices or supply "
-                            "Unit Price/Current Value, then re-upload."
-                        )
+                        too_big = [e for e in result['errors'] if e.endswith(NYSAVES_UNSTORABLE_SUFFIX)]
+                        unvalued_errs = [e for e in result['errors'] if e not in too_big]
+                        if unvalued_errs:
+                            warnings.append(
+                                f"{len(unvalued_errs)} position(s) could not be valued and were "
+                                f"skipped: {'; '.join(unvalued_errs)}. Refresh prices or supply "
+                                "Unit Price/Current Value, then re-upload."
+                            )
+                        if too_big:
+                            warnings.append(
+                                f"{len(too_big)} position(s) were skipped: {'; '.join(too_big)}. "
+                                "Correct Units or Unit Price, then re-upload."
+                            )
                     warnings.extend(result.get('warnings') or [])
                     if warnings:
                         warning = " ".join(warnings)
@@ -2302,6 +2314,7 @@ def select_user(request, user_id):
 
 def download_funds_csv(request):
     """Download all funds as a CSV file."""
+    from .csv_safe import csv_safe
     # Create the HttpResponse object with CSV header
     response = HttpResponse(content_type='text/csv')
     response['Content-Disposition'] = 'attachment; filename="funds.csv"'
@@ -2320,9 +2333,9 @@ def download_funds_csv(request):
             category_str = ""
 
         writer.writerow([
-            fund.ticker,
-            fund.name,
-            category_str,
+            csv_safe(fund.ticker),
+            csv_safe(fund.name),
+            csv_safe(category_str),
             fund.preference if fund.preference is not None else 99
         ])
 
@@ -2332,6 +2345,7 @@ def download_funds_csv(request):
 @admin_required
 def upload_funds_csv(request):
     """Upload funds from a CSV file."""
+    from .csv_safe import csv_unsafe
     if request.method != 'POST':
         return redirect('settings')
 
@@ -2356,9 +2370,11 @@ def upload_funds_csv(request):
         errors = []
 
         for row_num, row in enumerate(csv_reader, start=2):  # Start at 2 (after header)
-            ticker = row.get('ticker', '').strip()
-            name = row.get('name', '').strip()
-            category_str = row.get('category', '').strip()
+            ticker = csv_unsafe(row.get('ticker', '').strip())
+            name = csv_unsafe(row.get('name', '').strip())
+            # The export guards the whole Class:Category cell, so unguard it
+            # whole, before splitting.
+            category_str = csv_unsafe(row.get('category', '').strip())
             preference_str = row.get('preference', '99').strip()
 
             if not ticker:
@@ -2381,7 +2397,8 @@ def upload_funds_csv(request):
             if category_str:
                 parts = category_str.split(':', 1)
                 if len(parts) == 2:
-                    class_name, category_name = parts[0].strip(), parts[1].strip()
+                    class_name = parts[0].strip()
+                    category_name = parts[1].strip()
 
                     # Find or create asset class
                     from .models import AssetClass
@@ -2880,7 +2897,9 @@ def nysaves_import_submit(request):
 
     Body (text/plain JSON, to avoid a CORS preflight):
         {token, account_number, account_name, positions: [{portfolio_name, units}]}
-    Returns {ok, matched, unmatched, errors, upload_id} with CORS headers.
+    Returns {ok, matched, unmatched, errors, warnings, replaced, replaced_note,
+    upload_id} with CORS headers; replaced counts earlier same-day imports of
+    the account that this one replaced.
     """
     if request.method == 'OPTIONS':
         return _cors(HttpResponse(status=204))
@@ -2933,5 +2952,7 @@ def nysaves_import_submit(request):
         'unmatched': result['unmatched'],
         'errors': result['errors'],
         'warnings': result.get('warnings', []),
+        'replaced': result['replaced'],
+        'replaced_note': replaced_note(result['replaced']),
         'upload_id': str(result['upload'].id),
     }))
