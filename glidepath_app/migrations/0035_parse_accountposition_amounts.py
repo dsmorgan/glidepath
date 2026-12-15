@@ -81,10 +81,10 @@ def fill_amounts(apps, schema_editor):
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('glidepath_app', '0033_accountposition_decimal_amounts'),
+        ('glidepath_app', '0034_accountposition_decimal_amounts'),
     ]
 
     operations = [
-        # Reversing drops nothing here; reversing 0033 drops the columns.
+        # Reversing drops nothing here; reversing 0034 drops the columns.
         migrations.RunPython(fill_amounts, migrations.RunPython.noop),
     ]

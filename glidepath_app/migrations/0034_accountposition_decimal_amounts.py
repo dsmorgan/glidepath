@@ -6,7 +6,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('glidepath_app', '0032_encrypt_existing_secrets'),
+        ('glidepath_app', '0033_convert_naive_datetimes_to_utc'),
     ]
 
     operations = [

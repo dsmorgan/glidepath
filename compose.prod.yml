@@ -22,7 +22,9 @@
 # compose file changes, so without it `up -d` restarts the old image.
 #
 # Migrations never run on start: back up the database, then run the migrate
-# command above as a release step. README.md has the full upgrade steps.
+# command above as a release step. docs/operations/release.md has the full
+# release steps, and docs/operations/cutover.md moves a deployment over from
+# docker-compose.yml.
 name: glidepath-prod
 
 services:
@@ -61,5 +63,59 @@ services:
       # Fixed, not read from .env: the database always lives on the volume.
       GLIDEPATH_DB_PATH: /data/db.sqlite3
 
+  # Runs the recurring jobs (backup, session cleanup, year-end values, fund
+  # prices) from the same image. See README.md, "Scheduled jobs".
+  scheduler:
+    image: glidepath:latest
+    command: ["python", "manage.py", "run_scheduler"]
+    restart: unless-stopped
+    # On SIGTERM the scheduler gives a running job up to 45 s to finish
+    # (STOP_GRACE_SECONDS in scheduler.py), so the stop timeout must be above
+    # 45 s. Docker Compose applies stop_grace_period to the container.
+    # podman-compose uses it only for `podman compose stop` and `down`, not as
+    # the container's own stop timeout, so a plain `podman stop`, a restart, or a
+    # reboot gives the scheduler the default 10 s and kills a running backup. Stop
+    # it with `podman compose -f compose.prod.yml stop`, or with the systemd unit
+    # in docs/operations/cutover.md, which passes `-t 60`.
+    stop_grace_period: 60s
+    # No published ports: nothing connects to the scheduler.
+    volumes:
+      - glidepath-data:/data
+      # Backups. By default they go to the glidepath-backups volume, which is
+      # on this host's disk: fine for a first copy, no protection against
+      # losing the host. For off-host backups, set GLIDEPATH_BACKUP_MOUNT in
+      # .env to the host directory of a network share (for example
+      # /mnt/nas/glidepath-backups). README.md, "Off-host storage", covers the
+      # ownership and SELinux settings the share needs.
+      - ${GLIDEPATH_BACKUP_MOUNT:-glidepath-backups}:/backups
+    # Listed one by one, like the web service, not read with env_file:
+    # podman-compose parses env_file differently from the interpolation that
+    # reads .env (it keeps quotes and inline comments), which can break a
+    # quoted GLIDEPATH_ENCRYPTION_KEY. An empty value means "use the default".
+    environment:
+      GLIDEPATH_DEBUG: ${GLIDEPATH_DEBUG:-false}
+      GLIDEPATH_SECRET_KEY: ${GLIDEPATH_SECRET_KEY:-}
+      GLIDEPATH_ENCRYPTION_KEY: ${GLIDEPATH_ENCRYPTION_KEY:-}
+      GLIDEPATH_ALLOWED_HOSTS: ${GLIDEPATH_ALLOWED_HOSTS:-}
+      # Fixed, not read from .env: an empty value would override the image's
+      # setting and point at a path the container can't write.
+      GLIDEPATH_DB_PATH: /data/db.sqlite3
+      GLIDEPATH_BACKUP_DIR: /backups
+      GLIDEPATH_BACKUP_KEEP_DAILY: ${GLIDEPATH_BACKUP_KEEP_DAILY:-}
+      GLIDEPATH_BACKUP_KEEP_MONTHLY: ${GLIDEPATH_BACKUP_KEEP_MONTHLY:-}
+      GLIDEPATH_SCHEDULE_BACKUP_DB: ${GLIDEPATH_SCHEDULE_BACKUP_DB:-}
+      GLIDEPATH_SCHEDULE_CLEARSESSIONS: ${GLIDEPATH_SCHEDULE_CLEARSESSIONS:-}
+      GLIDEPATH_SCHEDULE_CAPTURE_YEAR_END_VALUES: ${GLIDEPATH_SCHEDULE_CAPTURE_YEAR_END_VALUES:-}
+      GLIDEPATH_SCHEDULE_REFRESH_FUND_PRICES: ${GLIDEPATH_SCHEDULE_REFRESH_FUND_PRICES:-}
+      GLIDEPATH_JOB_TIMEOUT_BACKUP_DB: ${GLIDEPATH_JOB_TIMEOUT_BACKUP_DB:-}
+      GLIDEPATH_JOB_TIMEOUT_CLEARSESSIONS: ${GLIDEPATH_JOB_TIMEOUT_CLEARSESSIONS:-}
+      GLIDEPATH_JOB_TIMEOUT_CAPTURE_YEAR_END_VALUES: ${GLIDEPATH_JOB_TIMEOUT_CAPTURE_YEAR_END_VALUES:-}
+      GLIDEPATH_JOB_TIMEOUT_REFRESH_FUND_PRICES: ${GLIDEPATH_JOB_TIMEOUT_REFRESH_FUND_PRICES:-}
+      GLIDEPATH_JOB_PUSH_URL_BACKUP_DB: ${GLIDEPATH_JOB_PUSH_URL_BACKUP_DB:-}
+      GLIDEPATH_JOB_PUSH_URL_CLEARSESSIONS: ${GLIDEPATH_JOB_PUSH_URL_CLEARSESSIONS:-}
+      GLIDEPATH_JOB_PUSH_URL_CAPTURE_YEAR_END_VALUES: ${GLIDEPATH_JOB_PUSH_URL_CAPTURE_YEAR_END_VALUES:-}
+      GLIDEPATH_JOB_PUSH_URL_REFRESH_FUND_PRICES: ${GLIDEPATH_JOB_PUSH_URL_REFRESH_FUND_PRICES:-}
+
 volumes:
   glidepath-data:
+  glidepath-backups:

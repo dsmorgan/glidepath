@@ -10,7 +10,9 @@ from django.db import transaction
 from django.http import HttpResponse, JsonResponse, HttpResponseForbidden
 from django.shortcuts import render, redirect
 from django.urls import reverse
+from django.utils import timezone
 from django.utils.http import url_has_allowed_host_and_scheme
+from .timeutil import current_calendar_year
 from django.views.decorators.http import require_POST, require_http_methods
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.debug import sensitive_post_parameters
@@ -971,7 +973,6 @@ def history_view(request):
     Values/flows are owner-scoped to the acting user (admins may act as a
     selected user). Benchmarks are shared: visible to everyone, admin-edited.
     """
-    from datetime import datetime
     from decimal import Decimal, InvalidOperation
     from django.core.exceptions import ValidationError
     from .models import (Benchmark, BenchmarkValue, HistoricalCashFlow,
@@ -1065,7 +1066,7 @@ def history_view(request):
                          or result['data'].get('previous_close'))
                 if not price:
                     raise ValueError(f"No price returned for {benchmark.lookup_ticker}.")
-                current_year = datetime.now().year
+                current_year = current_calendar_year()
                 existing = BenchmarkValue.objects.filter(
                     benchmark=benchmark, year=current_year).first()
                 if existing and not existing.is_provisional:
@@ -1078,7 +1079,7 @@ def history_view(request):
                     defaults={
                         'value': Decimal(str(price)),
                         'is_provisional': True,
-                        'as_of': datetime.now().date(),
+                        'as_of': timezone.localdate(),
                     },
                 )
             elif action == 'set_benchmark_value':
@@ -1153,7 +1154,7 @@ def history_view(request):
         'known_symbols': known_symbols,
         'benchmarks': Benchmark.objects.prefetch_related('values').all(),
         'history_user': current_user,
-        'current_year': datetime.now().year,
+        'current_year': current_calendar_year(),
     }
     return render(request, 'glidepath_app/history.html', context)
 

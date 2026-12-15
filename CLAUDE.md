@@ -263,7 +263,7 @@ glidepath/
 - `cost_basis_total`: Total cost basis (string)
 - `average_cost_basis`: Average cost per share (string)
 - `type`: Position type (string)
-- `quantity_decimal`, `last_price_decimal`, `current_value_decimal`: Decimal (20 digits, 6 places) parsed from the three text columns by `money.parse_amount` in `save()` (migration 0034 filled existing rows). On SQLite they are stored as REAL and keep only 15 significant digits, so `parse_amount` accepts only amounts below 10^12 (`money.AMOUNT_LIMIT`); anything larger, like NaN or infinity, is treated as unreadable. NULL means blank or unreadable text (`--`, `n/a`), never 0. Analysis reads only these; the text columns stay as the brokerage's display/audit copy. `bulk_create()`/`update()` skip `save()`, so set both there.
+- `quantity_decimal`, `last_price_decimal`, `current_value_decimal`: Decimal (20 digits, 6 places) parsed from the three text columns by `money.parse_amount` in `save()` (migration 0035 filled existing rows). On SQLite they are stored as REAL and keep only 15 significant digits, so `parse_amount` accepts only amounts below 10^12 (`money.AMOUNT_LIMIT`); anything larger, like NaN or infinity, is treated as unreadable. NULL means blank or unreadable text (`--`, `n/a`), never 0. Analysis reads only these; the text columns stay as the brokerage's display/audit copy. `bulk_create()`/`update()` skip `save()`, so set both there.
 - Related to: AccountUpload (many:1)
 
 **Portfolio** - Stores portfolio configurations for grouping account positions
@@ -567,7 +567,7 @@ Multi-account-type / 529 coverage (same file):
 - **ModelingViewTests** — unmapped positions warn without blocking the simulation; retiree labels render with the `json_script` chart payload; a lifespan before retirement age is a form error
 - **RuleImportAtomicityTests** — failed rule imports leave no RuleSet; bad percent (including NaN/Infinity) or age cells give a friendly error, not a 500
 - **RebalanceRoundingTests** — rebalance totals are summed in whole cents so a netted plan reports balanced
-- **Decimal money** (`test_decimal_money.py`) — `parse_amount` formats (`$`, commas, parentheses, `--`, `n/a`, NaN, the 10^12 limit, `1e1000000` overflow), boundary values surviving a save and reload, `AccountPosition.save()` fills the Decimal columns, all three importers, unvalued holdings excluded and warned on the portfolio/529/modeling pages, in rebalance notes and in the analysis CSV, and the 0034 data migration (MigrationExecutor, synthetic rows across batches)
+- **Decimal money** (`test_decimal_money.py`) — `parse_amount` formats (`$`, commas, parentheses, `--`, `n/a`, NaN, the 10^12 limit, `1e1000000` overflow), boundary values surviving a save and reload, `AccountPosition.save()` fills the Decimal columns, all three importers, unvalued holdings excluded and warned on the portfolio/529/modeling pages, in rebalance notes and in the analysis CSV, and the 0035 data migration (MigrationExecutor, synthetic rows across batches)
 - **CSV formula guard** (`test_csv_safe.py`) — `csv_safe()` (`csv_safe.py`) prefixes `'` to text starting with `=`, `+`, `-`, `@`, tab or CR and leaves numbers alone; the portfolio-analysis CSV export applies it to every user-derived text cell (category, asset class, account, symbol, upload text) but not to the amounts it formats
 - **HistoryTests** — year-end value XOR constraint and account-beats-symbol precedence, cash-flow attribution, flow-adjusted benchmark math, History page CRUD + admin-only benchmark gating, `capture_year_end_values` window/idempotency, chart-payload XSS hardening
 - **ChartPayloadXssTests** — every chart payload (portfolios, rules, assumptions, modeling, 529 dashboard) renders via `|json_script`; a `</script>` account number cannot break out
@@ -702,6 +702,9 @@ After successful authentication:
 2. **Logging**: Default INFO level for all loggers
    - No debug print statements (all removed)
    - Debug logging available if log level set to DEBUG
+   - **Logging rule**: logs, job output, and push messages carry internal IDs (user id, upload id), never usernames, email addresses, names, account numbers, or filenames. Mask an account number to its last 4 characters only where you must show one. Push messages (Uptime Kuma) carry a fixed category such as `failed` or `timeout` plus at most an exception class name, never exception text or job output.
+   - **Known exceptions**: (1) OIDC sign-in logging in `views.py` still logs usernames, email, and name; it is handled under #103. (2) The scheduler copies each job's raw stdout and stderr, including tracebacks, into the container log at INFO. Tracebacks stay because you need them to debug, so never put a model instance or its `__str__` in an exception message or log call: `User`, `AccountUpload`, `AccountPosition` and other models embed usernames, filenames, and account numbers in `__str__`. Use `obj.pk`.
+   - `manage_user` is exempt: it is an interactive admin command whose output goes to the operator's terminal, not the container log.
 
 3. **CSRF Protection**: OAuth state parameter prevents CSRF attacks
    - Stored in session per request

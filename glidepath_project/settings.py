@@ -201,11 +201,15 @@ if not DEBUG:
     # HSTS; set GLIDEPATH_HSTS_SECONDS only if it does not.
     SECURE_HSTS_SECONDS = _env_int('GLIDEPATH_HSTS_SECONDS', 0)
 
-# Django 5.0 changed the USE_TZ default from False to True. This app stores and
-# compares naive local datetimes (auto_now fields, datetime.now()), so keep the
-# pre-5.0 behavior explicitly. Moving to timezone-aware datetimes is a deliberate
-# later migration: it needs a data conversion for existing rows, not a flag flip.
-USE_TZ = False
+# ADR-0011: the household is in the Eastern time zone, and the database stores
+# aware datetimes in UTC. The year rolls over at midnight Eastern. Application
+# code uses timezone.now() and timezone.localdate(), never datetime.now().
+# Migration 0033 converted the older naive America/Chicago rows to UTC.
+TIME_ZONE = 'America/New_York'
+USE_TZ = True
+
+# Tests treat Django's naive-datetime RuntimeWarning as an error on every run.
+TEST_RUNNER = 'glidepath_project.test_runner.GlidepathTestRunner'
 
 # Logging configuration for debugging
 LOGGING = {

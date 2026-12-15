@@ -340,10 +340,10 @@ class EducationDashboardUnvaluedTests(TestCase):
 
 
 class DataMigrationTests(TransactionTestCase):
-    """0034 parses existing text into the Decimal columns; junk stays NULL."""
+    """0035 parses existing text into the Decimal columns; junk stays NULL."""
 
-    before = [("glidepath_app", "0033_accountposition_decimal_amounts")]
-    after = [("glidepath_app", "0034_parse_accountposition_amounts")]
+    before = [("glidepath_app", "0034_accountposition_decimal_amounts")]
+    after = [("glidepath_app", "0035_parse_accountposition_amounts")]
 
     def tearDown(self):
         # Leave the schema fully migrated for the tests that follow.
@@ -395,7 +395,7 @@ class DataMigrationTests(TransactionTestCase):
         self.assertEqual(got["E"], (Decimal("10"), None, Decimal("-20")))
         self.assertEqual(got["F"], (Decimal("1"), None, None))
         self.assertEqual(got["G"], (Decimal("1"), None, None))
-        self.assertEqual(got["H"], (None, None, None))  # Overflow must not abort 0034
+        self.assertEqual(got["H"], (None, None, None))  # Overflow must not abort 0035
         self.assertEqual(got["I"], (Decimal("999999999999.99"), None, None))
         self.assertEqual(got["bulk1202"][2], Decimal("1202000.10"))
         self.assertEqual(
