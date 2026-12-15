@@ -31,6 +31,84 @@ jobs:
       - name: Run tests
         run: python manage.py test
 
+  image:
+    # Builds the production image and smoke-tests it the way compose.prod.yml
+    # runs it: DEBUG off, a throwaway secret key, the database on a volume,
+    # migrations as a separate step.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        # GitHub runs an explicit `shell: bash` with -eo pipefail.
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the production image
+        run: >-
+          docker build
+          --build-arg GLIDEPATH_BUILD_COMMIT="${GITHUB_SHA::7}"
+          --tag glidepath:ci .
+
+      - name: Check the image runs as non-root without compilers
+        run: |
+          set -euo pipefail
+          docker run --rm glidepath:ci sh -c '
+            set -eu
+            test "$(id -u)" != 0
+            for tool in gcc g++ cc make; do
+              if command -v "$tool"; then echo "found $tool in the final image"; exit 1; fi
+            done
+            test "$GLIDEPATH_BUILD_COMMIT" = "'"${GITHUB_SHA::7}"'"
+            test "$GLIDEPATH_STATIC_COLLECTED" = 1
+          '
+
+      - name: Migrate, start, and smoke-test
+        run: |
+          set -euo pipefail
+          {
+            echo GLIDEPATH_DEBUG=false
+            echo "GLIDEPATH_SECRET_KEY=$(openssl rand -hex 32)"
+            echo GLIDEPATH_ALLOWED_HOSTS=localhost
+          } > "$RUNNER_TEMP/smoke.env"
+          run="docker run --env-file $RUNNER_TEMP/smoke.env -v glidepath-smoke:/data"
+
+          $run --rm glidepath:ci python manage.py migrate --noinput
+          $run -d --name smoke -p 127.0.0.1:8000:8000 glidepath:ci
+          ./.github/scripts/smoke-test.sh http://127.0.0.1:8000
+
+      - name: Show container logs
+        if: always()
+        run: docker logs smoke || true
+
+  dev-image:
+    # The dev stage is what docker-compose.yml builds, and what production runs
+    # until the move to compose.prod.yml. Run it the way that deployment does:
+    # DEBUG off, migrate on start, static files served through the finders.
+    # The image's own copy of the code stands in for the bind mount.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the dev image
+        run: docker build --target dev --tag glidepath-dev:ci .
+
+      - name: Start and smoke-test
+        run: |
+          set -euo pipefail
+          docker run -d --name smoke -p 127.0.0.1:8000:8000 \
+            -e GLIDEPATH_DEBUG=false \
+            -e "GLIDEPATH_SECRET_KEY=$(openssl rand -hex 32)" \
+            -e GLIDEPATH_ALLOWED_HOSTS=localhost \
+            glidepath-dev:ci
+          ./.github/scripts/smoke-test.sh http://127.0.0.1:8000
+
+      - name: Show container logs
+        if: always()
+        run: docker logs smoke || true
+
   css:
     runs-on: ubuntu-latest
     steps:

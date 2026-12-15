@@ -138,3 +138,42 @@ class StaticFilesTests(SimpleTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn("javascript", response["Content-Type"])
         response.close()
+
+
+class StaticFinderSettingsTests(SimpleTestCase):
+    """Finders serve static files unless the image marks them as collected."""
+
+    def test_development_uses_finders(self):
+        self.assertTrue(load_settings({})["WHITENOISE_USE_FINDERS"])
+
+    def test_development_uses_finders_even_with_the_marker(self):
+        s = load_settings({"GLIDEPATH_STATIC_COLLECTED": "1"})
+        self.assertTrue(s["WHITENOISE_USE_FINDERS"])
+
+    def test_production_checkout_uses_finders(self):
+        # A bind-mounted checkout running with DEBUG off has no marker.
+        self.assertTrue(load_settings(PROD_ENV)["WHITENOISE_USE_FINDERS"])
+
+    def test_stale_staticfiles_directory_does_not_disable_finders(self):
+        # An empty or stale staticfiles/ in the checkout must not hide files.
+        with mock.patch.object(Path, "is_dir", return_value=True), \
+                mock.patch.object(Path, "exists", return_value=True):
+            self.assertTrue(load_settings(PROD_ENV)["WHITENOISE_USE_FINDERS"])
+
+    def test_empty_marker_counts_as_unset(self):
+        s = load_settings({**PROD_ENV, "GLIDEPATH_STATIC_COLLECTED": ""})
+        self.assertTrue(s["WHITENOISE_USE_FINDERS"])
+
+    def test_production_image_serves_only_collected_files(self):
+        s = load_settings({**PROD_ENV, "GLIDEPATH_STATIC_COLLECTED": "1"})
+        self.assertFalse(s["WHITENOISE_USE_FINDERS"])
+
+    def test_invalid_marker_is_rejected(self):
+        with self.assertRaisesMessage(ImproperlyConfigured, "GLIDEPATH_STATIC_COLLECTED"):
+            load_settings({**PROD_ENV, "GLIDEPATH_STATIC_COLLECTED": "maybe"})
+
+    def test_collectstatic_writes_compressed_copies(self):
+        self.assertEqual(
+            load_settings({})["STORAGES"]["staticfiles"]["BACKEND"],
+            "whitenoise.storage.CompressedStaticFilesStorage",
+        )
