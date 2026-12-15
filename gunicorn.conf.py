@@ -16,8 +16,9 @@ workers = 2
 worker_class = 'gthread'
 threads = 4
 
-# Price refreshes call external APIs and simulations can take a while; give
-# them time before gunicorn kills the worker.
+# With gthread workers, the worker's main loop sends the heartbeat while
+# request threads run, so this never cuts off a slow request (a price refresh
+# or a long simulation). It only restarts a worker whose main loop hangs.
 timeout = 120
 graceful_timeout = 30
 
