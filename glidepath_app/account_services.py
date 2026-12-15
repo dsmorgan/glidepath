@@ -511,12 +511,25 @@ def ingest_nysaves_rows(rows, user: User, filename: str,
         if current_value is None:
             if unit_price is not None:
                 current_value = units * unit_price
+                raw_value = str(row.get('Current Value') or '').strip()
+                if raw_value:
+                    warnings.append(
+                        f"{fund.slug}: Current Value could not be read, so the "
+                        "holding was valued at units \u00d7 price "
+                        f"({units} \u00d7 {unit_price})."
+                    )
             else:
                 # No explicit value and no price available -> can't value this holding.
                 errors.append(
                     f"{label}: no Unit Price/Current Value and no refreshed price available"
                 )
                 continue
+
+        # A computed value (units x price) can reach the storage limit; reject it
+        # like any other value that can't be stored, rather than saving NULL.
+        if parse_amount(str(current_value)) is None:
+            errors.append(f"{label}: value is too large or invalid to store")
+            continue
 
         matched_positions.append({
             'fund': fund,

@@ -2222,6 +2222,7 @@ def select_user(request, user_id):
 
 def download_funds_csv(request):
     """Download all funds as a CSV file."""
+    from .csv_safe import csv_safe
     # Create the HttpResponse object with CSV header
     response = HttpResponse(content_type='text/csv')
     response['Content-Disposition'] = 'attachment; filename="funds.csv"'
@@ -2240,9 +2241,9 @@ def download_funds_csv(request):
             category_str = ""
 
         writer.writerow([
-            fund.ticker,
-            fund.name,
-            category_str,
+            csv_safe(fund.ticker),
+            csv_safe(fund.name),
+            csv_safe(category_str),
             fund.preference if fund.preference is not None else 99
         ])
 
