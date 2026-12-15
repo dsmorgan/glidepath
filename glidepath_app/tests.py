@@ -2459,3 +2459,152 @@ class RebalanceRoundingTests(TestCase):
         buys = [r for r in rb["recommendations"] if r["action"] == "Buy"]
         self.assertEqual(round(sum(r["amount"] for r in sells), 2), rb["total_sells"])
         self.assertEqual(round(sum(r["amount"] for r in buys), 2), rb["total_buys"])
+
+
+class VersionInfoTests(TestCase):
+    """Running version + build commit: env var, .git parsing, and where it shows."""
+
+    SHA = "0123456789abcdef0123456789abcdef01234567"
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.git = self.root / ".git"
+
+    def _commit(self, env=None):
+        from .version_info import resolve_commit
+        with mock.patch.dict("os.environ", {"GLIDEPATH_BUILD_COMMIT": env or ""}):
+            return resolve_commit(self.root)
+
+    def test_env_var_wins(self):
+        self.git.mkdir()
+        (self.git / "HEAD").write_text(self.SHA + "\n")
+        self.assertEqual(self._commit(env="fedcba9876543210"), "fedcba9")
+
+    def test_env_var_normalized_and_validated(self):
+        self.git.mkdir()
+        (self.git / "HEAD").write_text(self.SHA + "\n")
+        self.assertEqual(self._commit(env="FEDCBA9876"), "fedcba9")
+        self.assertEqual(self._commit(env="not-a-sha!"), "0123456")
+        self.assertEqual(self._commit(env="abc12"), "0123456")
+
+    def test_worktree_layout_with_peeled_packed_refs(self):
+        common = self.root / "main.git"
+        wt = common / "worktrees" / "x"
+        wt.mkdir(parents=True)
+        (wt / "HEAD").write_text("ref: refs/heads/feat\n")
+        (wt / "commondir").write_text("../..\n")
+        (common / "packed-refs").write_text(
+            "# pack-refs with: peeled fully-peeled\n"
+            f"{self.SHA} refs/heads/feat\n"
+            "^aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n")
+        self.git.write_text("gitdir: main.git/worktrees/x\n")
+        self.assertEqual(self._commit(), "0123456")
+
+    def test_packed_refs_without_ref(self):
+        self.git.mkdir()
+        (self.git / "HEAD").write_text("ref: refs/heads/main\n")
+        (self.git / "packed-refs").write_text(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/heads/other\n")
+        self.assertIsNone(self._commit())
+
+    def test_git_errors_never_raise(self):
+        self.git.mkdir()
+        (self.git / "HEAD").write_text(self.SHA + "\n")
+        with mock.patch("pathlib.Path.read_text", side_effect=RuntimeError("boom")):
+            self.assertIsNone(self._commit())
+
+    def test_version_string_cached(self):
+        from .version_info import version_string
+        version_string.cache_clear()
+        self.addCleanup(version_string.cache_clear)
+        with mock.patch.dict("os.environ", {"GLIDEPATH_BUILD_COMMIT": "abc1234def"}):
+            self.assertEqual(version_string(), "0.1.0 (abc1234)")
+        with mock.patch.dict("os.environ", {"GLIDEPATH_BUILD_COMMIT": "fffffff"}):
+            self.assertEqual(version_string(), "0.1.0 (abc1234)")
+
+    def _context_for(self, user_id):
+        # Public paths skip the middleware, so request.logged_in_user is unset.
+        from django.test import RequestFactory
+        from .context_processors import users_context
+        request = RequestFactory().get("/login/")
+        request.session = {"user_id": user_id}
+        with mock.patch("glidepath_app.context_processors.version_string",
+                        return_value="9.9.9 (abc1234)"):
+            return users_context(request)
+
+    def test_stale_session_on_public_path_sees_no_version(self):
+        user = User.objects.create(username="vgone", email="g@example.com", role=1, disabled=True)
+        self.assertEqual(self._context_for(str(user.id))["glidepath_version"], "")
+
+    def test_malformed_session_user_id_does_not_raise(self):
+        self.assertEqual(self._context_for("not-a-uuid")["glidepath_version"], "")
+
+    def test_empty_env_falls_back_to_git(self):
+        self.git.mkdir()
+        (self.git / "HEAD").write_text(self.SHA + "\n")
+        self.assertEqual(self._commit(env="  "), "0123456")
+
+    def test_loose_ref(self):
+        (self.git / "refs" / "heads").mkdir(parents=True)
+        (self.git / "HEAD").write_text("ref: refs/heads/main\n")
+        (self.git / "refs" / "heads" / "main").write_text(self.SHA + "\n")
+        self.assertEqual(self._commit(), "0123456")
+
+    def test_packed_refs(self):
+        self.git.mkdir()
+        (self.git / "HEAD").write_text("ref: refs/heads/main\n")
+        (self.git / "packed-refs").write_text(
+            "# pack-refs with: peeled\n"
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/heads/other\n"
+            f"{self.SHA} refs/heads/main\n")
+        self.assertEqual(self._commit(), "0123456")
+
+    def test_detached_head(self):
+        self.git.mkdir()
+        (self.git / "HEAD").write_text(self.SHA + "\n")
+        self.assertEqual(self._commit(), "0123456")
+
+    def test_gitdir_pointer_file(self):
+        real = self.root / "elsewhere"
+        real.mkdir()
+        (real / "HEAD").write_text(self.SHA + "\n")
+        self.git.write_text(f"gitdir: {real}\n")
+        self.assertEqual(self._commit(), "0123456")
+
+    def test_missing_or_garbage_git_gives_no_commit(self):
+        self.assertIsNone(self._commit())
+        self.git.mkdir()
+        (self.git / "HEAD").write_text("ref: refs/heads/nope\n")
+        self.assertIsNone(self._commit())
+        (self.git / "HEAD").write_text("not a sha\n")
+        self.assertIsNone(self._commit())
+
+    def test_format(self):
+        from .version_info import format_version
+        self.assertEqual(format_version("0.1.0", "abc1234"), "0.1.0 (abc1234)")
+        self.assertEqual(format_version("0.1.0", None), "0.1.0")
+
+    def test_nav_title_and_settings_line_for_signed_in_user(self):
+        user = User.objects.create(username="vmember", email="v@example.com", role=1)
+        session = self.client.session
+        session["user_id"] = str(user.id)
+        session["is_admin"] = False
+        session.save()
+        with mock.patch("glidepath_app.context_processors.version_string",
+                        return_value="9.9.9 (abc1234)"):
+            home = self.client.get(reverse("home"))
+            self.assertContains(home, 'title="Glidepath 9.9.9 (abc1234)"')
+            resp = self.client.get(reverse("settings"))
+            self.assertContains(resp, "Version 9.9.9 (abc1234)")
+
+    def test_login_page_hides_version(self):
+        with mock.patch("glidepath_app.context_processors.version_string",
+                        return_value="9.9.9 (abc1234)"):
+            resp = self.client.get(reverse("login"))
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotContains(resp, "9.9.9")
+        self.assertNotContains(resp, "abc1234")
