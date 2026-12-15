@@ -116,6 +116,32 @@ def _get_path(data, path):
     return value
 
 
+# Error codes from RFC 6749 (4.1.2.1, 5.2), OpenID Connect Core (3.1.2.6), and
+# Authlib's own client errors. The ?error= parameter on the callback comes
+# from whoever sent the browser there, so anything else logs as "other".
+KNOWN_OAUTH_ERRORS = frozenset({
+    'invalid_request', 'unauthorized_client', 'access_denied', 'unsupported_response_type',
+    'invalid_scope', 'server_error', 'temporarily_unavailable', 'invalid_client',
+    'invalid_grant', 'unsupported_grant_type', 'interaction_required', 'login_required',
+    'account_selection_required', 'consent_required', 'invalid_request_uri',
+    'invalid_request_object', 'request_not_supported', 'request_uri_not_supported',
+    'registration_not_supported', 'mismatching_state', 'missing_token', 'token_expired',
+    'invalid_token', 'missing_request_token', 'unsupported_token_type',
+})
+
+
+def _oauth_error_code(exc):
+    return exc.error if exc.error in KNOWN_OAUTH_ERRORS else 'other'
+
+
+def discard_flow(request, provider):
+    """Forget the Authlib state this callback carries, so a replay of the
+    same callback URL can't run the flow again."""
+    state = request.GET.get('state')
+    if state:
+        DjangoIntegration(f'idp-{provider.pk}').clear_state_data(request.session, state)
+
+
 def verified_claims(request, provider):
     """Finish the code flow and return the verified ID token's claims.
 
@@ -143,9 +169,13 @@ def verified_claims(request, provider):
     except SignInError:
         raise
     except OAuthError as exc:
-        raise SignInError(f'provider or state error ({type(exc).__name__}: {exc.error})') from None
+        raise SignInError(
+            f'provider or state error ({type(exc).__name__}: {_oauth_error_code(exc)})') from None
     except JoseError as exc:
-        raise SignInError(f'ID token rejected ({type(exc).__name__}: {exc.description})') from None
+        # joserfc descriptions are fixed strings that name at most a claim;
+        # drop anything else (control characters, long text) anyway.
+        description = re.sub(r'[^ -~]', '?', str(exc.description or ''))[:80]
+        raise SignInError(f'ID token rejected ({type(exc).__name__}: {description})') from None
     except (requests.RequestException, ValueError, KeyError) as exc:
         raise SignInError(f'provider request failed ({type(exc).__name__})') from None
 

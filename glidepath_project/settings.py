@@ -153,12 +153,28 @@ AUTH_PASSWORD_VALIDATORS = [
 ]
 
 # django-axes: five failed local sign-ins for one username from one client IP
-# lock that pair out for 15 minutes. A success resets the count. Admins clear
-# a lockout early with `manage.py axes_reset_username <username>`.
+# (an IPv6 client counts as its /64) lock that pair out for 15 minutes. A
+# success resets the count. On top of that, AXES_USERNAME_FAILURE_LIMIT
+# failures for one username from any address in AXES_USERNAME_WINDOW lock the
+# username out until the window holds fewer (glidepath_app.throttle). Admins
+# clear both early with `manage.py axes_reset_username <username>`.
 AXES_FAILURE_LIMIT = 5
 AXES_COOLOFF_TIME = timedelta(minutes=15)
 AXES_LOCKOUT_PARAMETERS = [['username', 'ip_address']]
 AXES_RESET_ON_SUCCESS = True
+AXES_HANDLER = 'glidepath_app.throttle.ThrottleHandler'
+AXES_USERNAME_FAILURE_LIMIT = 50
+AXES_USERNAME_WINDOW = timedelta(hours=1)
+# The per-username window reads axes' failure log; the handler keeps only the
+# last AXES_USERNAME_WINDOW of it.
+AXES_ENABLE_ACCESS_FAILURE_LOG = True
+# Axes stores each failed request's POST data; mask every password field.
+# ('password' itself is always masked.)
+AXES_SENSITIVE_PARAMETERS = [
+    'username', 'ip_address',
+    'current_password', 'old_password', 'new_password1', 'new_password2',
+    'csrfmiddlewaretoken',
+]
 # The lockout page is the login page with the same message as any other
 # failure, so it reveals nothing about which usernames exist.
 AXES_LOCKOUT_CALLABLE = 'glidepath_app.auth.lockout_response'

@@ -19,12 +19,11 @@ from django.views.decorators.debug import sensitive_post_parameters
 from django.core.paginator import Paginator, EmptyPage, PageNotAnInteger
 from django.contrib.auth import authenticate, login, logout, update_session_auth_hash
 from django.contrib.auth.decorators import login_not_required
-from django.contrib.auth.forms import PasswordChangeForm
 from django.core.exceptions import ImproperlyConfigured, ValidationError
 
 from .encryption import RECOVERY_COMMAND, development_key_in_use
 from .fields import development_key_values_exist
-from .forms import GlidepathRuleUploadForm, APISettingsForm, FundForm, UserForm, IdentityProviderForm, AccountUploadForm, PortfolioForm, AssumptionUploadForm, SessionSettingsForm, FundProviderForm, VirtualFundForm, VirtualFundCompositionFormSet
+from .forms import ThrottledPasswordChangeForm, GlidepathRuleUploadForm, APISettingsForm, FundForm, UserForm, IdentityProviderForm, AccountUploadForm, PortfolioForm, AssumptionUploadForm, SessionSettingsForm, FundProviderForm, VirtualFundForm, VirtualFundCompositionFormSet
 from .models import GlidepathRule, RuleSet, APISettings, Fund, AssetCategory, User, IdentityProvider, Account, AccountUpload, AccountPosition, Portfolio, PortfolioItem, AssumptionUpload, AssumptionData, SessionSettings, FundProvider, VirtualFund
 from .services import export_glidepath_rules, import_glidepath_rules, import_blackrock_assumptions
 from .ticker_service import query_ticker as query_ticker_service
@@ -228,7 +227,7 @@ def settings_view(request):
     api_form = APISettingsForm(instance=api_settings)
     session_form = SessionSettingsForm(instance=session_settings)
     # Only users with a local password can change it; it needs the current one.
-    password_form = PasswordChangeForm(request.user) if request.user.has_usable_password() else None
+    password_form = ThrottledPasswordChangeForm(request) if request.user.has_usable_password() else None
 
     if request.method == "POST":
         # Handle API Settings form
@@ -251,12 +250,12 @@ def settings_view(request):
         # Password change: needs the current password. Changing the hash ends
         # every other session; update_session_auth_hash keeps this one.
         elif 'password_change_submit' in request.POST and password_form is not None:
-            password_form = PasswordChangeForm(request.user, request.POST)
+            password_form = ThrottledPasswordChangeForm(request, request.POST)
             if password_form.is_valid():
                 user = password_form.save()
                 update_session_auth_hash(request, user)
                 password_success_message = "Password changed. Your other sessions are signed out."
-                password_form = PasswordChangeForm(request.user)
+                password_form = ThrottledPasswordChangeForm(request)
 
     # Warn admins while secrets sit under the public development key.
     encryption_warning = None
@@ -1769,10 +1768,12 @@ def oauth_callback(request, provider_id):
 
     if is_link:
         if link_user_id is None:
+            oidc.discard_flow(request, provider)
             logger.warning('OIDC link: provider %s: the link flow expired', provider.pk)
             request.session['oidc_link_message'] = 'Linking took too long. Try again.'
             return redirect('settings')
         if not request.user.is_authenticated or str(request.user.pk) != link_user_id:
+            oidc.discard_flow(request, provider)
             logger.warning('OIDC link: provider %s: the signed-in user changed mid-flow', provider.pk)
             return redirect('login')
         try:

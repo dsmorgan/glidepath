@@ -33,6 +33,7 @@ glidepath/
 │   ├── forms.py             # Form definitions
 │   ├── health.py            # Public /healthz (database check, no data)
 │   ├── auth.py              # Sign-in helpers: axes callables, site_url (GLIDEPATH_BASE_URL)
+│   ├── throttle.py          # django-axes handler: per-username limit on top of username + IP
 │   ├── oidc.py              # OIDC through Authlib: token checks, sign-in and link rules
 │   ├── tests.py             # Unit tests (plus test_config.py, test_health.py)
 │   ├── migrations/          # Database migrations
@@ -583,6 +584,7 @@ Multi-account-type / 529 coverage (same file):
 - **InlineHandlerXssTests** — user data reaches inline `on*=` handlers only through `data-*` attributes (portfolio create/edit account numbers, fund tickers, benchmark names), and the funds sort/order query params are whitelisted
 - **HealthzTests** (`test_health.py`) — `/healthz` is public, returns only `ok`, works with DEBUG off, still enforces ALLOWED_HOSTS, and returns 503 without detail when the database is unreadable or unmigrated
 - **test_auth.py** (ADR-0008) — `OIDCSignInTests`/`OIDCLinkTests` run Authlib against a fake provider at the HTTP adapter (forged signature, wrong `iss`/`aud`/`nonce`, expired, missing ID token, state mismatch, no email linking for users or admins, verified-email provisioning, linking and unlinking from Settings with step-up, expired link flows); `SessionHardeningTests` (session-key cycling, disabled/deleted users signed out, demoted admins get 403, one user query, act-as and `select_user`); `LoginFailureTests` (one message, axes lockouts per username + IP, proxy count); `PasswordChangeTests` (current password, other sessions end)
+- **test_auth_hardening.py** — password fields masked in axes' stored POST data, IPv6 /64 folding, the per-username limit (lock, attempts during it don't extend it, window expiry, reset), password change counted by axes, replayed link callbacks, link data for another state, `?error=` codes in logs, admins can't set a link in the user form, and 0038 reversing with a provider row
 - **Account as-of tests** (`test_account_as_of.py`) — file-date parsing (Fidelity, E-Trade, numeric, zones, unrecognized and future dates), storage under USE_TZ on/off, importers stamp `as_of`, ordering by file date (older export uploaded later, same-date ties, account missing from a newer export), stale flags, Account sync and the 0037 backfill, as-of display on Accounts/upload detail/portfolio/CSV/529 dashboard, year-end capture by file date
 - **VersionInfoTests** — `GLIDEPATH_BUILD_COMMIT` wins, `.git` HEAD parsing (loose ref, packed-refs, detached, gitdir pointer) without running git, nav title + Settings line for signed-in users only, none on the login page
 
@@ -658,8 +660,20 @@ Glidepath uses `django.contrib.auth` with `glidepath_app.User` as
   password, disabled account, no local password, or a lockout.
 - django-axes locks a username + client IP pair for 15 minutes after five
   failures (`AXES_*` in settings). `auth.client_ip` reads `X-Forwarded-For`
-  per `GLIDEPATH_TRUSTED_PROXY_COUNT`; `auth.lockout_response` renders the
-  login page (HTTP 429, same message). Reset: `manage.py axes_reset_username`.
+  per `GLIDEPATH_TRUSTED_PROXY_COUNT` and folds IPv6 to its /64;
+  `auth.lockout_response` renders the login page (HTTP 429, same message).
+- `throttle.ThrottleHandler` (`AXES_HANDLER`) adds a per-username limit from
+  any address: `AXES_USERNAME_FAILURE_LIMIT` (50) in `AXES_USERNAME_WINDOW`
+  (1 hour), counted from axes' `AccessFailureLog` rows with
+  `locked_out=False`, so attempts during a lock don't extend it. It prunes
+  rows older than the window. Reset (both limits):
+  `manage.py axes_reset_username`.
+- Axes stores failed requests' POST data; `AXES_SENSITIVE_PARAMETERS` masks
+  every password field and the CSRF token. Any new password input must be
+  added there.
+- Every current-password check goes through `auth.password_matches`
+  (`authenticate()`), so axes counts it: step-up and
+  `forms.ThrottledPasswordChangeForm`.
 - "Remember me" sets the `SessionSettings` timeout; otherwise the session ends
   with the browser. A safe `?next=` is honored.
 
@@ -686,15 +700,20 @@ Glidepath uses `django.contrib.auth` with `glidepath_app.User` as
   (user id + start time); the callback links the verified `sub` to the
   signed-in user if it isn't linked to another account. A link flow older
   than `oidc.LINK_FLOW_SECONDS` links nothing and never falls through to
-  sign-in. **Unlink** (`oidc_unlink`) needs the same step-up and is refused
+  sign-in; that branch and the user-changed branch drop Authlib's state
+  (`oidc.discard_flow`), so a replayed callback can't take the sign-in path.
+  **Unlink** (`oidc_unlink`) needs the same step-up and is refused
   for users without a usable password. Settings shows the linked provider and
   a message after each change. Admins can remove a link in the user form;
   they can't set one.
 - Failures render the login page with `auth.OIDC_FAILED_MESSAGE` and log a
-  fixed reason with user and provider ids (`oidc.SignInError`).
+  fixed reason with user and provider ids (`oidc.SignInError`). The
+  callback's `?error=` is attacker-controlled: only codes in
+  `oidc.KNOWN_OAUTH_ERRORS` reach the log, anything else logs as `other`.
 
 ### Passwords and sessions
-- Settings uses `PasswordChangeForm` (current password required,
+- Settings uses `ThrottledPasswordChangeForm` (current password required and
+  counted by axes,
   `AUTH_PASSWORD_VALIDATORS`); `update_session_auth_hash` keeps the current
   session while the new hash ends every other one. Users without a usable
   password see no form. An admin setting a password in the user form ends

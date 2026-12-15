@@ -57,6 +57,28 @@ class Migration(migrations.Migration):
             name='issuer',
             field=models.URLField(blank=True, help_text='OIDC issuer URL; its /.well-known/openid-configuration document names the endpoints and signing keys'),
         ),
+        # Defaults first, so unapplying re-adds the columns with '' on
+        # existing provider rows instead of failing on NOT NULL.
+        migrations.AlterField(
+            model_name='identityprovider',
+            name='authorization_url',
+            field=models.URLField(default=''),
+        ),
+        migrations.AlterField(
+            model_name='identityprovider',
+            name='identity_path',
+            field=models.CharField(default='', help_text='JSON path to user identity in provider response', max_length=200),
+        ),
+        migrations.AlterField(
+            model_name='identityprovider',
+            name='redirect_url',
+            field=models.URLField(blank=True, default=''),
+        ),
+        migrations.AlterField(
+            model_name='identityprovider',
+            name='token_url',
+            field=models.URLField(default=''),
+        ),
         migrations.RemoveField(
             model_name='identityprovider',
             name='authorization_url',

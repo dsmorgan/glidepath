@@ -1,5 +1,6 @@
 """Sign-in helpers shared by the views and django-axes (ADR-0008)."""
 
+import ipaddress
 import logging
 import time
 
@@ -24,14 +25,31 @@ def client_ip(request):
     With GLIDEPATH_TRUSTED_PROXY_COUNT=n, the n-th address from the right of
     X-Forwarded-For: the client as the outermost trusted proxy saw it.
     Entries further left were sent by the client and can't be trusted.
+
+    An IPv6 client counts as its /64 (the network address), because one
+    client usually holds the whole /64. An IPv4-mapped IPv6 address counts
+    as the IPv4 address.
     """
+    address = request.META.get('REMOTE_ADDR')
     count = settings.TRUSTED_PROXY_COUNT
     if count > 0:
         forwarded = [part.strip() for part in request.META.get('HTTP_X_FORWARDED_FOR', '').split(',')]
         forwarded = [part for part in forwarded if part]
         if len(forwarded) >= count:
-            return forwarded[-count]
-    return request.META.get('REMOTE_ADDR')
+            address = forwarded[-count]
+    return _throttle_address(address)
+
+
+def _throttle_address(address):
+    try:
+        ip = ipaddress.ip_address(address)
+    except (TypeError, ValueError):
+        return address
+    if ip.version == 6:
+        if ip.ipv4_mapped:
+            return str(ip.ipv4_mapped)
+        return str(ipaddress.ip_network(f'{ip}/64', strict=False).network_address)
+    return str(ip)
 
 
 def client_str(username, ip_address, user_agent, path_info, request):
@@ -78,6 +96,20 @@ STEP_UP_SECONDS = 10 * 60
 SIGNED_IN_AT_KEY = 'signed_in_at'
 
 
+def password_matches(request, user, password):
+    """True if ``password`` is ``user``'s password.
+
+    Checked through authenticate(), not check_password(), so django-axes
+    counts wrong guesses and its lockouts apply here too (step-up, password
+    change).
+    """
+    from django.contrib.auth import authenticate
+    if not password:
+        return False
+    checked = authenticate(request, username=user.get_username(), password=password)
+    return checked is not None and checked.pk == user.pk
+
+
 def mark_signed_in(request):
     """Record when this session signed in (for step_up_ok)."""
     request.session[SIGNED_IN_AT_KEY] = time.time()
@@ -91,12 +123,8 @@ def step_up_ok(request, password):
     without one must have signed in to this session in the last
     STEP_UP_SECONDS.
     """
-    from django.contrib.auth import authenticate
     user = request.user
     if user.has_usable_password():
-        if not password:
-            return False
-        checked = authenticate(request, username=user.get_username(), password=password)
-        return checked is not None and checked.pk == user.pk
+        return password_matches(request, user, password)
     signed_in_at = request.session.get(SIGNED_IN_AT_KEY)
     return isinstance(signed_in_at, (int, float)) and time.time() - signed_in_at <= STEP_UP_SECONDS

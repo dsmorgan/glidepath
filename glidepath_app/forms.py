@@ -8,6 +8,7 @@ from .models import (
     FundProvider, VirtualFund, VirtualFundComposition,
 )
 from django.contrib.auth import password_validation
+from django.contrib.auth.forms import PasswordChangeForm
 
 from .encryption import Secret, UnreadableSecret
 
@@ -644,3 +645,20 @@ VirtualFundCompositionFormSet = forms.inlineformset_factory(
     extra=1,
     can_delete=True,
 )
+
+
+class ThrottledPasswordChangeForm(PasswordChangeForm):
+    """PasswordChangeForm whose current-password check goes through
+    authenticate(), so django-axes counts wrong guesses and lockouts apply."""
+
+    def __init__(self, request, *args, **kwargs):
+        self.request = request
+        super().__init__(request.user, *args, **kwargs)
+
+    def clean_old_password(self):
+        from .auth import password_matches
+        old_password = self.cleaned_data["old_password"]
+        if not password_matches(self.request, self.user, old_password):
+            raise forms.ValidationError(
+                self.error_messages["password_incorrect"], code="password_incorrect")
+        return old_password
