@@ -2,7 +2,7 @@ Django>=5.2,<5.3
 whitenoise>=6,<7
 
 # Financial data libraries
-yfinance>=0.2.40,<0.3
+yfinance>=1.8.0,<1.9
 pandas>=2.2,<3
 numpy<3
 lxml[html_clean]>=4.9.0,<7
