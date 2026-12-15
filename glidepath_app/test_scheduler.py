@@ -303,7 +303,8 @@ class CaptureYearEndPickTests(TestCase):
                                           entry_count=len(symbols))
         # upload_datetime is auto_now_add, so set it with update().
         AccountUpload.objects.filter(id=up.id).update(
-            upload_datetime=timezone.make_aware(when))
+            upload_datetime=timezone.make_aware(when),
+            as_of=timezone.make_aware(when))
         for symbol in symbols:
             AccountPosition.objects.create(upload=up, account_number=account, symbol=symbol,
                                            description="", quantity="1", current_value=value)

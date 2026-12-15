@@ -11,9 +11,10 @@ from django.utils import timezone
 from .timeutil import current_calendar_year
 from django.db.models import Sum, DecimalField
 from django.db.models.functions import Coalesce
+from . import file_dates
 from .money import parse_amount
 from .models import (
-    AccountUpload, AccountPosition, User, Portfolio, Fund,
+    Account, AccountUpload, AccountPosition, User, Portfolio, Fund,
     FundProvider, VirtualFund,
 )
 
@@ -139,9 +140,12 @@ def import_fidelity_csv(file_obj, user: User, filename: str) -> AccountUpload:
         raise ValueError("No valid position data found in CSV file")
 
     # Create AccountUpload record
+    as_of, as_of_source = file_dates.file_as_of(file_datetime)
     upload = AccountUpload.objects.create(
         user=user,
         file_datetime=file_datetime,
+        as_of=as_of,
+        as_of_source=as_of_source,
         upload_type='fidelity',
         filename=filename,
         entry_count=len(valid_rows)
@@ -169,6 +173,7 @@ def import_fidelity_csv(file_obj, user: User, filename: str) -> AccountUpload:
             type=(row.get('Type') or '').strip(),
         )
 
+    sync_accounts(user)
     return upload
 
 
@@ -347,9 +352,12 @@ def import_etrade_csv(file_obj, user: User, filename: str) -> AccountUpload:
     existing_uploads.delete()
 
     # Create AccountUpload record
+    as_of, as_of_source = file_dates.file_as_of(file_datetime)
     upload = AccountUpload.objects.create(
         user=user,
         file_datetime=file_datetime,
+        as_of=as_of,
+        as_of_source=as_of_source,
         upload_type='etrade',
         filename=filename,
         entry_count=len(positions)
@@ -377,6 +385,7 @@ def import_etrade_csv(file_obj, user: User, filename: str) -> AccountUpload:
             type=position['type'],
         )
 
+    sync_accounts(user)
     return upload
 
 
@@ -542,9 +551,13 @@ def ingest_nysaves_rows(rows, user: User, filename: str,
         user=user, upload_type='nysaves', filename=filename
     ).delete()
 
+    # NYSaves has no export: the holdings are read from the live account page
+    # (or typed in), so they are as of the import itself.
     upload = AccountUpload.objects.create(
         user=user,
         file_datetime=file_datetime,
+        as_of=timezone.now(),
+        as_of_source='upload',
         upload_type='nysaves',
         account_type='education',
         fund_provider=provider,
@@ -566,6 +579,7 @@ def ingest_nysaves_rows(rows, user: User, filename: str,
             current_value=pos['current_value'],
         )
 
+    sync_accounts(user)
     return {
         'upload': upload,
         'matched': len(matched_positions),
@@ -672,6 +686,192 @@ def resolve_position_asset_categories(position) -> list:
     return []
 
 
+def ranks_above(a: AccountUpload, b: AccountUpload) -> bool:
+    """True when snapshot ``a`` is newer than snapshot ``b`` (ADR-0012).
+
+    Dated snapshots compare by ``as_of``, the data's own date, with upload
+    time breaking ties. When either side's file date wasn't recognized, its
+    ``as_of`` is only the upload time, which says nothing about how old the
+    data is, so the two compare by upload time instead.
+    """
+    if 'unparsed' in (a.as_of_source, b.as_of_source):
+        return (a.upload_datetime, str(a.pk)) > (b.upload_datetime, str(b.pk))
+    return (a.as_of, a.upload_datetime, str(a.pk)) > (b.as_of, b.upload_datetime, str(b.pk))
+
+
+def newest_snapshot(uploads):
+    """The current snapshot among ``uploads``, or None.
+
+    ``ranks_above`` isn't transitive when unparsed and dated uploads mix, so
+    pick the newest dated snapshot (by as_of) and the newest unparsed one (by
+    upload time) first; the unparsed one wins only if it was uploaded after
+    the dated one.
+    """
+    dated = [u for u in uploads if u.as_of_source != 'unparsed']
+    unparsed = [u for u in uploads if u.as_of_source == 'unparsed']
+    best = None
+    for upload in dated:
+        if best is None or ranks_above(upload, best):
+            best = upload
+    best_unparsed = None
+    for upload in unparsed:
+        if best_unparsed is None or ranks_above(upload, best_unparsed):
+            best_unparsed = upload
+    if best is None:
+        return best_unparsed
+    if best_unparsed is not None and ranks_above(best_unparsed, best):
+        return best_unparsed
+    return best
+
+
+def _accounts_by_upload(user, upload_type=None, account_numbers=None) -> dict:
+    """{upload_id: set of account numbers} for the user's uploads, optionally
+    limited to some upload type and account numbers."""
+    rows = AccountPosition.objects.filter(upload__user=user)
+    if upload_type:
+        rows = rows.filter(upload__upload_type=upload_type)
+    if account_numbers is not None:
+        rows = rows.filter(account_number__in=account_numbers)
+    held = {}
+    for upload_id, number in (rows.values_list('upload_id', 'account_number')
+                              .order_by().distinct()):
+        held.setdefault(upload_id, set()).add(number)
+    return held
+
+
+def current_uploads(user, account_numbers, upload_type=None) -> dict:
+    """{account_number: AccountUpload}: each account's current snapshot.
+
+    The current snapshot is the newest upload holding the account by the
+    file's own date (``newest_snapshot``), not by upload time, so an older
+    export uploaded later never replaces a newer one (ADR-0012). Accounts no
+    upload holds are left out.
+    """
+    wanted = set(account_numbers)
+    if not wanted:
+        return {}
+    held = _accounts_by_upload(user, upload_type, wanted)
+    uploads = AccountUpload.objects.in_bulk(list(held))
+    candidates = {}
+    for upload_id, upload in uploads.items():
+        for number in held[upload_id]:
+            candidates.setdefault(number, []).append(upload)
+    return {number: newest_snapshot(found) for number, found in candidates.items()}
+
+
+def missing_from_newer_exports(user, snapshots: dict, before=None) -> dict:
+    """{account_number: AccountUpload} for accounts left out of a newer export.
+
+    An account is missing when a newer upload of the same institution shares
+    at least one account with the account's current snapshot but doesn't hold
+    the account: the export it used to appear in no longer lists it (closed,
+    rolled over, or filtered out). Sources that export one account per file
+    (E-Trade, NYSaves) never share an account with a different one, so they
+    never trigger this. The value is the newest such upload. ``before``
+    ignores uploads with an as_of at or after it.
+    """
+    if not snapshots:
+        return {}
+    held = _accounts_by_upload(user)
+    uploads = AccountUpload.objects.in_bulk(list(held))
+    missing = {}
+    for number, snapshot in snapshots.items():
+        siblings = held.get(snapshot.pk, set()) - {number}
+        if not siblings:
+            continue
+        newer = [
+            u for u in uploads.values()
+            if u.upload_type == snapshot.upload_type and u.pk != snapshot.pk
+            and number not in held[u.pk] and held[u.pk] & siblings
+            and (before is None or u.as_of < before)
+            and ranks_above(u, snapshot)
+        ]
+        if newer:
+            missing[number] = newest_snapshot(newer)
+    return missing
+
+
+def sync_accounts(user) -> None:
+    """Create or update the user's Account rows from their uploads.
+
+    Call after anything that adds or removes uploads. Name, institution,
+    account type and ``last_as_of`` follow the current snapshot; tax type and
+    beneficiary are set only when the account is first seen, so later edits
+    stick. An account no upload holds any more keeps its row with
+    ``last_as_of`` cleared.
+    """
+    numbers = (AccountPosition.objects.filter(upload__user=user)
+               .values_list('account_number', flat=True).order_by().distinct())
+    current = current_uploads(user, numbers)
+    existing = {a.account_number: a for a in Account.objects.filter(user=user)}
+    for number, upload in current.items():
+        position = upload.positions.filter(account_number=number).first()
+        name = position.account_name if position else ''
+        account = existing.pop(number, None)
+        if account is None:
+            account = Account(user=user, account_number=number)
+            if upload.upload_type == 'nysaves':
+                # NYSaves accounts are 529s, and their account name is the
+                # beneficiary's name (the bookmarklet reads it from the page).
+                account.tax_type = '529'
+                account.beneficiary = name
+        account.name = name
+        account.institution = upload.upload_type
+        account.account_type = upload.account_type
+        account.last_as_of = upload.as_of
+        account.save()
+    for account in existing.values():
+        if account.last_as_of is not None:
+            account.last_as_of = None
+            account.save(update_fields=['last_as_of', 'updated_at'])
+
+
+def holdings_as_of(account_numbers, uploads: dict, missing: dict | None = None,
+                   now=None) -> list:
+    """Per-account as-of rows for display: account_number, institution,
+    as_of (None when no upload holds the account), source, age_days, stale,
+    unparsed, and missing_from (the newer export that left the account out,
+    see ``missing_from_newer_exports``)."""
+    now = now or timezone.now()
+    missing = missing or {}
+    rows = []
+    for number in sorted(set(account_numbers)):
+        upload = uploads.get(number)
+        as_of = upload.as_of if upload else None
+        rows.append({
+            'account_number': number,
+            'institution': upload.upload_type if upload else None,
+            'as_of': as_of,
+            'source': upload.as_of_source if upload else None,
+            'age_days': file_dates.age_days(as_of, now),
+            'stale': file_dates.is_stale(as_of, now),
+            'unparsed': bool(upload) and upload.as_of_source == 'unparsed',
+            'missing_from': missing.get(number),
+        })
+    return rows
+
+
+def missing_note(upload) -> str:
+    """'not in the newest Fidelity export of Nov 10, 2025' for display."""
+    day = file_dates.local_date(upload.as_of)
+    return (f"not in the newest {upload.get_upload_type_display()} export of "
+            f"{day:%b} {day.day}, {day.year}")
+
+
+def _as_of_summary(rows: list) -> dict:
+    """The analysis keys that describe how current the holdings are. ``as_of``
+    is the OLDEST current snapshot: a total is only as fresh as its stalest
+    part."""
+    dated = [r['as_of'] for r in rows if r['as_of'] is not None]
+    return {
+        'holdings_as_of': rows,
+        'as_of': min(dated) if dated else None,
+        'as_of_stale': any(r['stale'] for r in rows),
+        'as_of_missing': any(r['missing_from'] for r in rows),
+        'stale_after_days': file_dates.STALE_AFTER_DAYS,
+    }
+
+
 CENT = Decimal('0.01')
 # Unvalued holdings listed by name in the warning before "and N more".
 UNVALUED_LIST_LIMIT = 10
@@ -763,21 +963,15 @@ def analyze_portfolio(portfolio: Portfolio) -> dict:
             'invested_total': Decimal('0'),
             'unvalued': [],
             'warnings': [],
+            **_as_of_summary([]),
         }
 
     # Get account numbers and symbols from portfolio
     account_symbols = list(portfolio_items.values_list('account_number', 'symbol'))
 
-    # Get the most recent account upload for each account number
-    latest_uploads = {}
-    for account_number, symbol in account_symbols:
-        if account_number not in latest_uploads:
-            latest_upload = AccountUpload.objects.filter(
-                user=portfolio.user,
-                positions__account_number=account_number
-            ).order_by('-upload_datetime').first()
-            if latest_upload:
-                latest_uploads[account_number] = latest_upload
+    # Each account's current snapshot: the upload with the latest file date.
+    portfolio_accounts = {account_number for account_number, _symbol in account_symbols}
+    latest_uploads = current_uploads(portfolio.user, portfolio_accounts)
 
     # Aggregate positions by (account_number, symbol) to track per-account holdings
     # Key: (account_number, symbol) -> Dict with value and quantity
@@ -1163,6 +1357,9 @@ def analyze_portfolio(portfolio: Portfolio) -> dict:
         'enrollment_status': enrollment_status,
         'pending_activity': pending_activity,
         'unmapped_negative': unmapped_negative,
+        **_as_of_summary(holdings_as_of(
+            portfolio_accounts, latest_uploads,
+            missing_from_newer_exports(portfolio.user, latest_uploads))),
         'unvalued': unvalued,
     }
 

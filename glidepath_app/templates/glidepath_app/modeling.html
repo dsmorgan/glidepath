@@ -71,11 +71,14 @@
                 {% if balance_info.unmapped_negative_total %}
                 <p class="text-xs text-gray-500 mt-1">Includes {{ balance_info.unmapped_negative_total|dollars }} unmapped negative balance (not allocated)</p>
                 {% endif %}
-                {% if balance_info.upload_date %}
+                {% if balance_info.as_of %}
                 <p class="text-xs text-gray-500 mt-1">
-                    As of {{ balance_info.upload_date|date:"M d, Y" }}
-                    {% if balance_info.days_since_upload > 30 %}
-                    <span class="text-amber-600 font-semibold">⚠ {{ balance_info.days_since_upload }} days old</span>
+                    As of {{ balance_info.as_of|date:"M j, Y" }}
+                    {% if balance_info.as_of_stale %}
+                    <span class="text-amber-600 font-semibold">⚠ {{ balance_info.as_of_days }} days old</span>
+                    {% endif %}
+                    {% if balance_info.as_of_missing %}
+                    <span class="text-amber-600 font-semibold">⚠ includes an account missing from its institution's newest export (see Portfolios)</span>
                     {% endif %}
                 </p>
                 {% endif %}
