@@ -175,8 +175,15 @@ python3 -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).de
 - **Production requires it.** With `GLIDEPATH_DEBUG=false`, the app (and
   `manage.py migrate`) refuses to start without a valid key.
 - **Development doesn't.** Without a key, the app encrypts with a public
-  development key and logs a warning. That protects nothing, so set a real key
-  before you store real credentials.
+  development key, stores those values with an `enc-dev:` prefix, logs a
+  warning, and shows a red "Development encryption key in use" banner on the
+  Settings page. That protects nothing. Compose runs in development mode when
+  `GLIDEPATH_DEBUG` is unset, so set a real key before you store real
+  credentials.
+- **Moving off the development key.** Once you set `GLIDEPATH_ENCRYPTION_KEY`,
+  `enc-dev:` values read as "Unreadable" until you run
+  `python manage.py reencrypt_secrets --from-development-key`, which moves
+  them to the real key. The Settings banner stays up until you do.
 - **Store the key apart from database backups.** A backup is useful only
   together with the key, and the key must not travel with the backup.
 - **If you lose the key**, the stored secrets can't be recovered. Set a new
@@ -185,7 +192,10 @@ python3 -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).de
 - **To rotate the key**, put the new key first and the old one after it,
   comma-separated (`GLIDEPATH_ENCRYPTION_KEY=new,old`), and restart. Run
   `python manage.py reencrypt_secrets` to re-encrypt everything with the new
-  key, then remove the old key and restart again.
+  key, then remove the old key and restart again. The command changes nothing
+  if any value can't be decrypted.
+- **`dumpdata` and `loaddata`** carry the stored ciphertext, never plaintext.
+  A dump is usable only with the same key.
 
 Upgrading from a release without encryption: set `GLIDEPATH_ENCRYPTION_KEY`
 first. Migration `0032_encrypt_existing_secrets` encrypts the existing

@@ -16,6 +16,8 @@ from django.views.decorators.debug import sensitive_post_parameters
 from django.core.paginator import Paginator, EmptyPage, PageNotAnInteger
 from django.contrib.auth.hashers import check_password
 
+from .encryption import RECOVERY_COMMAND, development_key_in_use
+from .fields import development_key_values_exist
 from .forms import GlidepathRuleUploadForm, APISettingsForm, FundForm, UserForm, IdentityProviderForm, AccountUploadForm, PortfolioForm, AssumptionUploadForm, SessionSettingsForm, FundProviderForm, VirtualFundForm, VirtualFundCompositionFormSet
 from .models import GlidepathRule, RuleSet, APISettings, Fund, AssetCategory, User, IdentityProvider, AccountUpload, AccountPosition, Portfolio, PortfolioItem, AssumptionUpload, AssumptionData, SessionSettings, FundProvider, VirtualFund
 from .services import export_glidepath_rules, import_glidepath_rules, import_blackrock_assumptions
@@ -259,6 +261,14 @@ def settings_view(request):
                 except User.DoesNotExist:
                     password_error_message = "User not found."
 
+    # Warn admins while secrets sit under the public development key.
+    encryption_warning = None
+    if is_admin:
+        if development_key_in_use():
+            encryption_warning = 'no_key'
+        elif development_key_values_exist():
+            encryption_warning = 'development_values'
+
     # Get all users and identity providers (admin only)
     users = User.objects.all().order_by('username') if is_admin else []
     identity_providers = IdentityProvider.objects.all().order_by('name') if is_admin else []
@@ -280,6 +290,8 @@ def settings_view(request):
         "funds_upload_error": funds_upload_error,
         "api_settings": api_settings,
         "is_admin": is_admin,
+        "encryption_warning": encryption_warning,
+        "encryption_recovery_command": RECOVERY_COMMAND,
     }
 
     return render(request, "glidepath_app/settings.html", context)

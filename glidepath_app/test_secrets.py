@@ -142,9 +142,85 @@ class EncryptedFieldStorageTests(TestCase):
             provider = make_provider()
         self.assertIn('GLIDEPATH_ENCRYPTION_KEY is not set', logs.output[0])
         stored = raw_column(IdentityProvider, 'client_secret', provider.pk)
-        self.assertTrue(stored.startswith('enc:'))
+        # Its own prefix: development-key data must not pass for real ciphertext.
+        self.assertTrue(stored.startswith('enc-dev:'))
         self.assertNotIn(CLIENT_SECRET, stored)
         self.assertEqual(IdentityProvider.objects.get(pk=provider.pk).client_secret, CLIENT_SECRET)
+
+    def test_development_key_value_is_unreadable_once_a_real_key_is_set(self):
+        with override_settings(ENCRYPTION_KEYS=[]):
+            provider = make_provider()
+        stored = raw_column(IdentityProvider, 'client_secret', provider.pk)
+        with self.assertLogs('glidepath_app.encryption', 'ERROR') as logs:
+            loaded = IdentityProvider.objects.get(pk=provider.pk)
+        self.assertIsInstance(loaded.client_secret, encryption.UnreadableSecret)
+        self.assertIn('reencrypt_secrets --from-development-key', logs.output[0])
+        loaded.save()
+        self.assertEqual(raw_column(IdentityProvider, 'client_secret', provider.pk), stored)
+
+    def test_loaded_value_saves_back_unchanged(self):
+        provider = make_provider()
+        stored = raw_column(IdentityProvider, 'client_secret', provider.pk)
+        loaded = IdentityProvider.objects.get(pk=provider.pk)
+        loaded.name = 'Renamed IdP'
+        loaded.save()
+        self.assertEqual(raw_column(IdentityProvider, 'client_secret', provider.pk), stored)
+
+    def test_looks_like_token_separates_tokens_from_plaintext(self):
+        token = Fernet(KEY_A).encrypt(b'x').decode()
+        self.assertTrue(encryption.looks_like_token(token))
+        for body in ('', 'notatoken', 'placeholder-secret', token[:-8], 'AAAA' + token[4:], token + '!'):
+            self.assertFalse(encryption.looks_like_token(body), body)
+
+
+@override_settings(ENCRYPTION_KEYS=[KEY_A])
+class SerializationTests(TestCase):
+    def test_dumpdata_writes_ciphertext_not_plaintext(self):
+        provider = make_provider()
+        stored = raw_column(IdentityProvider, 'client_secret', provider.pk)
+        out = StringIO()
+        call_command('dumpdata', 'glidepath_app.identityprovider', stdout=out)
+        self.assertNotIn(CLIENT_SECRET, out.getvalue())
+        self.assertIn(stored, out.getvalue())
+
+    def test_dumpdata_keeps_unreadable_ciphertext(self):
+        provider = make_provider()
+        stored = raw_column(IdentityProvider, 'client_secret', provider.pk)
+        out = StringIO()
+        with override_settings(ENCRYPTION_KEYS=[KEY_B]), self.assertLogs('glidepath_app.encryption', 'ERROR'):
+            call_command('dumpdata', 'glidepath_app.identityprovider', stdout=out)
+        self.assertIn(stored, out.getvalue())
+
+    def test_loaddata_keeps_stored_ciphertext(self):
+        import json
+        import os
+        import tempfile
+        provider = make_provider()
+        stored = raw_column(IdentityProvider, 'client_secret', provider.pk)
+        out = StringIO()
+        call_command('dumpdata', 'glidepath_app.identityprovider', stdout=out)
+        pk = provider.pk
+        provider.delete()  # resets provider.pk
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'idp.json')
+            with open(path, 'w') as fixture:
+                json.dump(json.loads(out.getvalue()), fixture)
+            call_command('loaddata', path, verbosity=0)
+        # Not encrypted a second time: the same ciphertext, same plaintext.
+        self.assertEqual(raw_column(IdentityProvider, 'client_secret', pk), stored)
+        self.assertEqual(IdentityProvider.objects.get(pk=pk).client_secret, CLIENT_SECRET)
+
+    def test_typed_value_starting_with_prefix_is_encrypted(self):
+        form = IdentityProviderForm(data={
+            'name': 'Example IdP', 'type': '0', 'client_id': 'placeholder-client-id',
+            'client_secret': 'enc:placeholder', 'authorization_url': 'https://idp.example.com/authorize',
+            'token_url': 'https://idp.example.com/token', 'identity_path': 'sub',
+            'email_path': 'email', 'name_path': '', 'scopes': 'openid email',
+        })
+        self.assertTrue(form.is_valid(), form.errors)
+        provider = form.save()
+        self.assertNotEqual(raw_column(IdentityProvider, 'client_secret', provider.pk), 'enc:placeholder')
+        self.assertEqual(IdentityProvider.objects.get(pk=provider.pk).client_secret, 'enc:placeholder')
 
 
 @override_settings(ENCRYPTION_KEYS=[KEY_A])
@@ -167,6 +243,43 @@ class ReencryptCommandTests(TestCase):
         write_raw_column(IdentityProvider, 'client_secret', provider.pk, CLIENT_SECRET)
         call_command('reencrypt_secrets', stdout=StringIO())
         self.assertTrue(raw_column(IdentityProvider, 'client_secret', provider.pk).startswith('enc:'))
+
+    def test_from_development_key_moves_values_to_real_key(self):
+        with override_settings(ENCRYPTION_KEYS=[]):
+            provider = make_provider()
+        with self.assertRaisesMessage(CommandError, '--from-development-key'):
+            call_command('reencrypt_secrets', stdout=StringIO())
+        self.assertTrue(raw_column(IdentityProvider, 'client_secret', provider.pk).startswith('enc-dev:'))
+        call_command('reencrypt_secrets', '--from-development-key', stdout=StringIO())
+        self.assertTrue(raw_column(IdentityProvider, 'client_secret', provider.pk).startswith('enc:'))
+        self.assertEqual(IdentityProvider.objects.get(pk=provider.pk).client_secret, CLIENT_SECRET)
+
+    @override_settings(ENCRYPTION_KEYS=[])
+    def test_from_development_key_needs_a_real_key(self):
+        with self.assertRaisesMessage(CommandError, 'Set GLIDEPATH_ENCRYPTION_KEY first'):
+            call_command('reencrypt_secrets', '--from-development-key', stdout=StringIO())
+
+    def test_legacy_plaintext_with_prefix_gets_encrypted(self):
+        provider = make_provider()
+        write_raw_column(IdentityProvider, 'client_secret', provider.pk, 'enc:placeholder-plaintext')
+        call_command('reencrypt_secrets', stdout=StringIO())
+        stored = raw_column(IdentityProvider, 'client_secret', provider.pk)
+        self.assertNotIn('placeholder-plaintext', stored)
+        self.assertEqual(IdentityProvider.objects.get(pk=provider.pk).client_secret, 'enc:placeholder-plaintext')
+
+    def test_all_or_nothing(self):
+        settings_row = APISettings.get_settings()
+        settings_row.eodhd_api_key = API_KEY
+        settings_row.save()  # readable under KEY_A
+        readable = raw_column(APISettings, 'eodhd_api_key', settings_row.pk)
+        provider = make_provider()
+        write_raw_column(  # a token under a key that is not configured
+            IdentityProvider, 'client_secret', provider.pk, 'enc:' + Fernet(KEY_B).encrypt(b'x').decode(),
+        )
+        with override_settings(ENCRYPTION_KEYS=[KEY_A, base64.urlsafe_b64encode(b'\x0c' * 32).decode()]):
+            with self.assertRaisesMessage(CommandError, 'Nothing was changed'):
+                call_command('reencrypt_secrets', stdout=StringIO())
+        self.assertEqual(raw_column(APISettings, 'eodhd_api_key', settings_row.pk), readable)
 
     def test_unreadable_secret_fails_and_is_left_alone(self):
         provider = make_provider()
@@ -204,6 +317,25 @@ class EncryptExistingSecretsMigrationTests(TestCase):
         self.assertEqual(APISettings.get_settings().alpha_vantage_api_key, API_KEY)
         self.assertEqual(IdentityProvider.objects.get(pk=self.provider.pk).client_secret, CLIENT_SECRET)
 
+    def test_migration_freezes_the_same_development_key(self):
+        self.assertEqual(self.migration.DEVELOPMENT_KEY, encryption.DEVELOPMENT_KEY)
+        self.assertEqual(self.migration.PREFIX, encryption.PREFIX)
+        self.assertEqual(self.migration.DEVELOPMENT_PREFIX, encryption.DEVELOPMENT_PREFIX)
+
+    def test_forward_without_key_uses_development_prefix(self):
+        with override_settings(ENCRYPTION_KEYS=[]), self.assertLogs('glidepath_app.migrations', 'WARNING'):
+            self.migration.encrypt_plaintext(django_apps, self.schema_editor)
+            self.assertEqual(IdentityProvider.objects.get(pk=self.provider.pk).client_secret, CLIENT_SECRET)
+        self.assertTrue(raw_column(IdentityProvider, 'client_secret', self.provider.pk).startswith('enc-dev:'))
+
+    def test_forward_encrypts_legacy_plaintext_with_prefix(self):
+        write_raw_column(IdentityProvider, 'client_secret', self.provider.pk, 'enc:placeholder-plaintext')
+        self.migration.encrypt_plaintext(django_apps, self.schema_editor)
+        self.assertNotIn('placeholder-plaintext', raw_column(IdentityProvider, 'client_secret', self.provider.pk))
+        self.assertEqual(
+            IdentityProvider.objects.get(pk=self.provider.pk).client_secret, 'enc:placeholder-plaintext',
+        )
+
     def test_reverse_restores_plaintext(self):
         self.migration.encrypt_plaintext(django_apps, self.schema_editor)
         self.migration.decrypt_to_plaintext(django_apps, self.schema_editor)
@@ -213,7 +345,7 @@ class EncryptExistingSecretsMigrationTests(TestCase):
     def test_reverse_with_wrong_key_changes_nothing(self):
         self.migration.encrypt_plaintext(django_apps, self.schema_editor)
         stored_key = raw_column(APISettings, 'alpha_vantage_api_key', self.settings_row.pk)
-        with override_settings(ENCRYPTION_KEYS=[KEY_B]), self.assertLogs('glidepath_app.encryption', 'ERROR'):
+        with override_settings(ENCRYPTION_KEYS=[KEY_B]):
             with self.assertRaises(RuntimeError):
                 self.migration.decrypt_to_plaintext(django_apps, self.schema_editor)
         self.assertEqual(raw_column(APISettings, 'alpha_vantage_api_key', self.settings_row.pk), stored_key)
@@ -360,6 +492,23 @@ class SecretFormTests(TestCase):
             )
         self.assertEqual(resp.status_code, 302)
         self.assertEqual(raw_column(IdentityProvider, 'client_secret', provider.pk), stored)
+
+    def test_no_development_key_warning_with_a_real_key(self):
+        self.assertNotContains(self.client.get(reverse('settings')), 'Development encryption key in use')
+
+    @override_settings(ENCRYPTION_KEYS=[])
+    def test_warning_while_running_without_a_key(self):
+        resp = self.client.get(reverse('settings'))
+        self.assertContains(resp, 'Development encryption key in use')
+        self.assertContains(resp, 'is not set')
+
+    def test_warning_while_development_key_values_remain(self):
+        with override_settings(ENCRYPTION_KEYS=[]):
+            make_provider()
+        with self.assertLogs('glidepath_app.encryption', 'ERROR'):
+            resp = self.client.get(reverse('settings'))
+        self.assertContains(resp, 'Development encryption key in use')
+        self.assertContains(resp, 'reencrypt_secrets --from-development-key')
 
     def test_non_admin_sees_only_set_state(self):
         member = User.objects.create(username='mem', email='mem@example.com', role=1)

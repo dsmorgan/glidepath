@@ -8,7 +8,7 @@ from .models import (
 )
 from django.contrib.auth.hashers import make_password
 
-from .encryption import UnreadableSecret
+from .encryption import Secret, UnreadableSecret
 
 
 _INPUT = 'w-full border border-gray-300 rounded-md p-2'
@@ -31,6 +31,12 @@ class SecretField(forms.CharField):
             'autocomplete': 'new-password',
         })
         super().__init__(max_length=max_length, widget=widget, **kwargs)
+
+    def to_python(self, value):
+        # Mark typed input as plaintext, so EncryptedTextField encrypts it even
+        # if it happens to start with "enc:".
+        value = super().to_python(value)
+        return Secret(value) if value else value
 
 
 class SecretFieldsMixin:

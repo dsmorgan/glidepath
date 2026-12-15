@@ -2,6 +2,24 @@
 {% block title %}Glidepath - Settings{% endblock %}
 {% block content %}
 
+{% if encryption_warning %}
+<div class="bg-red-50 border-l-4 border-red-500 p-4 mb-6" role="alert">
+    <p class="font-semibold text-red-800">Development encryption key in use: stored secrets are not protected.</p>
+    {% if encryption_warning == 'no_key' %}
+    <p class="text-sm text-red-700 mt-1">
+        <code>GLIDEPATH_ENCRYPTION_KEY</code> is not set, so client secrets and API keys are encrypted with a public development key.
+        Anyone with a copy of the database can read them. Set the key (see <code>.env.example</code>), restart, and run
+        <code>{{ encryption_recovery_command }}</code>.
+    </p>
+    {% else %}
+    <p class="text-sm text-red-700 mt-1">
+        Some secrets are still encrypted with the public development key and can't be used with <code>GLIDEPATH_ENCRYPTION_KEY</code>.
+        Run <code>{{ encryption_recovery_command }}</code> to move them to the configured key.
+    </p>
+    {% endif %}
+</div>
+{% endif %}
+
 {% if is_admin %}
 <!-- Users Section (Admin Only) -->
 <div class="bg-white shadow rounded-lg p-6 mb-6">
