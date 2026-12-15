@@ -821,6 +821,13 @@ browser:
 - **Copy 529 as CSV** copies a CSV to your clipboard to upload on the Accounts
   page. It needs no token and works with a local Glidepath.
 
+If the page shows no account number (NYSaves changed its layout, or you're not
+on an account's holdings view), both bookmarklets stop with a message, and
+Glidepath refuses the import. Send bookmarklets you dragged earlier lack that
+check, but Glidepath still refuses their import, so you don't need to drag them
+again. A NYSaves CSV upload with a blank Account Number on any row is refused
+as a whole.
+
 The import token lets the Send bookmarklet import holdings into one account,
 and do nothing else:
 

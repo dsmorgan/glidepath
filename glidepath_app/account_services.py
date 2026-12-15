@@ -518,7 +518,8 @@ def ingest_nysaves_rows(rows, user: User, filename: str,
     Account Name, Portfolio Name, Units required; Unit Price, Current Value
     optional). Shared by the CSV importer (parse_nysaves_csv) and the bookmarklet
     import endpoint. Returns {upload, matched, unmatched, errors, total_rows};
-    raises ValueError if the catalog is missing or nothing could be imported.
+    raises ValueError if the catalog is missing, a row has a blank Account
+    Number, or nothing could be imported.
     """
     provider = FundProvider.objects.filter(slug='nysaves').first()
     if provider is None:
@@ -545,6 +546,15 @@ def ingest_nysaves_rows(rows, user: User, filename: str,
         if not portfolio_name and not account_number:
             continue  # skip blank/footer rows
         total_rows += 1
+
+        # Positions with no account number can't be told apart from another
+        # blank-number import or put in a portfolio by account (#188), so the
+        # whole import is refused rather than the row skipped.
+        if not account_number:
+            raise ValueError(
+                f"No positions were imported: the {portfolio_name} row has no Account "
+                "Number. Fill in the Account Number on every row and upload again."
+            )
 
         fund = fund_by_name.get(portfolio_name.lower())
         if fund is None:
