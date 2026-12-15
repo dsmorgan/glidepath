@@ -2339,6 +2339,7 @@ def modeling_view(request):
     simulation_results = None
     simulation_params = {}
     errors = []
+    warnings = []
 
     if selected_portfolio_id:
         try:
@@ -2350,18 +2351,21 @@ def modeling_view(request):
         # Get balance info
         balance_info = selected_portfolio.get_balance_info()
 
-        # Validation checks
+        # Unmapped positions don't affect the simulation (it uses only the
+        # total balance), so warn instead of blocking.
         if balance_info['unmapped_positions']:
             unmapped_count = len(balance_info['unmapped_positions'])
             unmapped_list = ', '.join([f"{pos['symbol']} ({pos['account_number']})"
                                       for pos in balance_info['unmapped_positions'][:5]])
             if unmapped_count > 5:
                 unmapped_list += f" and {unmapped_count - 5} more"
-            errors.append(
-                f"Cannot run simulation: {unmapped_count} position(s) are not mapped to asset categories. "
-                f"Unmapped positions: {unmapped_list}. "
-                f"Please map all positions on the Portfolio page before running simulation."
+            warnings.append(
+                f"{unmapped_count} position(s) have no asset category: {unmapped_list}. "
+                f"They count toward the balance; an administrator can assign "
+                f"categories on the Funds page."
             )
+
+        # Validation checks
 
         if not selected_portfolio.ruleset:
             errors.append("Cannot run simulation: Portfolio does not have a glidepath ruleset assigned. "
@@ -2413,6 +2417,16 @@ def modeling_view(request):
                     errors.append("Optimistic percentile must be between 51 and 99.")
                 if pessimistic_percentile >= optimistic_percentile:
                     errors.append("Pessimistic percentile must be less than optimistic percentile.")
+                current_age = selected_portfolio.get_current_age()
+                if expected_lifespan < selected_portfolio.retirement_age:
+                    errors.append(
+                        f"Expected lifespan must be at least the retirement age "
+                        f"({selected_portfolio.retirement_age})."
+                    )
+                elif expected_lifespan <= current_age:
+                    errors.append(
+                        f"Expected lifespan must be greater than the current age ({current_age})."
+                    )
 
                 if not errors:
                     simulation_results = run_monte_carlo_simulation(
@@ -2447,6 +2461,7 @@ def modeling_view(request):
         'simulation_results': simulation_results,
         'simulation_params': simulation_params,
         'errors': errors,
+        'warnings': warnings,
         'current_user': current_user,
     }
 

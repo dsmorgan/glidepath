@@ -33,7 +33,10 @@ def _parse_percent(value: str) -> Decimal:
     # decimal.InvalidOperation is an ArithmeticError, not a ValueError; convert
     # it so callers report a validation message instead of crashing.
     try:
-        return Decimal(value).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        pct = Decimal(value)
+        if not pct.is_finite():  # NaN/Infinity would fail later comparisons
+            raise InvalidOperation
+        return pct.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     except InvalidOperation:
         raise ValueError(f"Invalid percentage '{raw}'") from None
 

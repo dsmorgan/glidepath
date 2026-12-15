@@ -2249,6 +2249,11 @@ class MonteCarloRetirementTimingTests(TestCase):
         self.assertAlmostEqual(deposited, expected, places=2)
         self.assertAlmostEqual(result["total_additional_contributions"], expected, places=2)
 
+    def test_end_age_before_retirement_is_value_error(self):
+        # Before the guard this raised IndexError on path[retirement_index].
+        with self.assertRaises(ValueError):
+            self._run(self._portfolio(current_age=60), "percent", 4.0, end_age=62)
+
     def test_one_year_to_retirement_has_no_contributions(self):
         result = self._run(self._portfolio(current_age=64), "dollar", 5000.0,
                            contribution=1000)
@@ -2256,37 +2261,96 @@ class MonteCarloRetirementTimingTests(TestCase):
 
 
 class BalanceInfoUnmappedTests(TestCase):
-    """Portfolio.get_balance_info derives unmapped positions from the analysis's
-    "Unknown" bucket so the modeling page's guard actually fires."""
+    """Portfolio.get_balance_info lists positions without an asset category
+    (symbol missing from the fund list, or a fund with no category) so the
+    modeling page can warn about them. Cash-like symbols are never unmapped."""
 
     def setUp(self):
         self.user = User.objects.create(username="bi", email="bi@example.com")
         cat = AssetCategory.objects.create(
             name="Large Cap", asset_class=AssetClass.objects.get_or_create(name="Stocks")[0])
         Fund.objects.create(ticker="LC", name="Large Cap Fund", category=cat)
+        Fund.objects.create(ticker="NOCAT", name="Uncategorized Fund", category=None)
         upload = AccountUpload.objects.create(user=self.user, file_datetime="x",
                                               upload_type="fidelity", filename="f.csv",
-                                              entry_count=2)
+                                              entry_count=4)
         self.pf = Portfolio.objects.create(user=self.user, name="bi",
                                            account_type="retirement")
-        for symbol, value in (("LC", "600"), ("ZZZ", "400")):
+        for symbol, value in (("LC", "500"), ("ZZZ", "300"), ("NOCAT", "100"), ("SPAXX", "100")):
             AccountPosition.objects.create(upload=upload, account_number="ACC1", symbol=symbol,
                                            description="", quantity="1", current_value=value)
             PortfolioItem.objects.create(portfolio=self.pf, account_number="ACC1", symbol=symbol)
 
-    def test_unknown_symbols_reported_as_unmapped(self):
+    def test_uncategorized_symbols_reported_cash_excluded(self):
         info = self.pf.get_balance_info()
         self.assertEqual(
-            [(p["symbol"], p["account_number"]) for p in info["unmapped_positions"]],
-            [("ZZZ", "ACC1")],
+            sorted((p["symbol"], p["account_number"]) for p in info["unmapped_positions"]),
+            [("NOCAT", "ACC1"), ("ZZZ", "ACC1")],
         )
-        self.assertAlmostEqual(info["unmapped_positions"][0]["value"], 400.0)
-        self.assertEqual(info["allocation"], {"Stocks": 600.0, "Unknown": 400.0})
+        by_symbol = {p["symbol"]: p for p in info["unmapped_positions"]}
+        self.assertAlmostEqual(by_symbol["ZZZ"]["value"], 300.0)
+        self.assertEqual(info["allocation"],
+                         {"Stocks": 500.0, "Unknown": 400.0, "Other": 100.0})
         self.assertAlmostEqual(info["total_balance"], 1000.0)
 
     def test_fully_mapped_portfolio_has_no_unmapped(self):
-        PortfolioItem.objects.filter(portfolio=self.pf, symbol="ZZZ").delete()
+        PortfolioItem.objects.filter(portfolio=self.pf, symbol__in=["ZZZ", "NOCAT"]).delete()
         self.assertEqual(self.pf.get_balance_info()["unmapped_positions"], [])
+
+
+class ModelingViewTests(TestCase):
+    """The modeling page warns about unmapped positions without blocking the
+    simulation (it only uses the total balance), and rejects a lifespan that
+    ends before retirement."""
+
+    RULES = "gt-retire-age,lt-retire-age,Stocks,Stocks:Large Cap\n-100,100,100,100\n"
+
+    def setUp(self):
+        self.user = User.objects.create(username="mv", email="mv@example.com", role=1)
+        rs = import_glidepath_rules(_csv_file(self.RULES, name="mv-rules.csv"))
+        cat = AssetCategory.objects.get(name="Large Cap")
+        Fund.objects.create(ticker="LC", name="Large Cap Fund", category=cat)
+        upload = AccountUpload.objects.create(user=self.user, file_datetime="x",
+                                              upload_type="fidelity", filename="f.csv",
+                                              entry_count=3)
+        self.pf = Portfolio.objects.create(user=self.user, name="mv", account_type="retirement",
+                                           ruleset=rs, retirement_age=65,
+                                           year_born=datetime.now().year - 60)
+        for symbol, value in (("LC", "90000"), ("SPAXX", "5000"), ("ZZZ", "5000")):
+            AccountPosition.objects.create(upload=upload, account_number="ACC1", symbol=symbol,
+                                           description="", quantity="1", current_value=value)
+            PortfolioItem.objects.create(portfolio=self.pf, account_number="ACC1", symbol=symbol)
+        session = self.client.session
+        session["user_id"] = str(self.user.id)
+        session.save()
+
+    def _post(self, **overrides):
+        data = {
+            "portfolio": str(self.pf.id), "annual_contribution": "0",
+            "withdrawal_mode": "percent", "withdrawal_amount": "4.0",
+            "inflation_rate": "3.0", "expected_lifespan": "95",
+            "pessimistic_percentile": "30", "optimistic_percentile": "70",
+        }
+        data.update(overrides)
+        return self.client.post(reverse("modeling"), data)
+
+    def test_unmapped_symbol_warns_but_simulation_runs(self):
+        resp = self._post()
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.context["errors"], [])
+        self.assertIsNotNone(resp.context["simulation_results"])
+        warnings = resp.context["warnings"]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("ZZZ (ACC1)", warnings[0])
+        self.assertNotIn("SPAXX", warnings[0])
+        self.assertIn("Funds page", warnings[0])
+        self.assertContains(resp, "ZZZ (ACC1)")
+
+    def test_lifespan_before_retirement_is_friendly_error(self):
+        resp = self._post(expected_lifespan="60")  # retirement age is 65
+        self.assertEqual(resp.status_code, 200)
+        self.assertIsNone(resp.context["simulation_results"])
+        self.assertTrue(any("retirement age" in e for e in resp.context["errors"]))
 
 
 class RuleImportAtomicityTests(TestCase):
@@ -2315,6 +2379,14 @@ class RuleImportAtomicityTests(TestCase):
             import_glidepath_rules(_csv_file(bad, name="abc.csv"))
         self.assertIn("abc%", str(ctx.exception))
         self.assertFalse(RuleSet.objects.filter(name="abc").exists())
+
+    def test_nan_percent_is_value_error(self):
+        for cell in ("NaN", "nan", "inf", "-Infinity%"):
+            bad = self.GOOD_HEADER + f"-100,100,{cell},100\n"
+            with self.assertRaises(ValueError) as ctx:
+                import_glidepath_rules(_csv_file(bad, name="nan.csv"))
+            self.assertIn(cell, str(ctx.exception))
+            self.assertFalse(RuleSet.objects.filter(name="nan").exists())
 
     def test_non_numeric_age_is_value_error(self):
         bad = self.GOOD_HEADER + "-100,,100,100\n"

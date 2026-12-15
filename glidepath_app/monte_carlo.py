@@ -116,6 +116,11 @@ def run_monte_carlo_simulation(
     years_to_retirement = retirement_age - current_age
     already_retired = years_to_retirement <= 0
     retirement_index = max(years_to_retirement, 0)
+    if end_age < max(retirement_age, current_age):
+        raise ValueError(
+            f"Expected lifespan ({end_age}) must be at least the retirement age "
+            f"({retirement_age}) and the current age ({current_age})."
+        )
 
     # Get most recent upload date
     from .models import AccountUpload

@@ -491,9 +491,11 @@ class Portfolio(models.Model):
         upload_date = latest_upload.upload_datetime if latest_upload else None
         days_since_upload = (timezone.now() - upload_date).days if upload_date else None
 
-        # get_portfolio_analysis puts symbols missing from the fund catalog in an
-        # "Unknown" asset class; those positions are unmapped. (Funds that exist
-        # but lack a category land in "Other" and are not counted here.)
+        # get_portfolio_analysis puts symbols missing from the fund list in an
+        # "Unknown" asset class and funds without a category in "Other"; both
+        # lack an asset category. Cash-like symbols (SPAXX, CORE, ...) are
+        # expected to be absent from the fund list, so they are not reported.
+        from .account_services import is_cash_like_symbol
         unmapped_positions = [
             {
                 'symbol': symbol['ticker'],
@@ -501,8 +503,9 @@ class Portfolio(models.Model):
                 'value': symbol['value'],
             }
             for detail in analysis.get('category_details', [])
-            if detail['asset_class'] == 'Unknown'
+            if detail['asset_class'] in ('Unknown', 'Other')
             for symbol in detail['symbols']
+            if not is_cash_like_symbol(symbol['ticker'] or '')
         ]
 
         return {
