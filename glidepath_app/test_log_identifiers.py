@@ -55,6 +55,11 @@ def capture_everything():
     old_level = root.level
     root.addHandler(handler)
     root.setLevel(logging.DEBUG)
+    # LOGGING pins glidepath_app at INFO; lower it too so debug calls reach
+    # the handler (operators may raise the log level).
+    app_logger = logging.getLogger("glidepath_app")
+    old_app_level = app_logger.level
+    app_logger.setLevel(logging.DEBUG)
     lines = handler.lines
     try:
         with warnings.catch_warnings(record=True) as caught:
@@ -64,6 +69,7 @@ def capture_everything():
     finally:
         root.removeHandler(handler)
         root.setLevel(old_level)
+        app_logger.setLevel(old_app_level)
 
 
 class ScriptJob(Job):

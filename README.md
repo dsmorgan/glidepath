@@ -662,9 +662,10 @@ Every run logs its start, duration, and outcome (with the job's output and
 error output) to the container's log. The scheduler and the jobs it runs
 write internal IDs (user id, upload id) to logs, job output, and push
 messages, never usernames, email addresses, names, account numbers, or
-filenames. Sign-in logging is handled under #103. For alerts, create an Uptime Kuma "Push"
-monitor per job and set `GLIDEPATH_JOB_PUSH_URL_<JOB>` (for example
-`GLIDEPATH_JOB_PUSH_URL_BACKUP_DB`) to its push URL. You can paste the URL as
+filenames. Sign-in logging still records usernames and email addresses; #103
+fixes that. For alerts, create an Uptime Kuma "Push" monitor per job and set
+`GLIDEPATH_JOB_PUSH_URL_<JOB>` (for example `GLIDEPATH_JOB_PUSH_URL_BACKUP_DB`)
+to its push URL. You can paste the URL as
 Kuma shows it, with `?status=up&msg=OK&ping=`: after each run the scheduler
 sets `status` to `up` or `down` and `msg` to `OK` or a fixed category
 (`failed`, `timeout`, `stopped`, `signal`, or `start failed`), followed by the exception
