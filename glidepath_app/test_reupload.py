@@ -335,9 +335,7 @@ class ReplacedCountShownTests(TestCase):
         self.user = User.objects.create(username="rc", email="rc@example.com")
 
     def test_accounts_page_upload_reports_replacement(self):
-        session = self.client.session
-        session["user_id"] = str(self.user.id)
-        session.save()
+        self.client.force_login(self.user)
 
         def post():
             return self.client.post(reverse("accounts"), {

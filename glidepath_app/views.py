@@ -17,17 +17,24 @@ from django.views.decorators.http import require_POST, require_http_methods
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.debug import sensitive_post_parameters
 from django.core.paginator import Paginator, EmptyPage, PageNotAnInteger
-from django.contrib.auth.hashers import check_password
+from django.contrib.auth import authenticate, login, logout, update_session_auth_hash
+from django.contrib.auth.decorators import login_not_required
+from django.core.exceptions import ImproperlyConfigured, ValidationError
 
 from .encryption import RECOVERY_COMMAND, development_key_in_use
 from .fields import development_key_values_exist
-from .forms import GlidepathRuleUploadForm, APISettingsForm, FundForm, UserForm, IdentityProviderForm, AccountUploadForm, PortfolioForm, AssumptionUploadForm, SessionSettingsForm, FundProviderForm, VirtualFundForm, VirtualFundCompositionFormSet
+from .forms import ThrottledPasswordChangeForm, GlidepathRuleUploadForm, APISettingsForm, FundForm, UserForm, IdentityProviderForm, AccountUploadForm, PortfolioForm, AssumptionUploadForm, SessionSettingsForm, FundProviderForm, VirtualFundForm, VirtualFundCompositionFormSet
 from .models import GlidepathRule, RuleSet, APISettings, Fund, AssetCategory, User, IdentityProvider, Account, AccountUpload, AccountPosition, Portfolio, PortfolioAccount, PortfolioItem, AssumptionUpload, AssumptionData, SessionSettings, FundProvider, VirtualFund
 from .services import export_glidepath_rules, import_glidepath_rules, import_blackrock_assumptions
 from .ticker_service import query_ticker as query_ticker_service
 from .account_services import import_fidelity_csv, NYSAVES_UNSTORABLE_SUFFIX, import_etrade_csv, parse_nysaves_csv, ingest_nysaves_rows, replaced_note, get_portfolio_analysis, analyze_portfolio, float_payload, calculate_rebalance_recommendations, describe_unvalued, unvalued_warning, current_uploads, missing_from_newer_exports, sync_accounts, member_holdings, portfolio_membership, excluded_warning, Membership
 from .scraper_service import refresh_virtual_fund_prices
 from .decorators import admin_required
+from . import oidc
+from .auth import (
+    LOGIN_FAILED_MESSAGE, OIDC_FAILED_MESSAGE, login_page, mark_signed_in, set_device_cookie,
+    site_url, step_up_ok,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -196,33 +203,33 @@ def _build_chart_data(rules):
 
 def home(request):
     """Home page view - provides overview and navigation."""
-    is_admin = request.session.get('is_admin', False)
+    is_admin = request.user.is_admin()
     return render(request, "glidepath_app/home.html", {'is_admin': is_admin})
 
 
 # Error reports never show these POST values.
 @sensitive_post_parameters(
     'alpha_vantage_api_key', 'finnhub_api_key', 'polygon_api_key', 'eodhd_api_key',
-    'new_password', 'confirm_password',
+    'old_password', 'new_password1', 'new_password2',
 )
 def settings_view(request):
     """Settings page view - manage API keys, users, identity providers, and session settings."""
-    from django.contrib.auth.hashers import make_password
-
     api_settings = APISettings.get_settings()
     session_settings = SessionSettings.get_settings()
     api_success_message = None
     session_success_message = None
     password_success_message = None
-    password_error_message = None
+    link_message = request.session.pop('oidc_link_message', None)
 
     # Check if user is admin
-    is_admin = request.session.get('is_admin', False)
-    user_id = request.session.get('user_id')
+    is_admin = request.user.is_admin()
 
     # Initialize forms
     api_form = APISettingsForm(instance=api_settings)
     session_form = SessionSettingsForm(instance=session_settings)
+    # Only users with a local password can change it; it needs the current one.
+    password_form = ThrottledPasswordChangeForm(request) if request.user.has_usable_password() else None
+    reissue_device_cookie = False
 
     if request.method == "POST":
         # Handle API Settings form
@@ -242,27 +249,19 @@ def settings_view(request):
                 if session_form.is_valid():
                     session_form.save()
                     session_success_message = "Session settings saved successfully!"
-        # Handle Password Change form (for regular users)
-        elif 'password_change_submit' in request.POST:
-            if user_id:
-                try:
-                    user = User.objects.get(id=user_id)
-                    new_password = request.POST.get('new_password', '')
-                    confirm_password = request.POST.get('confirm_password', '')
-
-                    if not new_password:
-                        password_error_message = "Password cannot be empty."
-                    elif new_password != confirm_password:
-                        password_error_message = "Passwords do not match."
-                    elif len(new_password) < 8:
-                        password_error_message = "Password must be at least 8 characters long."
-                    else:
-                        # Update password
-                        user.password = make_password(new_password)
-                        user.save()
-                        password_success_message = "Password changed successfully!"
-                except User.DoesNotExist:
-                    password_error_message = "User not found."
+        # Password change: needs the current password. Changing the hash ends
+        # every other session; update_session_auth_hash keeps this one.
+        elif 'password_change_submit' in request.POST and password_form is not None:
+            password_form = ThrottledPasswordChangeForm(request, request.POST)
+            if password_form.is_valid():
+                user = password_form.save()
+                update_session_auth_hash(request, user)
+                password_success_message = "Password changed. Your other sessions are signed out."
+                password_form = ThrottledPasswordChangeForm(request)
+                # The new hash revoked every device cookie; reissue this one.
+                reissue_device_cookie = True
+            elif not request.user.is_authenticated:
+                return redirect('login')  # too many wrong current passwords
 
     # Warn admins while secrets sit under the public development key.
     encryption_warning = None
@@ -286,7 +285,10 @@ def settings_view(request):
         "api_success_message": api_success_message,
         "session_success_message": session_success_message,
         "password_success_message": password_success_message,
-        "password_error_message": password_error_message,
+        "password_form": password_form,
+        "link_message": link_message,
+        "link_providers": IdentityProvider.objects.filter(disabled=False).exclude(issuer='').order_by('name'),
+        "has_password": request.user.has_usable_password(),
         "users": users,
         "identity_providers": identity_providers,
         "funds_upload_success": funds_upload_success,
@@ -297,14 +299,17 @@ def settings_view(request):
         "encryption_recovery_command": RECOVERY_COMMAND,
     }
 
-    return render(request, "glidepath_app/settings.html", context)
+    response = render(request, "glidepath_app/settings.html", context)
+    if reissue_device_cookie:
+        set_device_cookie(response, request.user)
+    return response
 
 
 def rules_view(request):
     """Rules management view - upload, manage, and visualize glidepath rules."""
     error = None
     new_set = None
-    is_admin = request.session.get('is_admin', False)
+    is_admin = request.user.is_admin()
 
     if request.method == "POST":
         # Check if user is admin for modify operations
@@ -409,7 +414,7 @@ def rules_view(request):
 def funds_view(request):
     """Funds management view - manage investment funds."""
     # Check if user is admin
-    is_admin = request.session.get('is_admin', False)
+    is_admin = request.user.is_admin()
 
     # Get sorting parameters
     sort_by = request.GET.get('sort', 'ticker')
@@ -480,8 +485,8 @@ def accounts_view(request):
 
     # Determine which user's data to show
     # Get the logged-in user
-    user_id = request.session.get('user_id')
-    is_admin = request.session.get('is_admin', False)
+    user_id = request.user.pk
+    is_admin = request.user.is_admin()
 
     # For admins, allow viewing other users' data via selected_user_id
     # For regular users, always use their own user_id
@@ -637,15 +642,18 @@ def nysaves_csv_template(request):
 
 
 def _acting_user(request):
-    """Resolve (current_user, is_admin) for the session, honoring an admin's
-    selected_user. current_user is None when not logged in."""
-    user_id = request.session.get('user_id')
-    is_admin = request.session.get('is_admin', False)
-    if is_admin and request.session.get('selected_user_id'):
-        current_user = User.objects.filter(id=request.session['selected_user_id']).first() \
-            or (User.objects.filter(id=user_id).first() if user_id else None)
-    else:
-        current_user = User.objects.filter(id=user_id).first() if user_id else None
+    """Resolve (current_user, is_admin) for the request, honoring an admin's
+    selected_user (ADR-0007). current_user is None when not logged in."""
+    if not request.user.is_authenticated:
+        return None, False
+    is_admin = request.user.is_admin()
+    current_user = request.user
+    selected_user_id = request.session.get('selected_user_id')
+    if is_admin and selected_user_id:
+        try:
+            current_user = User.objects.filter(id=selected_user_id).first() or request.user
+        except (ValidationError, ValueError):
+            current_user = request.user  # malformed id in the session
     return current_user, is_admin
 
 
@@ -691,8 +699,8 @@ def assumptions_view(request):
 
     # Determine current user
     # Get the logged-in user
-    user_id = request.session.get('user_id')
-    is_admin = request.session.get('is_admin', False)
+    user_id = request.user.pk
+    is_admin = request.user.is_admin()
 
     # For admins, allow viewing other users' data via selected_user_id
     # For regular users, always use their own user_id
@@ -922,8 +930,8 @@ def portfolios_view(request):
     """Portfolios management view - manage investment portfolios."""
     # Determine which user's data to show
     # Get the logged-in user
-    user_id = request.session.get('user_id')
-    is_admin = request.session.get('is_admin', False)
+    user_id = request.user.pk
+    is_admin = request.user.is_admin()
 
     # For admins, allow viewing other users' data via selected_user_id
     # For regular users, always use their own user_id
@@ -1673,427 +1681,186 @@ def download_portfolio_csv(request, portfolio_id):
     return response
 
 
+def _safe_next(request, value):
+    """The post-login redirect target, if it is a path on this site."""
+    if value and url_has_allowed_host_and_scheme(
+            value, allowed_hosts={request.get_host()}, require_https=request.is_secure()):
+        return value
+    return None
+
+
+def _start_session(request, user, *, remember):
+    """Sign ``user`` in (new session key) and set the session lifetime."""
+    login(request, user, backend='django.contrib.auth.backends.ModelBackend')
+    mark_signed_in(request)
+    if remember:
+        request.session.set_expiry(SessionSettings.get_settings().session_timeout_minutes * 60)
+    else:
+        request.session.set_expiry(0)  # ends when the browser closes
+
+
+@login_not_required
+@sensitive_post_parameters('password')
 def login_view(request):
-    """Login view - handle user authentication."""
-    # If already logged in, redirect to home
-    if request.session.get('user_id'):
+    """Local sign-in with Django's auth backends, throttled by django-axes."""
+    if request.user.is_authenticated:
         return redirect('home')
 
-    # Get enabled identity providers
-    enabled_providers = IdentityProvider.objects.filter(disabled=False).order_by('name')
-
     error = None
+    next_url = _safe_next(request, request.POST.get('next') or request.GET.get('next'))
     if request.method == 'POST':
         username = request.POST.get('username', '').strip()
         password = request.POST.get('password', '')
-        remember_me = request.POST.get('remember_me') == 'on'
+        # None for an unknown user, a wrong password, a disabled account, an
+        # account without a local password, or a lockout (axes then replaces
+        # this response with its own, carrying the same message).
+        user = authenticate(request, username=username, password=password)
+        if user is not None:
+            _start_session(request, user, remember=request.POST.get('remember_me') == 'on')
+            logger.info('Local sign-in: user %s', user.pk)
+            return set_device_cookie(redirect(next_url or 'home'), user)
+        error = LOGIN_FAILED_MESSAGE
 
-        # Authenticate user
-        try:
-            user = User.objects.get(username=username)
-
-            # Check if user is disabled
-            if user.disabled:
-                error = "This account has been disabled."
-            # Check if password is set (internal user)
-            elif not user.password:
-                error = "This account uses external authentication."
-            # Verify password
-            elif check_password(password, user.password):
-                # New session key on login (prevents session fixation).
-                request.session.cycle_key()
-                request.session['user_id'] = str(user.id)
-                request.session['username'] = user.username
-                request.session['user_email'] = user.email
-                request.session['user_name'] = user.name
-                request.session['identity_provider_name'] = user.identity_provider.name if user.identity_provider else ''
-                request.session['is_admin'] = user.is_admin()
-
-                # Set session expiry based on remember me
-                session_settings = SessionSettings.get_settings()
-                if remember_me:
-                    # Remember me - session persists for configured timeout
-                    request.session.set_expiry(session_settings.session_timeout_minutes * 60)
-                else:
-                    # Session expires when browser closes
-                    request.session.set_expiry(0)
-
-                # Explicitly save the session
-                request.session.save()
-
-                # Redirect to home
-                return redirect('home')
-            else:
-                error = "Invalid username or password."
-        except User.DoesNotExist:
-            error = "Invalid username or password."
-
-    return render(request, "glidepath_app/login.html", {
-        'error': error,
-        'enabled_providers': enabled_providers,
-    })
+    return login_page(request, error, next_url=next_url)
 
 
+@require_POST
 def logout_view(request):
-    """Logout view - handle user logout."""
-    # Clear session
-    request.session.flush()
+    """Sign out: flush the session and return to the login page."""
+    logout(request)
     return redirect('login')
 
 
+@login_not_required
 def oauth_login(request, provider_id):
-    """Initiate OAuth2/OIDC login flow."""
-    import urllib.parse
-    import secrets
-    import logging
-
-    logger = logging.getLogger(__name__)
-
-    logger.info(f"=== OAuth Login Initiated ===")
-    logger.info(f"Provider ID: {provider_id}")
-    logger.info(f"Request Host: {request.get_host()}")
-    logger.info(f"Request is_secure: {request.is_secure()}")
-
+    """Start the OIDC authorization-code flow (PKCE, nonce) for a provider."""
+    provider = oidc.enabled_provider(provider_id)
+    if provider is None:
+        logger.warning('OIDC sign-in: provider %s not found or disabled', provider_id)
+        return login_page(request, OIDC_FAILED_MESSAGE)
     try:
-        provider = IdentityProvider.objects.get(id=provider_id, disabled=False)
-        logger.info(f"Provider found: {provider.name}")
-    except IdentityProvider.DoesNotExist:
-        error_msg = f"Identity provider {provider_id} not found or disabled."
-        logger.warning(f"OAuth login attempt: {error_msg}")
-        return render(request, "glidepath_app/login.html", {
-            'error': error_msg,
-            'enabled_providers': IdentityProvider.objects.filter(disabled=False).order_by('name'),
-        })
-
-    # Log raw provider configuration
-    logger.info(f"Provider configuration:")
-    logger.info(f"  - name: {provider.name}")
-    logger.info(f"  - authorization_url: {provider.authorization_url}")
-    logger.info(f"  - token_url: {provider.token_url}")
-    client_id_display = f"{provider.client_id[:20]}..." if len(provider.client_id) > 20 else provider.client_id
-    logger.info(f"  - client_id: {client_id_display}")
-    logger.info(f"  - scopes: {provider.scopes}")
-    logger.info(f"  - redirect_url: {provider.redirect_url}")
-    logger.info(f"  - disabled: {provider.disabled}")
-
-    # Validate required configuration
-    validation_errors = []
-    if not provider.authorization_url:
-        validation_errors.append("Authorization URL not configured")
-    if not provider.client_id:
-        validation_errors.append("Client ID not configured")
-    if not provider.scopes:
-        validation_errors.append("Scopes not configured")
-    if not provider.redirect_url:
-        validation_errors.append("Redirect URL not configured")
-
-    if validation_errors:
-        error_msg = f"Identity provider '{provider.name}' is misconfigured: {'; '.join(validation_errors)}"
-        logger.error(f"OAuth login attempt: {error_msg}")
-        return render(request, "glidepath_app/login.html", {
-            'error': error_msg,
-            'enabled_providers': IdentityProvider.objects.filter(disabled=False).order_by('name'),
-        })
-
-    # Generate state for CSRF protection
-    state = secrets.token_urlsafe(32)
-    request.session['oauth_state'] = state
-    request.session['oauth_provider_id'] = str(provider.id)
-    request.session.save()  # Explicitly save session before redirect
-    logger.info(f"Session state saved with state token: {state[:20]}...")
-
-    # Build authorization URL
-    redirect_uri = provider.redirect_url.replace('<glidepath fqdn>', request.get_host())
-    logger.info(f"Initial redirect_uri: {redirect_uri}")
-
-    # Determine protocol - check X-Forwarded-Proto header first (set by reverse proxies)
-    # Fall back to request.is_secure() if behind proxy, default to https
-    protocol = 'https'
-    forwarded_proto = request.META.get('HTTP_X_FORWARDED_PROTO')
-    if forwarded_proto:
-        protocol = forwarded_proto
-        logger.info(f"Protocol from X-Forwarded-Proto header: {protocol}")
-    elif request.is_secure():
-        protocol = 'https'
-        logger.info(f"Protocol from request.is_secure(): {protocol}")
-    else:
-        # Default to https for OAuth (assume behind reverse proxy if is_secure is False)
-        logger.info(f"Using default protocol: {protocol} (assuming reverse proxy)")
-
-    # Add protocol if redirect_uri doesn't have one
-    if not redirect_uri.startswith(('http://', 'https://')):
-        redirect_uri = f"{protocol}://{redirect_uri}"
-        logger.info(f"Added protocol, redirect_uri updated to: {redirect_uri}")
-
-    params = {
-        'client_id': provider.client_id,
-        'redirect_uri': redirect_uri,
-        'response_type': 'code',
-        'scope': provider.scopes,
-        'state': state,
-    }
-
-    logger.info(f"OAuth parameters:")
-    for key, value in params.items():
-        if key in ['client_id', 'state']:
-            display_value = f"{value[:20]}..." if len(value) > 20 else value
-        else:
-            display_value = value
-        logger.info(f"  - {key}: {display_value}")
-
-    auth_url = f"{provider.authorization_url}?{urllib.parse.urlencode(params)}"
-    logger.info(f"Constructed auth_url: {auth_url}")
-
-    logger.info(f"Redirecting to OAuth provider: {provider.name}")
-
-    logger.info(f"=== OAuth Login Redirect ===")
-
-    response = redirect(auth_url)
-    logger.info(f"Redirect response status: {response.status_code}")
-
-    logger.info(f"Redirect response location: {response.get('Location', 'NOT SET')}")
-
-    return response
+        return oidc.start(request, provider)
+    except oidc.SignInError as exc:
+        logger.warning('OIDC sign-in: provider %s: %s', provider.pk, exc.reason)
+    except ImproperlyConfigured as exc:
+        logger.error('OIDC sign-in: provider %s: %s', provider.pk, exc)
+    except Exception as exc:  # discovery fetch failed
+        logger.warning('OIDC sign-in: provider %s: discovery failed (%s)', provider.pk, type(exc).__name__)
+    return login_page(request, OIDC_FAILED_MESSAGE)
 
 
+STEP_UP_FAILED_MESSAGE = (
+    "Confirm it's you first: enter your current password, or sign in again if you "
+    "don't have one."
+)
+
+
+@require_POST
+@sensitive_post_parameters('current_password')
+def oidc_link(request, provider_id):
+    """Start linking a provider login to the signed-in user (Settings).
+
+    Needs step-up (auth.step_up_ok): a hijacked or unattended session must not
+    be able to attach someone else's provider login, or replace the link.
+    """
+    provider = oidc.enabled_provider(provider_id)
+    if provider is None:
+        request.session['oidc_link_message'] = 'Linking failed. Try again or ask an administrator.'
+        return redirect('settings')
+    user_id = request.user.pk
+    if not step_up_ok(request, request.POST.get('current_password', '')):
+        logger.warning('OIDC link: user %s, provider %s: step-up failed', user_id, provider.pk)
+        if not request.user.is_authenticated:
+            return redirect('login')  # too many wrong current passwords
+        request.session['oidc_link_message'] = STEP_UP_FAILED_MESSAGE
+        return redirect('settings')
+    try:
+        return oidc.start(request, provider, link_user=request.user)
+    except oidc.SignInError as exc:
+        logger.warning('OIDC link: user %s, provider %s: %s', request.user.pk, provider.pk, exc.reason)
+    except ImproperlyConfigured as exc:
+        logger.error('OIDC link: provider %s: %s', provider.pk, exc)
+    except Exception as exc:  # discovery fetch failed
+        logger.warning('OIDC link: provider %s: discovery failed (%s)', provider.pk, type(exc).__name__)
+    request.session['oidc_link_message'] = 'Linking failed. Try again or ask an administrator.'
+    return redirect('settings')
+
+
+@require_POST
+@sensitive_post_parameters('current_password')
+def oidc_unlink(request):
+    """Remove the signed-in user's provider link (Settings), with step-up.
+
+    Refused for users without a local password: they would lock themselves
+    out. An admin can remove that link in the user form.
+    """
+    user = request.user
+    if user.identity_provider_id is None:
+        return redirect('settings')
+    if not user.has_usable_password():
+        request.session['oidc_link_message'] = (
+            "You sign in only with this provider, so you can't remove it. "
+            "Ask an administrator to set a password first.")
+        return redirect('settings')
+    if not step_up_ok(request, request.POST.get('current_password', '')):
+        logger.warning('OIDC unlink: user %s: step-up failed', user.pk)
+        if not request.user.is_authenticated:
+            return redirect('login')  # too many wrong current passwords
+        request.session['oidc_link_message'] = STEP_UP_FAILED_MESSAGE
+        return redirect('settings')
+    provider_id = user.identity_provider_id
+    user.identity_provider = None
+    user.external_provider_id = ''
+    user.save(update_fields=['identity_provider', 'external_provider_id', 'updated_at'])
+    logger.info('OIDC unlink: user %s removed provider %s', user.pk, provider_id)
+    request.session['oidc_link_message'] = 'Removed. You no longer sign in with that provider.'
+    # The link change revoked every device cookie; reissue this one.
+    return set_device_cookie(redirect('settings'), user)
+
+
+@login_not_required
 def oauth_callback(request, provider_id):
-    """Handle OAuth2/OIDC callback."""
-    import urllib.parse
-    import requests
-    import json
-    import logging
-    from django.contrib.auth.hashers import make_password
+    """Finish an OIDC sign-in or link: Authlib verifies the ID token, then the
+    rules in oidc.py decide which account it belongs to."""
+    is_link, link_user_id = oidc.pending_link(request)
+    provider = oidc.enabled_provider(provider_id)
+    if provider is None:
+        logger.warning('OIDC callback: provider %s not found or disabled', provider_id)
+        return login_page(request, OIDC_FAILED_MESSAGE)
 
-    logger = logging.getLogger(__name__)
-
-    logger.info("=== OAuth Callback Initiated ===")
-    logger.info(f"Provider ID from URL: {provider_id}")
-
-    # Verify state to prevent CSRF
-    state = request.GET.get('state')
-    session_state = request.session.get('oauth_state')
-    session_provider_id = request.session.get('oauth_provider_id')
-
-    logger.info(f"State from URL: {state[:20] if state else 'MISSING'}...")
-    logger.info(f"State from session: {session_state[:20] if session_state else 'MISSING'}...")
-    logger.info(f"Provider ID from session: {session_provider_id}")
-
-    if not state or state != session_state or str(provider_id) != session_provider_id:
-        error_msg = "Invalid state parameter or provider mismatch."
-        if not state:
-            error_msg += " (Missing state in URL)"
-        elif state != session_state:
-            error_msg += f" (State mismatch: {state[:20]}... != {session_state[:20] if session_state else 'None'}...)"
-        if str(provider_id) != session_provider_id:
-            error_msg += f" (Provider mismatch: {provider_id} != {session_provider_id})"
-        logger.warning(error_msg)
-        return HttpResponseForbidden(error_msg)
-
-    # Clean up session state
-    del request.session['oauth_state']
-    del request.session['oauth_provider_id']
-    logger.info("Session state cleaned up")
-
-    # Get authorization code
-    code = request.GET.get('code')
-    logger.info(f"Authorization code from URL: {code[:20] if code else 'MISSING'}...")
-
-    if not code:
-        error_msg = "Authorization code not provided."
-        logger.error(error_msg)
-        return HttpResponseForbidden(error_msg)
+    if is_link:
+        if link_user_id is None:
+            oidc.discard_flow(request, provider)
+            logger.warning('OIDC link: provider %s: the link flow expired', provider.pk)
+            request.session['oidc_link_message'] = 'Linking took too long. Try again.'
+            return redirect('settings')
+        if not request.user.is_authenticated or str(request.user.pk) != link_user_id:
+            oidc.discard_flow(request, provider)
+            logger.warning('OIDC link: provider %s: the signed-in user changed mid-flow', provider.pk)
+            return redirect('login')
+        try:
+            oidc.link_user(request.user, provider, oidc.verified_claims(request, provider))
+        except oidc.SignInError as exc:
+            logger.warning('OIDC link: user %s, provider %s: %s%s', request.user.pk, provider.pk,
+                           exc.reason, f' (other user {exc.user_id})' if exc.user_id else '')
+            request.session['oidc_link_message'] = 'Linking failed. Try again or ask an administrator.'
+            return redirect('settings')
+        logger.info('OIDC link: user %s linked provider %s', request.user.pk, provider.pk)
+        request.session['oidc_link_message'] = (
+            f'Linked {provider.name} to your account. If you didn\'t do this, remove the link '
+            'below and change your password.')
+        # The link change revoked every device cookie; reissue this one.
+        return set_device_cookie(redirect('settings'), request.user)
 
     try:
-        provider = IdentityProvider.objects.get(id=provider_id, disabled=False)
-        logger.info(f"Provider found: {provider.name}")
-    except IdentityProvider.DoesNotExist:
-        error_msg = "Identity provider not found or disabled."
-        logger.error(error_msg)
-        return HttpResponseForbidden(error_msg)
-
-    # Exchange code for tokens
-    # Build redirect_uri with protocol (must match the one sent to authorization endpoint)
-    token_redirect_uri = provider.redirect_url.replace('<glidepath fqdn>', request.get_host())
-
-    # Determine protocol - same logic as oauth_login
-    protocol = 'https'
-    forwarded_proto = request.META.get('HTTP_X_FORWARDED_PROTO')
-    if forwarded_proto:
-        protocol = forwarded_proto
-    elif request.is_secure():
-        protocol = 'https'
-
-    # Add protocol if redirect_uri doesn't have one
-    if not token_redirect_uri.startswith(('http://', 'https://')):
-        token_redirect_uri = f"{protocol}://{token_redirect_uri}"
-
-    token_data = {
-        'grant_type': 'authorization_code',
-        'code': code,
-        'redirect_uri': token_redirect_uri,
-        'client_id': provider.client_id,
-        'client_secret': provider.client_secret,
-    }
-
-    logger.info(f"Token redirect_uri: {token_redirect_uri}")
-
-    logger.info(f"Exchanging code for tokens at: {provider.token_url}")
-
-    try:
-        token_response = requests.post(provider.token_url, data=token_data, timeout=15)
-        logger.info(f"Token response status: {token_response.status_code}")
-
-        token_response.raise_for_status()
-        tokens = token_response.json()
-        access_token = tokens.get('access_token')
-        id_token = tokens.get('id_token')
-        logger.info(f"Got access_token: {bool(access_token)}, id_token: {bool(id_token)}")
-
-        # Fetch user info (try userinfo endpoint or decode ID token)
-        user_info = None
-
-        # Try to get userinfo from ID token (JWT)
-        if id_token:
-            logger.info("Attempting to decode ID token")
-            # Simple JWT decode (not verifying signature for simplicity)
-            # In production, you should verify the signature
-            parts = id_token.split('.')
-            if len(parts) == 3:
-                import base64
-                # Decode payload
-                payload = parts[1]
-                # Add padding if needed
-                padding = 4 - len(payload) % 4
-                if padding != 4:
-                    payload += '=' * padding
-                user_info = json.loads(base64.urlsafe_b64decode(payload))
-                logger.info(f"Decoded user info from ID token: {list(user_info.keys())}")
-
-        # If no user info from ID token, try a userinfo endpoint (common pattern)
-        if not user_info and access_token:
-            logger.info("Attempting to get user info from userinfo endpoint")
-            # Try common userinfo endpoint pattern
-            userinfo_url = provider.authorization_url.replace('/authorize', '/userinfo').replace('/oauth/authorize', '/oauth/userinfo')
-            logger.info(f"Userinfo URL: {userinfo_url}")
-            headers = {'Authorization': f'Bearer {access_token}'}
-            userinfo_response = requests.get(userinfo_url, headers=headers, timeout=15)
-            logger.info(f"Userinfo response status: {userinfo_response.status_code}")
-            if userinfo_response.status_code == 200:
-                user_info = userinfo_response.json()
-                logger.info(f"Got user info: {list(user_info.keys())}")
-
-        if not user_info:
-            error_msg = "Could not retrieve user information from provider."
-            logger.error(error_msg)
-            return HttpResponseForbidden(error_msg)
-
-        # Extract user data using JSON paths
-        def get_nested_value(data, path):
-            """Get nested value from dict using dot notation."""
-            keys = path.split('.')
-            value = data
-            for key in keys:
-                if isinstance(value, dict):
-                    value = value.get(key)
-                else:
-                    return None
-            return value
-
-        external_id = get_nested_value(user_info, provider.identity_path)
-        email = get_nested_value(user_info, provider.email_path)
-        name = get_nested_value(user_info, provider.name_path) if provider.name_path else None
-
-        logger.info(f"Extracted from provider: external_id={external_id}, email={email}, name={name}")
-
-        if not external_id or not email:
-            error_msg = "Could not extract required user information (identity or email)."
-            logger.error(error_msg)
-            return HttpResponseForbidden(error_msg)
-
-        # Find or create user - using best practices lookup strategy
-        # Step 1: Primary lookup - by provider + external_provider_id
-        user = User.objects.filter(
-            identity_provider=provider,
-            external_provider_id=external_id
-        ).first()
-
-        logger.info(f"Primary lookup (provider+external_id): {'Found' if user else 'Not found'}")
-
-        if not user:
-            # Step 2: Secondary lookup - by email (for existing local users)
-            user = User.objects.filter(email=email).first()
-
-            if user:
-                logger.info(f"Secondary lookup (email): Found user {user.username}")
-                # Link existing user to provider
-                user.identity_provider = provider
-                user.external_provider_id = external_id
-                logger.info(f"Linking existing user {user.username} to provider")
-            elif provider.auto_provision_users:
-                # Step 3: Create new user if auto-provisioning is enabled
-                logger.info("Creating new user (auto-provisioning enabled)")
-
-                # Generate username from email or external_id
-                username = email.split('@')[0]
-                # Ensure username is unique
-                base_username = username
-                counter = 1
-                while User.objects.filter(username=username).exists():
-                    username = f"{base_username}{counter}"
-                    counter += 1
-
-                user = User.objects.create(
-                    username=username,
-                    email=email,
-                    name=name or email,
-                    identity_provider=provider,
-                    external_provider_id=external_id,
-                    role=1,  # Default to regular user
-                    disabled=False,
-                    password='',  # No local password for OAuth users
-                )
-            else:
-                return HttpResponseForbidden("User not found and auto-provisioning is disabled for this provider.")
-
-        # Sync user information from provider on each login (best practice)
-        # This keeps the user's profile up to date with the IdP
-        user.email = email
-        if name:
-            user.name = name
-        user.save()
-        logger.info(f"Synced user info: email={email}, name={name}")
-
-        # Check if user is disabled
-        if user.disabled:
-            return HttpResponseForbidden("This account has been disabled.")
-
-        # Log the user in under a new session key (prevents session fixation).
-        request.session.cycle_key()
-        request.session['user_id'] = str(user.id)
-        request.session['username'] = user.username
-        request.session['user_email'] = user.email
-        request.session['user_name'] = user.name
-        request.session['identity_provider_name'] = provider.name
-        request.session['is_admin'] = user.is_admin()
-
-        # Set session expiry
-        session_settings = SessionSettings.get_settings()
-        request.session.set_expiry(session_settings.session_timeout_minutes * 60)
-
-        # Explicitly save the session
-        request.session.save()
-
-        logger.info("Successfully authenticated user, redirecting to home")
-        return redirect('home')
-
-    except requests.RequestException as e:
-        error_msg = f"Error communicating with identity provider: {str(e)}"
-        logger.error(error_msg, exc_info=True)
-        return HttpResponseForbidden(error_msg)
-    except Exception as e:
-        error_msg = f"Error processing authentication: {str(e)}"
-        logger.error(error_msg, exc_info=True)
-        return HttpResponseForbidden(error_msg)
+        user = oidc.sign_in_user(provider, oidc.verified_claims(request, provider))
+    except oidc.SignInError as exc:
+        logger.warning('OIDC sign-in: provider %s: %s%s', provider.pk, exc.reason,
+                       f' (user {exc.user_id})' if exc.user_id else '')
+        return login_page(request, OIDC_FAILED_MESSAGE)
+    _start_session(request, user, remember=True)
+    logger.info('OIDC sign-in: user %s via provider %s', user.pk, provider.pk)
+    return set_device_cookie(redirect('home'), user)
 
 
 # Keep backward compatibility alias
@@ -2138,7 +1905,7 @@ def query_ticker(request):
 def fund_detail(request):
     """Add or edit a fund with ticker, name, and category."""
     # Check if user is admin
-    is_admin = request.session.get('is_admin', False)
+    is_admin = request.user.is_admin()
 
     # Get ticker and name from query parameters (passed from funds page)
     ticker = request.GET.get('ticker', '').strip().upper()
@@ -2213,7 +1980,10 @@ def user_detail(request, user_id=None):
     if request.method == 'POST':
         form = UserForm(request.POST, instance=user)
         if form.is_valid():
-            form.save()
+            saved = form.save()
+            # A new password ends the user's sessions; keep the admin's own.
+            if saved.pk == request.user.pk and form.cleaned_data.get('password'):
+                update_session_auth_hash(request, saved)
             return redirect('settings')
     else:
         form = UserForm(instance=user)
@@ -2252,25 +2022,21 @@ def identity_provider_detail(request, provider_id=None):
     if request.method == 'POST':
         form = IdentityProviderForm(request.POST, instance=provider)
         if form.is_valid():
-            # Save the provider to get an ID
-            provider = form.save(commit=False)
-            # Set the system-generated redirect URL
-            # Will be updated with actual FQDN placeholder
-            provider.redirect_url = f"<glidepath fqdn>/auth/idp/{provider.id or 'NEW'}/oidc/callback"
-            provider.save()
-            # After save, update with actual ID if it was new
-            if '/NEW/' in provider.redirect_url:
-                provider.redirect_url = f"<glidepath fqdn>/auth/idp/{provider.id}/oidc/callback"
-                provider.save()
+            form.save()
             return redirect('settings')
     else:
         form = IdentityProviderForm(instance=provider)
 
-    # Generate the redirect URL for display
-    if provider and provider.id:
-        redirect_url_display = f"<glidepath fqdn>/auth/idp/{provider.id}/oidc/callback"
-    else:
-        redirect_url_display = "<glidepath fqdn>/auth/idp/{id}/oidc/callback (will be generated after creation)"
+    # The callback URL to register with the provider.
+    callback_path = reverse('oauth_callback', args=[provider.id]) if provider and provider.id else None
+    try:
+        redirect_url_display = site_url(request, callback_path) if callback_path else None
+    except ImproperlyConfigured:
+        redirect_url_display = None
+    if callback_path and redirect_url_display is None:
+        redirect_url_display = f"Set GLIDEPATH_BASE_URL, then: <base URL>{callback_path}"
+    elif not callback_path:
+        redirect_url_display = "Generated after you create the provider"
 
     context = {
         'form': form,
@@ -2446,8 +2212,8 @@ def modeling_view(request):
 
     # Determine which user's data to show
     # Get the logged-in user
-    user_id = request.session.get('user_id')
-    is_admin = request.session.get('is_admin', False)
+    user_id = request.user.pk
+    is_admin = request.user.is_admin()
 
     # For admins, allow viewing other users' data via selected_user_id
     # For regular users, always use their own user_id
@@ -2642,7 +2408,7 @@ def virtual_funds_view(request):
     """List fund providers and their virtual funds. Editing is admin-only."""
     from django.utils import timezone
 
-    is_admin = request.session.get('is_admin', False)
+    is_admin = request.user.is_admin()
 
     refresh_summary = request.session.pop('vf_refresh_summary', None)
     refresh_error = request.session.pop('vf_refresh_error', None)
@@ -2871,7 +2637,10 @@ def nysaves_import(request):
         return redirect('nysaves_import')
 
     token = user.ensure_import_token()
-    submit_url = request.build_absolute_uri(reverse('nysaves_import_submit'))
+    try:
+        submit_url = site_url(request, reverse('nysaves_import_submit'))
+    except ImproperlyConfigured:
+        submit_url = None  # the page asks the admin to set GLIDEPATH_BASE_URL
     return render(request, 'glidepath_app/nysaves_import.html', {
         'import_token': token,
         'submit_url': submit_url,
@@ -2890,6 +2659,7 @@ def _cors(response):
     return response
 
 
+@login_not_required
 @csrf_exempt
 @require_http_methods(['POST', 'OPTIONS'])
 def nysaves_import_submit(request):
@@ -2917,9 +2687,9 @@ def nysaves_import_submit(request):
         return _cors(JsonResponse({'ok': False, 'error': 'Invalid JSON body.'}, status=400))
 
     token = (payload.get('token') or '').strip()
-    # Exclude disabled accounts, matching the login / OIDC paths.
-    user = User.objects.filter(import_token=token, disabled=False).first() if token else None
-    if user is None:
+    # Reject accounts that can't sign in (User.is_active), like the login paths.
+    user = User.objects.filter(import_token=token).first() if token else None
+    if user is None or not user.is_active:
         return _cors(JsonResponse({'ok': False, 'error': 'Invalid or missing import token.'}, status=401))
 
     account_number = (payload.get('account_number') or '').strip()

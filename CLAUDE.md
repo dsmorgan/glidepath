@@ -32,6 +32,9 @@ glidepath/
 │   ├── services.py          # Business logic (import/export)
 │   ├── forms.py             # Form definitions
 │   ├── health.py            # Public /healthz (database check, no data)
+│   ├── auth.py              # Sign-in helpers: axes callables, site_url (GLIDEPATH_BASE_URL)
+│   ├── throttle.py          # django-axes handler: per-username limit on top of username + IP
+│   ├── oidc.py              # OIDC through Authlib: token checks, sign-in and link rules
 │   ├── tests.py             # Unit tests (plus test_config.py, test_health.py)
 │   ├── migrations/          # Database migrations
 │   ├── templates/           # HTML templates
@@ -104,6 +107,7 @@ glidepath/
 │  role                      retirement_age       │     symbol)            │  │
 │  disabled                  created_at           │                        │  │
 │  password (internal only)  updated_at           │                        │  │
+│  last_login                                     │                        │  │
 │  created_at                                     │                        │  │
 │  updated_at                                     │                        │  │
 │         │                                       │                        │  │
@@ -135,13 +139,10 @@ glidepath/
 │  id (UUID, PK)                             id (PK)                           │
 │  name (UNIQUE)                             alpha_vantage_api_key            │
 │  type (choice: OAuth2/OIDC)                finnhub_api_key                  │
-│  redirect_url                              polygon_api_key                  │
+│  issuer                                    polygon_api_key                  │
 │  auto_provision_users                      eodhd_api_key                    │
 │  client_id                                 updated_at                        │
 │  client_secret                                                               │
-│  authorization_url                                                           │
-│  token_url                                                                   │
-│  identity_path                                                               │
 │  email_path                                                                  │
 │  name_path                                                                   │
 │  scopes                                                                      │
@@ -203,36 +204,42 @@ glidepath/
 - `created_at`: Creation timestamp
 - Related to: AssetCategory (many:1 optional)
 
-**IdentityProvider** - Stores OAuth2/OIDC identity provider configurations
+**IdentityProvider** - An OpenID Connect provider (ADR-0008)
 - `id`: UUID primary key
 - `name`: Provider name (unique)
 - `type`: Provider type (currently only OAuth2/OIDC)
-- `redirect_url`: OAuth redirect URL
-- `auto_provision_users`: Boolean flag to auto-create users on first login
+- `issuer`: OIDC issuer URL; Authlib reads endpoints and signing keys from its discovery document. Blank only on providers saved before migration 0039, which can't sign in until an admin fills it in
+- `auto_provision_users`: Create a regular user on first sign-in (verified email, no account using it)
+- `disabled`: Hides the provider and refuses its sign-ins
 - `client_id`: OAuth client ID
-- `client_secret`: OAuth client secret
-- `authorization_url`: OAuth authorization endpoint
-- `token_url`: OAuth token endpoint
-- `identity_path`: JSON path to user identity in provider response
-- `email_path`: JSON path to email in provider response
-- `name_path`: JSON path to name in provider response
-- `scopes`: Space-separated OAuth scopes
+- `client_secret`: OAuth client secret (encrypted)
+- `email_path`: Dot path to the email in the ID token claims (or userinfo)
+- `name_path`: Dot path to the name in the ID token claims (or userinfo)
+- `scopes`: Space-separated OAuth scopes; must include `openid`
+- The redirect URI is `GLIDEPATH_BASE_URL` + `/auth/idp/<id>/oidc/callback` (no trailing slash), not stored
 - Related to: User (1:many)
 
-**User** - Stores user account information
+**User** - Stores user account information; Django's `AUTH_USER_MODEL` (`AbstractBaseUser`, no `PermissionsMixin`, ADR-0008)
 - `id`: UUID primary key
 - `username`: Username (unique)
 - `email`: Email address (unique)
 - `name`: Full name
 - `identity_provider`: Foreign key to IdentityProvider (nullable)
-- `external_provider_id`: External user ID from OAuth provider (e.g., sub claim, username) - composite key with identity_provider
-- `role`: User role (0=Administrator, 1=User)
-- `disabled`: Boolean flag for account status
-- `password`: Password hash (only for internal users)
+- `external_provider_id`: The provider's `sub` claim for this user - composite key with identity_provider
+- `role`: User role (0=Administrator, 1=User; `User.ROLE_ADMIN` / `User.ROLE_USER`)
+- `disabled`: Boolean flag for account status; `is_active` is `not disabled`
+- `password`: Django password hash; unusable (`!…`) for users without a local password
+- `last_login`: Set by Django's `login()`
 - `created_at`: Account creation timestamp
 - `updated_at`: Last updated timestamp
 - **Constraints**: Unique together on (identity_provider, external_provider_id) when both are set
 - Related to: IdentityProvider (many:1 optional), AccountUpload (1:many), Portfolio (1:many)
+
+**SignInDeviceFailure** - A failed local sign-in that carried a valid device cookie (`throttle.py`, ADR-0008)
+- `user`, `nonce` (the cookie's random nonce), `attempt_time`; rows older than the username window are pruned
+
+**StepUpFailure** - Current-password attempts in one signed-in session (`auth.password_matches`, ADR-0008)
+- `user`, `session` (one-to-one with `django_session`, cascade), `attempts`, `last_attempt`; deleted on success or with its session (logout, key cycle, `clearsessions`), never by age
 
 **AccountUpload** - Stores metadata about uploaded account position CSV files
 - `id`: UUID primary key
@@ -594,7 +601,9 @@ Multi-account-type / 529 coverage (same file):
 - **InlineHandlerXssTests** — user data reaches inline `on*=` handlers only through `data-*` attributes (portfolio create/edit account numbers, fund tickers, benchmark names), and the funds sort/order query params are whitelisted
 - **Negative totals** (`test_negative_totals.py`) — the 529 projection refuses a negative account total (dashboard says it needs a positive starting balance, shows `-$1,500.00`) but still runs from zero or positive; the year-end history tables on the portfolios and History pages format negatives as `-$1,500.00`; the `dollars` filter
 - **HealthzTests** (`test_health.py`) — `/healthz` is public, returns only `ok`, works with DEBUG off, still enforces ALLOWED_HOSTS, and returns 503 without detail when the database is unreadable or unmigrated
-- **SessionHardeningTests** — session-key cycling on password and OIDC login, disabled/deleted users logged out, demoted admins get 403, the middleware/context-processor path adds only one user query (views that call `_acting_user` still load the user again), admin-only `select_user` with same-site Referer redirects
+- **test_auth.py** (ADR-0008) — `OIDCSignInTests`/`OIDCLinkTests` run Authlib against a fake provider at the HTTP adapter (forged signature, wrong `iss`/`aud`/`nonce`, expired, missing ID token, state mismatch, no email linking for users or admins, verified-email provisioning, linking and unlinking from Settings with step-up, expired link flows); `SessionHardeningTests` (session-key cycling, disabled/deleted users signed out, demoted admins get 403, one user query, act-as and `select_user`); `LoginFailureTests` (one message, axes lockouts per username + IP, proxy count); `PasswordChangeTests` (current password, other sessions end)
+- **test_concurrency.py** — a child process migrates a temporary WAL file database and fires 20 bad logins and 16 wrong step-ups from parallel threads (one connection each): every failure is recorded, exactly 5 step-ups reach the password check, and no request errors (fails with deferred transactions)
+- **test_auth_hardening.py** — password fields masked in axes' stored POST data, IPv6 /64 folding, the per-username limit (lock, attempts during it don't extend it, window expiry, reset, ids-only log), device cookie (attributes; a known browser signs in through a spray, still per-pair locked; another user's, tampered, or stale cookies (password change, admin reset, unlink) don't exempt; the per-cookie failure cap; signed-in step-up and password change aren't blocked), five wrong current passwords sign a session out, parallel attempts can't exceed either cap (interleaved requests with separate session copies), an old count for a live session still blocks and ends with its session, password change counted by axes, replayed link callbacks, link data for another state, `?error=` codes in logs, admins can't set a link in the user form, and 0039 reversing with a provider row
 - **Re-upload tests** (`test_reupload.py`) — replacement keys on user, source, data date and account subset, never the filename: two E-Trade/Fidelity/NYSaves accounts under one filename both stay, identical re-uploads replace under any filename, a new date or a re-export with fewer accounts keeps the old upload, unparsed dates match on date-line text, other users and sources are untouched; NYSaves and no-date-line files replace only within one Eastern calendar day (11:30 pm and 12:30 am both stay; a Dec 30 NYSaves import survives a Jan 5 one and year-end capture records it); a failure mid-import keeps the earlier upload and leaves no partial one (all three importers); the accounts page and bookmarklet report the replaced count
 - **Account as-of tests** (`test_account_as_of.py`) — file-date parsing (Fidelity, E-Trade, numeric, zones, unrecognized and future dates), storage under USE_TZ on/off, importers stamp `as_of`, ordering by file date (older export uploaded later, same-date ties, account missing from a newer export), stale flags, Account sync and the 0037 backfill, as-of display on Accounts/upload detail/portfolio/CSV/529 dashboard, year-end capture by file date
 - **Portfolio membership** (`test_portfolio_membership.py`) — a holding bought later in a whole-account member shows in drift without editing; symbol-level portfolios unchanged, with the "in no portfolio" warning (not for holdings another of the owner's portfolios covers, pending activity, or other users' portfolios); cross-owner rows ignored; rebalance, modeling, history attribution, 529 dashboard and provider lookups; the create/edit picker (current holdings only, modes, legacy posts, owner scoping in `_posted_membership` and `_save_membership` with a shared account number, saves that roll back on failure, a GET that never writes, admin acting as a user, no inline handlers); beneficiary edit scoping; the 0038 migration keeps existing items symbol-level
@@ -606,6 +615,17 @@ Run tests with: `docker-compose run --rm web python manage.py test`
 
 - Uses SQLite for development (configured in `settings.py`)
 - Database file: `db.sqlite3` (created automatically)
+- `OPTIONS`: WAL (`init_command`), `timeout` 20 seconds, and
+  `transaction_mode: 'IMMEDIATE'`: every `transaction.atomic()` block starts
+  with `BEGIN IMMEDIATE` and waits up to the timeout for the write lock. With
+  SQLite's default deferred `BEGIN`, a transaction that reads and then writes
+  fails at once with "database is locked" when another writer holds the lock
+  (the busy timeout doesn't apply to a lock upgrade), which dropped login
+  failures and step-up counts under parallel requests
+  (`test_concurrency.py`). It applies only to Django's connections; the raw
+  `sqlite3` connections in `backup.py` (backup, restore, the busy check) keep
+  their own explicit transactions. Keep `atomic()` blocks short: each one
+  holds the write lock for its whole duration.
 - Migrations apply automatically on container startup in development (`docker-compose.yml`) only. The production image never migrates on start: back up, then run `podman compose -f compose.prod.yml run --rm web python manage.py migrate`
 - Production keeps the database at `/data/db.sqlite3` on the named volume `glidepath-prod_glidepath-data` (`GLIDEPATH_DB_PATH`, set by the image and `compose.prod.yml`)
 - For resetting: Remove `db.sqlite3` and restart container
@@ -635,7 +655,7 @@ still give the value).
 - Migration 0032 (self-contained; doesn't import `encryption.py`) encrypts
   existing plaintext; `manage.py reencrypt_secrets` re-encrypts after a key
   rotation, all or nothing. Tests: `glidepath_app/test_secrets.py`.
-- `User.import_token` is not encrypted yet (issue #104, waits on the auth ADR).
+- `User.import_token` is not encrypted yet (issue #104).
 
 ## Database Schema Changes (Recent Updates)
 
@@ -659,41 +679,101 @@ This follows OAuth/OIDC best practices used by Auth0, Google, Azure AD, etc.
 
 Note: migrations 0021/0023 encode the **unified glide-path convention** (negative = before the milestone/enrollment; `0` = the milestone; positive = after). Education rule bands read as "years from enrollment."
 
-## OAuth2/OIDC Authentication Implementation
+## Authentication (ADR-0008)
 
-### Three-Step User Lookup Strategy
-When a user logs in via OAuth:
-1. **Primary lookup**: Find user by `IdentityProvider + external_provider_id`
-   - Fast lookup for returning users
-   - Guarantees user identity across provider changes
-2. **Secondary lookup**: Find by email address
-   - Allows existing local users to link to their IdP
-   - Supports user migration scenarios
-3. **Create new**: Auto-provision if enabled
-   - Generate unique username from email
-   - Store external ID for future lookups
+Glidepath uses `django.contrib.auth` with `glidepath_app.User` as
+`AUTH_USER_MODEL`: Django's `login()`/`logout()`, `AuthenticationMiddleware`
+(`request.user`, reloaded every request), and `LoginRequiredMiddleware`.
 
-### User Information Sync
-On every OAuth login:
-- Email and name are synced from the provider
-- Keeps user profile up-to-date with IdP data
-- External ID remains immutable per provider
+### Local sign-in
+- `login_view` calls `authenticate()`; backends are `AxesStandaloneBackend`
+  then `ModelBackend` (which refuses inactive, i.e. disabled, users).
+- Every failure shows `auth.LOGIN_FAILED_MESSAGE`: unknown user, wrong
+  password, disabled account, no local password, or a lockout.
+- django-axes locks a username + client IP pair for 15 minutes after five
+  failures (`AXES_*` in settings). `auth.client_ip` reads `X-Forwarded-For`
+  per `GLIDEPATH_TRUSTED_PROXY_COUNT` and folds IPv6 to its /64;
+  `auth.lockout_response` renders the login page (HTTP 429, same message).
+- `throttle.ThrottleHandler` (`AXES_HANDLER`) adds a per-username limit from
+  any address: `AXES_USERNAME_FAILURE_LIMIT` (50) in `AXES_USERNAME_WINDOW`
+  (1 hour), counted from axes' `AccessFailureLog` rows with
+  `locked_out=False`, so attempts during a lock don't extend it. It prunes
+  rows older than the window and logs only the user id when it trips.
+  `throttle.is_exempt` skips it (not the per-pair lock) for a session signed
+  in as that user and for a valid device cookie for that user.
+- Device cookie (`auth.DEVICE_COOKIE`, set on every successful local or OIDC
+  sign-in): `django.core.signing`, salted, holding the user id, a random
+  nonce, and an HMAC over the nonce, `get_session_auth_hash()`, and the
+  provider link, so a password change, admin reset, or link change revokes
+  every cookie; the views reissue one to the browser that made the change.
+  HttpOnly, SameSite=Lax, Secure in production, 90 days. Logout keeps it
+  (it grants nothing without the password). `SignInDeviceFailure` rows count
+  attempts per nonce: `throttle.device_attempt` writes the row before the
+  password check (a success deletes it), so parallel requests see each
+  other; above `throttle.DEVICE_FAILURE_LIMIT` (10) in the window the cookie
+  stops exempting. Reset (both limits and the cookie counts):
+  `manage.py axes_reset_username`.
+- `auth.password_matches` reserves each current-password attempt in
+  `StepUpFailure` (one-to-one with the session row, so it ends with the
+  session and is never purged by age) with an atomic `F()` increment before
+  calling `authenticate()`; after
+  `SESSION_PASSWORD_FAILURE_LIMIT` (5) attempts without a success it signs
+  the session out (ids-only log), and later attempts never reach
+  `authenticate()`. The views redirect to the login page.
+- Every counter that must hold across gunicorn workers is in the database;
+  no cache is configured (the default would be per-process LocMemCache).
+- Axes stores failed requests' POST data; `AXES_SENSITIVE_PARAMETERS` masks
+  every password field and the CSRF token. Any new password input must be
+  added there.
+- Every current-password check goes through `auth.password_matches`
+  (`authenticate()`), so axes counts it: step-up and
+  `forms.ThrottledPasswordChangeForm`.
+- "Remember me" sets the `SessionSettings` timeout; otherwise the session ends
+  with the browser. A safe `?next=` is honored.
 
-### Redirect URI Handling
-- Automatically detects HTTPS vs HTTP based on:
-  1. `X-Forwarded-Proto` header (for reverse proxy setups)
-  2. `request.is_secure()` (for direct HTTPS connections)
-  3. Defaults to HTTPS for OAuth (safe assumption)
-- Applies same redirect_uri to both authorization request and token exchange
-- Critical: redirect_uri must match exactly in both requests per OAuth spec
+### OIDC sign-in (`oidc.py`)
+- `oauth_login` → `oidc.start`: a fresh Authlib `DjangoOAuth2App` per request
+  from the provider row, discovery from `issuer` (must match the document's
+  `issuer`), PKCE (S256), nonce, state in the session. `redirect_uri` comes
+  from `auth.site_url` (`GLIDEPATH_BASE_URL`; the request host only with DEBUG
+  on), never the Host header.
+- `oauth_callback` → `oidc.verified_claims`: Authlib checks the ID token's
+  signature (JWKS), `iss`, `aud` (explicit `claims_options`), `nonce`, `exp`.
+  A token response without an ID token fails. If the email claim is missing,
+  the userinfo endpoint fills gaps only when its `sub` matches.
+- `oidc.sign_in_user`: match only on provider + `sub`. No match: an account
+  with the email (case-insensitive) → fail; nothing links by email, admins
+  included. Otherwise auto-provision a regular user only if the provider
+  allows it and `email_verified` is true. Matched users get the name synced,
+  and the email only when verified and unused.
+- Linking: Settings → **Link** (`oidc_link`, POST, signed in) needs step-up
+  (`auth.step_up_ok`): the current password through `authenticate()` (axes
+  counts failures), or for users without one a sign-in to this session within
+  `auth.STEP_UP_SECONDS` (10 minutes, `session['signed_in_at']`, set by
+  `_start_session`). Then it runs the same flow with `session['oidc_link']`
+  (user id + start time); the callback links the verified `sub` to the
+  signed-in user if it isn't linked to another account. A link flow older
+  than `oidc.LINK_FLOW_SECONDS` links nothing and never falls through to
+  sign-in; that branch and the user-changed branch drop Authlib's state
+  (`oidc.discard_flow`), so a replayed callback can't take the sign-in path.
+  **Unlink** (`oidc_unlink`) needs the same step-up and is refused
+  for users without a usable password. Settings shows the linked provider and
+  a message after each change. Admins can remove a link in the user form;
+  they can't set one.
+- Failures render the login page with `auth.OIDC_FAILED_MESSAGE` and log a
+  fixed reason with user and provider ids (`oidc.SignInError`). The
+  callback's `?error=` is attacker-controlled: only codes in
+  `oidc.KNOWN_OAUTH_ERRORS` reach the log, anything else logs as `other`.
 
-### Session Management
-After successful authentication:
-- Cycle the session key (`request.session.cycle_key()`) to prevent session fixation
-- Store in session: user_id, username, user_email, user_name, is_admin
-  (`is_admin` is a cache; the middleware re-derives it from `User.role` each request)
-- These values available in templates for display (e.g., user dropdown)
-- Session timeout configurable via SessionSettings
+### Passwords and sessions
+- Settings uses `ThrottledPasswordChangeForm` (current password required and
+  counted by axes,
+  `AUTH_PASSWORD_VALIDATORS`); `update_session_auth_hash` keeps the current
+  session while the new hash ends every other one. Users without a usable
+  password see no form. An admin setting a password in the user form ends
+  that user's sessions (their own session is kept).
+- Logout is POST-only.
+- Migration 0039 deleted all pre-ADR-0008 sessions.
 
 ## Known Issues and Limitations
 
@@ -706,17 +786,15 @@ After successful authentication:
    - Administrators must use manage_user.sh to reset passwords
    - Consider adding email-based reset flow
 
-3. **OAuth Provider Changes**: Changing provider configuration after users login
-   - Existing users may lose access if provider URL changes
-   - No automatic migration of external provider IDs
+3. **OAuth Provider Changes**: Users are matched on provider + `sub`
+   - Replacing a provider row (new id) breaks existing links; users link again from Settings
 
 4. **Email Uniqueness**: Email must be unique across all users
    - Cannot have same email in multiple IdPs
    - May conflict with some OAuth provider setups
 
-5. **Account Linking**: No UI for linking multiple IdPs to single account
-   - Currently one IdP per user maximum
-   - Could be extended to support multiple linked accounts
+5. **Account Linking**: One IdP per user
+   - Linking another provider from Settings replaces the link (step-up required)
 
 ### Operational Considerations
 1. **Session Storage**: Uses database-backed sessions (required for multi-container setups)
@@ -727,12 +805,11 @@ After successful authentication:
    - No debug print statements (all removed)
    - Debug logging available if log level set to DEBUG
    - **Logging rule**: logs, job output, and push messages carry internal IDs (user id, upload id), never usernames, email addresses, names, account numbers, or filenames. Mask an account number to its last 4 characters only where you must show one. Push messages (Uptime Kuma) carry a fixed category such as `failed` or `timeout` plus at most an exception class name, never exception text or job output.
-   - **Known exceptions**: (1) OIDC sign-in logging in `views.py` still logs usernames, email, and name; it is handled under #103. (2) The scheduler copies each job's raw stdout and stderr, including tracebacks, into the container log at INFO. Tracebacks stay because you need them to debug, so never put a model instance or its `__str__` in an exception message or log call: `User`, `AccountUpload`, `AccountPosition` and other models embed usernames, filenames, and account numbers in `__str__`. Use `obj.pk`.
+   - Sign-in logs (`views.py`, `oidc.py`, django-axes via `auth.client_str`) carry user and provider ids and fixed reasons; `test_log_identifiers.SignInLogTests` checks them with recognizable fixture values.
+   - **Known exception**: the scheduler copies each job's raw stdout and stderr, including tracebacks, into the container log at INFO. Tracebacks stay because you need them to debug, so never put a model instance or its `__str__` in an exception message or log call: `User`, `AccountUpload`, `AccountPosition` and other models embed usernames, filenames, and account numbers in `__str__`. Use `obj.pk`.
    - `manage_user` is exempt: it is an interactive admin command whose output goes to the operator's terminal, not the container log.
 
-3. **CSRF Protection**: OAuth state parameter prevents CSRF attacks
-   - Stored in session per request
-   - Validated on callback
+3. **CSRF Protection**: Authlib's OAuth state (in the session, per provider) and the ID token nonce protect the OIDC callback; `CsrfViewMiddleware` protects every form
 
 4. **User Provisioning**: Auto-provisioning must be explicitly enabled per provider
    - Default is disabled (secure)
@@ -759,27 +836,22 @@ After successful authentication:
 
 ## Middleware
 
-### AuthenticationMiddleware
-- Enforces login requirement for all endpoints except:
-  - `/login/` - Login page
-  - `/auth/idp/*/oidc/login/` - OAuth login initiation
-  - `/auth/idp/*/oidc/callback/` - OAuth callback handler
-  - `/import/nysaves/submit/` - token-authenticated bookmarklet import (auths via `User.import_token`, not the session)
-  - `/healthz` - health check for uptime monitors; returns `ok` or 503 and nothing else (no version, no data)
-- Checks for `user_id` in session, then loads that `User` on every request (one query in
-  the middleware; views that call `_acting_user` or `User.objects.get` still load it again):
-  a missing or disabled user has the session flushed and is redirected to login, and
-  `session['is_admin']` is refreshed from `User.role`, so role changes apply immediately
-- Exposes the loaded user as `request.logged_in_user`; `@admin_required` and the
-  `users_context` processor reuse it instead of trusting cached session flags
-- Works with both internal and OAuth users
+- `django.contrib.auth.middleware.AuthenticationMiddleware` loads `request.user`
+  on every request (one user query); a disabled or deleted user becomes
+  anonymous, and role changes apply at once.
+- `LoginRequiredMiddleware` sends anonymous requests to `/login/?next=…`.
+  Views marked `@login_not_required`: `login_view`, `oauth_login`,
+  `oauth_callback`, `nysaves_import_submit` (authenticates by
+  `User.import_token`; rejects inactive users), and `healthz`.
+- `axes.middleware.AxesMiddleware` (last) turns a lockout into
+  `auth.lockout_response`.
 
 ## Access Control Model (admin vs. user)
 
-Two roles (`User.role`: 0 = Administrator, 1 = User), surfaced as `is_admin` in the
-session and as a template variable via the `users_context` context processor (so
-`{% if is_admin %}` works in any template — note `request.session.is_admin` does
-**not** resolve in templates).
+Two roles (`User.role`: 0 = Administrator, 1 = User), read from
+`request.user.is_admin()` and exposed as the `is_admin` template variable by the
+`users_context` context processor (so `{% if is_admin %}` works in any template).
+The session holds no role; only the admin's `selected_user_id` (act-as).
 
 **Guiding principle: view-but-not-edit.** Non-admins can navigate to and *read*
 the configuration/catalog pages (Rules, Funds, Virtual Funds, Assumptions) to
@@ -814,10 +886,11 @@ The `external_provider_id` field ensures:
 - **Portability**: Users maintain identity even if provider URL changes
 - **Standards Compliance**: Follows OpenID Connect sub claim pattern
 
-### Why Three-Step Lookup?
-1. **Performance**: Primary lookup is fastest for returning users
-2. **User Migration**: Secondary lookup enables smooth OAuth adoption
-3. **Flexibility**: Supports multiple user creation strategies
+### Why no email linking?
+An email claim proves nothing about who controls a Glidepath account, so OIDC
+never links by email (ADR-0008). Linking happens from Settings while signed in,
+which proves control of both; step-up (current password or a sign-in within 10
+minutes) keeps an unattended or stolen session from attaching another login.
 
 ### Session Storage
 Database-backed sessions enable:

@@ -15,9 +15,8 @@ class DeleteAssumptionUploadRoleTests(TestCase):
         )
 
     def _login(self, user, selected=None):
+        self.client.force_login(user)
         session = self.client.session
-        session["user_id"] = str(user.id)
-        session["is_admin"] = user.is_admin()
         if selected is not None:
             session["selected_user_id"] = str(selected.id)
         session.save()

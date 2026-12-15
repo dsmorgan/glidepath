@@ -78,9 +78,7 @@ class ExpectedBalanceAtRetirementTests(TestCase):
 
     def _post_modeling(self, current_age):
         pf = self._portfolio(current_age=current_age)
-        session = self.client.session
-        session["user_id"] = str(self.user.id)
-        session.save()
+        self.client.force_login(self.user)
         with mock.patch("glidepath_app.monte_carlo._sample_portfolio_return", return_value=0.0):
             return self.client.post(reverse("modeling"), {
                 "portfolio": str(pf.id), "annual_contribution": "0",

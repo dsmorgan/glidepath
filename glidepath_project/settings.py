@@ -1,6 +1,7 @@
 import os
 import re
 import warnings
+from datetime import timedelta
 from pathlib import Path
 
 from cryptography.fernet import Fernet
@@ -84,13 +85,25 @@ def _check_encryption_keys(keys: list[str]) -> None:
 
 _check_encryption_keys(ENCRYPTION_KEYS)
 
-# Development defaults to loopback only. Never default to '*': the bookmarklet
-# submit URL and the OIDC redirect_uri are built from request.get_host(), so an
-# open host list invites Host-header injection and DNS rebinding. LAN access is
-# opt-in by listing the host names or IPs here.
+# Development defaults to loopback only. Never default to '*': an open host list
+# invites Host-header injection and DNS rebinding. LAN access is opt-in by
+# listing the host names or IPs here.
 ALLOWED_HOSTS = _env_list('GLIDEPATH_ALLOWED_HOSTS', 'localhost,127.0.0.1,[::1]' if DEBUG else '')
 if not ALLOWED_HOSTS and not DEBUG:
     raise ImproperlyConfigured('GLIDEPATH_ALLOWED_HOSTS must be set when GLIDEPATH_DEBUG is false.')
+
+# The public URL of this site, scheme included and no trailing slash, for
+# example https://glidepath.example.com. The OIDC redirect_uri and the
+# bookmarklet submit URL are built from it, never from the request's Host
+# header (ADR-0008). Development falls back to the request's host when it is
+# unset; with GLIDEPATH_DEBUG=false, OIDC sign-in and the bookmarklet page
+# refuse to run until it is set.
+BASE_URL = _env('GLIDEPATH_BASE_URL').rstrip('/')
+if BASE_URL and not re.fullmatch(r'https?://[^/?#\s]+', BASE_URL):
+    raise ImproperlyConfigured(
+        'GLIDEPATH_BASE_URL must be a scheme and host with no path, for example '
+        f'https://glidepath.example.com, got {BASE_URL!r}.'
+    )
 
 # Full origins (scheme included) allowed to POST through the proxy, for example
 # https://glidepath.example.com. Needed when the proxy's public host differs from
@@ -107,17 +120,84 @@ CSRF_TRUSTED_ORIGINS = _env_list('GLIDEPATH_CSRF_TRUSTED_ORIGINS')
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 
 INSTALLED_APPS = [
+    # ADR-0008: Django's auth framework with glidepath_app.User as the user
+    # model. No PermissionsMixin and no Django admin.
+    'django.contrib.auth',
     'django.contrib.contenttypes',
     'django.contrib.sessions',
     'django.contrib.staticfiles',
     'django.contrib.humanize',
+    # Login throttling (ADR-0008); attempts live in the database.
+    'axes',
     'glidepath_app',
 ]
+
+AUTH_USER_MODEL = 'glidepath_app.User'
+
+# Axes checks lockouts first; ModelBackend checks the password and refuses
+# disabled users (User.is_active is `not disabled`).
+AUTHENTICATION_BACKENDS = [
+    'axes.backends.AxesStandaloneBackend',
+    'django.contrib.auth.backends.ModelBackend',
+]
+
+LOGIN_URL = 'login'
+LOGIN_REDIRECT_URL = 'home'
+
+AUTH_PASSWORD_VALIDATORS = [
+    {'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator',
+     'OPTIONS': {'min_length': 8}},
+    {'NAME': 'django.contrib.auth.password_validation.CommonPasswordValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator'},
+]
+
+# django-axes: five failed local sign-ins for one username from one client IP
+# (an IPv6 client counts as its /64) lock that pair out for 15 minutes. A
+# success resets the count. On top of that, AXES_USERNAME_FAILURE_LIMIT
+# failures for one username from any address in AXES_USERNAME_WINDOW lock the
+# username out until the window holds fewer (glidepath_app.throttle). Admins
+# clear both early with `manage.py axes_reset_username <username>`.
+AXES_FAILURE_LIMIT = 5
+AXES_COOLOFF_TIME = timedelta(minutes=15)
+AXES_LOCKOUT_PARAMETERS = [['username', 'ip_address']]
+AXES_RESET_ON_SUCCESS = True
+AXES_HANDLER = 'glidepath_app.throttle.ThrottleHandler'
+AXES_USERNAME_FAILURE_LIMIT = 50
+AXES_USERNAME_WINDOW = timedelta(hours=1)
+# The per-username window reads axes' failure log; the handler keeps only the
+# last AXES_USERNAME_WINDOW of it.
+AXES_ENABLE_ACCESS_FAILURE_LOG = True
+# Axes stores each failed request's POST data; mask every password field.
+# ('password' itself is always masked.)
+AXES_SENSITIVE_PARAMETERS = [
+    'username', 'ip_address',
+    'current_password', 'old_password', 'new_password1', 'new_password2',
+    'csrfmiddlewaretoken',
+]
+# The lockout page is the login page with the same message as any other
+# failure, so it reveals nothing about which usernames exist.
+AXES_LOCKOUT_CALLABLE = 'glidepath_app.auth.lockout_response'
+AXES_CLIENT_IP_CALLABLE = 'glidepath_app.auth.client_ip'
+# Axes logs every failed attempt and lockout. Its lines name the client IP and
+# path, never the username (CLAUDE.md, "Logging rule"); the IP shows whether
+# GLIDEPATH_TRUSTED_PROXY_COUNT is right.
+AXES_CLIENT_STR_CALLABLE = 'glidepath_app.auth.client_str'
+AXES_VERBOSE = False
+AXES_DISABLE_ACCESS_LOG = True
+
+# How many reverse proxies in front of the app append to X-Forwarded-For. The
+# client IP that login throttling uses is the address the outermost of them
+# saw. 0 (the default) uses the connection's address, which behind a proxy is
+# the proxy for everyone: lockouts then apply per username from any address.
+# Set it to the real count; a count that is too high lets a client choose
+# its own IP by sending the header.
+TRUSTED_PROXY_COUNT = _env_int('GLIDEPATH_TRUSTED_PROXY_COUNT', 0)
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
     # Serves /static/ in every mode (runserver only does so with DEBUG on). It
-    # sits before AuthenticationMiddleware so static files never need a login.
+    # sits before the auth middleware so static files never need a login.
     'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
@@ -126,8 +206,15 @@ MIDDLEWARE = [
     # POSTs behind the HTTPS proxy pass Django's Origin check because
     # SECURE_PROXY_SSL_HEADER (above) makes request.scheme match the Origin.
     'django.middleware.csrf.CsrfViewMiddleware',
-    'glidepath_app.middleware.AuthenticationMiddleware',
+    # request.user, reloaded on every request: a disabled or deleted user is
+    # signed out, and role changes apply at once.
+    'django.contrib.auth.middleware.AuthenticationMiddleware',
+    # Every view needs a signed-in user unless it is marked
+    # @login_not_required (login, OIDC, bookmarklet submit, /healthz).
+    'django.contrib.auth.middleware.LoginRequiredMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
+    # Last, as django-axes requires.
+    'axes.middleware.AxesMiddleware',
 ]
 
 ROOT_URLCONF = 'glidepath_project.urls'
@@ -159,6 +246,15 @@ DATABASES = {
             # The mode is stored in the database file; back it up with
             # `sqlite3 <db> ".backup <dest>"`, not cp (see README).
             'init_command': 'PRAGMA journal_mode=WAL;',
+            # Start every transaction.atomic() block with BEGIN IMMEDIATE, so
+            # it takes the write lock up front and waits up to `timeout` for
+            # it. With the default deferred BEGIN, a transaction that reads
+            # and then writes fails at once with "database is locked" when
+            # another writer got there first (SQLite skips the busy timeout
+            # on a lock upgrade), which dropped parallel login-failure and
+            # step-up counts. Raw sqlite3 connections (backup.py) aren't
+            # affected.
+            'transaction_mode': 'IMMEDIATE',
         },
     }
 }
@@ -240,6 +336,13 @@ LOGGING = {
         'django': {
             'handlers': ['console'],
             'level': 'INFO',
+            'propagate': False,
+        },
+        # Failed sign-ins and lockouts (client IP and path only, see
+        # AXES_CLIENT_STR_CALLABLE).
+        'axes': {
+            'handlers': ['console'],
+            'level': 'WARNING',
             'propagate': False,
         },
     },

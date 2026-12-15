@@ -31,6 +31,8 @@ from glidepath_app.views import (
     logout_view,
     oauth_login,
     oauth_callback,
+    oidc_link,
+    oidc_unlink,
     export_rules,
     query_ticker,
     fund_detail,
@@ -57,7 +59,12 @@ urlpatterns = [
     path('login/', login_view, name='login'),
     path('logout/', logout_view, name='logout'),
     path('auth/idp/<uuid:provider_id>/oidc/login/', oauth_login, name='oauth_login'),
-    path('auth/idp/<uuid:provider_id>/oidc/callback/', oauth_callback, name='oauth_callback'),
+    # The redirect URI registered with providers has no trailing slash (as
+    # before ADR-0008); the slash form also works.
+    path('auth/idp/<uuid:provider_id>/oidc/callback', oauth_callback, name='oauth_callback'),
+    path('auth/idp/<uuid:provider_id>/oidc/callback/', oauth_callback),
+    path('auth/idp/<uuid:provider_id>/oidc/link/', oidc_link, name='oidc_link'),
+    path('auth/idp/unlink/', oidc_unlink, name='oidc_unlink'),
     path('', home, name='home'),
     path('rules/', rules_view, name='rules'),
     path('funds/', funds_view, name='funds'),

@@ -92,23 +92,14 @@
                     </div>
 
                     <div>
-                        <label for="{{ form.authorization_url.id_for_label }}" class="block text-sm font-medium text-gray-700 mb-1">
-                            {{ form.authorization_url.label }} <span class="text-red-600">*</span>
+                        <label for="{{ form.issuer.id_for_label }}" class="block text-sm font-medium text-gray-700 mb-1">
+                            {{ form.issuer.label }} <span class="text-red-600">*</span>
                         </label>
-                        {{ form.authorization_url }}
-                        {% if form.authorization_url.errors %}
-                        <p class="text-red-600 text-sm mt-1">{{ form.authorization_url.errors.0 }}</p>
+                        {{ form.issuer }}
+                        {% if form.issuer.errors %}
+                        <p class="text-red-600 text-sm mt-1">{{ form.issuer.errors.0 }}</p>
                         {% endif %}
-                    </div>
-
-                    <div>
-                        <label for="{{ form.token_url.id_for_label }}" class="block text-sm font-medium text-gray-700 mb-1">
-                            {{ form.token_url.label }} <span class="text-red-600">*</span>
-                        </label>
-                        {{ form.token_url }}
-                        {% if form.token_url.errors %}
-                        <p class="text-red-600 text-sm mt-1">{{ form.token_url.errors.0 }}</p>
-                        {% endif %}
+                        <p class="text-xs text-gray-500 mt-1">The provider's OIDC issuer. Glidepath reads its endpoints and signing keys from the issuer's /.well-known/openid-configuration document.</p>
                     </div>
                 </div>
 
@@ -121,7 +112,7 @@
                     {% if form.scopes.errors %}
                     <p class="text-red-600 text-sm mt-1">{{ form.scopes.errors.0 }}</p>
                     {% endif %}
-                    <p class="text-xs text-gray-500 mt-1">Space-separated OAuth scopes (e.g., openid profile email)</p>
+                    <p class="text-xs text-gray-500 mt-1">Space-separated OAuth scopes; must include openid (e.g., openid profile email)</p>
                 </div>
             </div>
         </div>
@@ -129,20 +120,9 @@
         <!-- User Data Mapping -->
         <div class="border border-gray-300 rounded-lg p-6 bg-gray-50">
             <h2 class="text-xl font-semibold text-gray-900 mb-4">User Data Mapping (JSON Paths)</h2>
-            <p class="text-sm text-gray-600 mb-4">Specify how to extract user information from the provider's identity response.</p>
+            <p class="text-sm text-gray-600 mb-4">Where to find the email and name in the verified ID token (or the userinfo response). Glidepath always identifies users by the token's <code>sub</code> claim.</p>
 
             <div class="space-y-4">
-                <div>
-                    <label for="{{ form.identity_path.id_for_label }}" class="block text-sm font-medium text-gray-700 mb-1">
-                        {{ form.identity_path.label }} <span class="text-red-600">*</span>
-                    </label>
-                    {{ form.identity_path }}
-                    {% if form.identity_path.errors %}
-                    <p class="text-red-600 text-sm mt-1">{{ form.identity_path.errors.0 }}</p>
-                    {% endif %}
-                    <p class="text-xs text-gray-500 mt-1">e.g., "sub" or "id" - the unique identifier</p>
-                </div>
-
                 <div>
                     <label for="{{ form.email_path.id_for_label }}" class="block text-sm font-medium text-gray-700 mb-1">
                         {{ form.email_path.label }} <span class="text-red-600">*</span>
@@ -185,7 +165,7 @@
                     </label>
                 </div>
                 <p class="text-xs text-gray-500">
-                    When enabled, users logging in with this provider will be automatically created if they don't already exist.
+                    When enabled, a person who signs in with this provider and has no Glidepath account gets a regular account, if the provider says their email is verified and no account uses that email yet. An existing account links the provider from Settings instead.
                 </p>
 
                 <div class="flex items-center mt-4">

@@ -197,6 +197,15 @@ class MigrationTests(TransactionTestCase):
             ('glidepath_app_account', 'updated_at'),
             ('glidepath_app_account', 'last_as_of'),
             ('glidepath_app_accountupload', 'as_of'),
+            # 0039 (ADR-0008) and the django-axes tables.
+            ('glidepath_app_user', 'last_login'),
+            ('glidepath_app_signindevicefailure', 'attempt_time'),
+            ('glidepath_app_stepupfailure', 'last_attempt'),
+            ('axes_accessattempt', 'attempt_time'),
+            ('axes_accessattemptexpiration', 'expires_at'),
+            ('axes_accessfailurelog', 'attempt_time'),
+            ('axes_accesslog', 'attempt_time'),
+            ('axes_accesslog', 'logout_time'),
         }
         self.assertTrue(columns <= old | added_later, columns - old - added_later)
         self.assertTrue(added_later <= columns - old, added_later - (columns - old))

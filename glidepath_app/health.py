@@ -2,6 +2,7 @@
 
 import logging
 
+from django.contrib.auth.decorators import login_not_required
 from django.db import DatabaseError, connection
 from django.http import HttpResponse
 from django.views.decorators.cache import never_cache
@@ -10,12 +11,13 @@ from django.views.decorators.http import require_safe
 logger = logging.getLogger(__name__)
 
 
+@login_not_required
 @never_cache
 @require_safe
 def healthz(request):
     """Return 200 when the app can read its database, 503 when it can't.
 
-    The URL is public (see AuthenticationMiddleware), so the response carries no
+    The URL is public (@login_not_required), so the response carries no
     data: no version, no counts, no error detail. ALLOWED_HOSTS still applies,
     so monitors must use a configured host name.
 

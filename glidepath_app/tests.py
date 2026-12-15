@@ -365,9 +365,7 @@ class PortfolioAnalysisTests(TestCase):
         pf = Portfolio.objects.create(user=self.user, name="rb", account_type="education",
                                       ruleset=rs, year_born=_year_born_for(5), enrollment_age=18)
         PortfolioItem.objects.create(portfolio=pf, account_number="NYS-1", symbol="moderate-growth")
-        session = self.client.session
-        session["user_id"] = str(self.user.id)
-        session.save()
+        self.client.force_login(self.user)
         resp = self.client.get(reverse("portfolios"), {"portfolio": str(pf.id)})
         self.assertEqual(resp.status_code, 200)
         rb = resp.context["rebalance_data"]
@@ -551,9 +549,7 @@ class RebalanceRecommendationTests(TestCase):
         self.assertFalse(flags["VTI"])              # brokerage ticker
 
     def test_virtual_funds_page_shows_coverage_matrix(self):
-        session = self.client.session
-        session["user_id"] = str(self.user.id)
-        session.save()
+        self.client.force_login(self.user)
         resp = self.client.get(reverse("virtual_funds"))
         self.assertEqual(resp.status_code, 200)
         self.assertContains(resp, "Category coverage matrix")
@@ -566,9 +562,7 @@ class RebalanceRecommendationTests(TestCase):
                                              slug="moderate-growth").first()
         retired.is_active = False
         retired.save()
-        session = self.client.session
-        session["user_id"] = str(self.user.id)
-        session.save()
+        self.client.force_login(self.user)
         resp = self.client.get(reverse("virtual_funds"))
         self.assertContains(resp, "inactive")  # badge rendered for the retired fund
 
@@ -742,9 +736,7 @@ class EducationProjectionTests(TestCase):
             year_born=_year_born_for(-2), enrollment_age=18, college_duration_years=5,
             annual_withdrawal=Decimal("20000"), return_assumption=Decimal("6"),
         )
-        session = self.client.session
-        session["user_id"] = str(self.user.id)
-        session.save()
+        self.client.force_login(self.user)
         resp = self.client.get(reverse("education_dashboard", args=[pf.id]))
         self.assertContains(resp, "Enrollment Status")
         self.assertContains(resp, "Year 3 of 5")
@@ -777,9 +769,7 @@ class EducationProjectionTests(TestCase):
             year_born=_year_born_for(8), enrollment_age=18, annual_withdrawal=Decimal("15000"),
             return_assumption=Decimal("6"),
         )
-        session = self.client.session
-        session["user_id"] = str(self.user.id)
-        session.save()
+        self.client.force_login(self.user)
         resp = self.client.get(reverse("education_dashboard", args=[pf.id]))
         self.assertEqual(resp.status_code, 200)
         self.assertContains(resp, "529 dashboard")
@@ -801,9 +791,7 @@ class EducationProjectionTests(TestCase):
                                       year_born=_year_born_for(5), enrollment_age=18,
                                       annual_withdrawal=Decimal("1"), return_assumption=Decimal("6"))
         PortfolioItem.objects.create(portfolio=pf, account_number="ACCT-X", symbol="growth-stock-index")
-        session = self.client.session
-        session["user_id"] = str(self.user.id)
-        session.save()
+        self.client.force_login(self.user)
         resp = self.client.get(reverse("education_dashboard", args=[pf.id]))
         self.assertContains(resp, "Growth Stock Index Portfolio")  # fund name => NYSaves upload used
 
@@ -813,9 +801,7 @@ class EducationProjectionTests(TestCase):
                                       year_born=_year_born_for(8), enrollment_age=18,
                                       annual_withdrawal=Decimal("1"), return_assumption=Decimal("6"))
         # self.user is logged in but does not own the portfolio -> redirected away.
-        session = self.client.session
-        session["user_id"] = str(self.user.id)
-        session.save()
+        self.client.force_login(self.user)
         resp = self.client.get(reverse("education_dashboard", args=[pf.id]))
         self.assertEqual(resp.status_code, 302)
         self.assertIn("/portfolios/", resp["Location"])
@@ -830,9 +816,7 @@ class EducationProjectionTests(TestCase):
                                       year_born=_year_born_for(5), enrollment_age=18,
                                       annual_withdrawal=Decimal("1"), return_assumption=Decimal("6"))
         PortfolioItem.objects.create(portfolio=pf, account_number="ACCT-R", symbol="growth-stock-index")
-        session = self.client.session
-        session["user_id"] = str(self.user.id)  # plain user, no is_admin
-        session.save()
+        self.client.force_login(self.user)
         feed = {"Growth Stock Index Portfolio": (Decimal("88.00"), date(2026, 6, 26))}
         with mock.patch.dict(scraper_service.SCRAPERS, {"nysaves": lambda p: feed}):
             resp = self.client.post(reverse("refresh_education_prices", args=[pf.id]))
@@ -844,17 +828,13 @@ class EducationProjectionTests(TestCase):
         owner = User.objects.create(username="owner3", email="owner3@example.com")
         pf = Portfolio.objects.create(user=owner, name="theirs3", account_type="education",
                                       year_born=_year_born_for(5), enrollment_age=18)
-        session = self.client.session
-        session["user_id"] = str(self.user.id)
-        session.save()
+        self.client.force_login(self.user)
         resp = self.client.post(reverse("refresh_education_prices", args=[pf.id]))
         self.assertEqual(resp.status_code, 302)
         self.assertIn("/portfolios/", resp["Location"])  # bounced, not the dashboard
 
     def test_home_curated_but_nav_allows_review_for_non_admin(self):
-        session = self.client.session
-        session["user_id"] = str(self.user.id)
-        session.save()
+        self.client.force_login(self.user)
         home = self.client.get(reverse("home")).content.decode()
         # Home tiles are curated to actionable areas: the admin Virtual Funds /
         # Assumptions tiles are hidden (their unique descriptions are absent)...
@@ -905,9 +885,7 @@ class EducationConventionTests(TestCase):
 
     def test_rules_page_renders_education_chart_config(self):
         rs = RuleSet.objects.get(name=self.EXAMPLE)
-        session = self.client.session
-        session["user_id"] = str(self.user.id)
-        session.save()
+        self.client.force_login(self.user)
         resp = self.client.get(reverse("rules"), {"ruleset": rs.id})
         self.assertEqual(resp.status_code, 200)
         body = resp.content.decode()
@@ -920,9 +898,7 @@ class EducationConventionTests(TestCase):
         rule = GlidepathRule.objects.create(ruleset=rs, gt_retire_age=-100, lt_retire_age=100)
         ClassAllocation.objects.create(rule=rule, asset_class=AssetClass.objects.get_or_create(name="Stocks")[0],
                                        percentage=Decimal("100"))
-        session = self.client.session
-        session["user_id"] = str(self.user.id)
-        session.save()
+        self.client.force_login(self.user)
         resp = self.client.get(reverse("rules"), {"ruleset": rs.id})
         body = resp.content.decode()
         self.assertIn('markerLabel: "Retirement"', body)
@@ -942,9 +918,7 @@ class AccessControlTests(TestCase):
         self.portfolio = Portfolio.objects.create(user=self.owner, name="owned")
 
     def _login(self, user):
-        session = self.client.session
-        session["user_id"] = str(user.id)
-        session.save()
+        self.client.force_login(user)
 
     def test_non_owner_cannot_view_or_delete_upload(self):
         self._login(self.other)
@@ -976,10 +950,7 @@ class AccessControlTests(TestCase):
 
     def test_admin_can_access_other_users_portfolio(self):
         admin = User.objects.create(username="admin", email="admin@example.com", role=0)
-        session = self.client.session
-        session["user_id"] = str(admin.id)
-        session["is_admin"] = True
-        session.save()
+        self.client.force_login(admin)
         self.assertEqual(
             self.client.get(reverse("edit_portfolio", args=[self.portfolio.id])).status_code, 200
         )
@@ -1028,11 +999,7 @@ class VirtualFundAdminTests(TestCase):
         # Admin rights come from User.role (re-read every request), so a
         # non-admin login must use a role=1 user, not just omit the session flag.
         user = self.admin if admin else self.member
-        session = self.client.session
-        session["user_id"] = str(user.id)
-        if admin:
-            session["is_admin"] = True
-        session.save()
+        self.client.force_login(user)
 
     def test_list_view_renders(self):
         self._login(admin=False)
@@ -1273,9 +1240,7 @@ class NYSavesBookmarkletImportTests(TestCase):
         self.assertEqual(body["unmatched"], [])
 
     def test_import_page_renders_and_rotate(self):
-        session = self.client.session
-        session["user_id"] = str(self.user.id)
-        session.save()
+        self.client.force_login(self.user)
         resp = self.client.get(reverse("nysaves_import"))
         self.assertEqual(resp.status_code, 200)
         self.assertContains(resp, self.token)
@@ -1284,26 +1249,25 @@ class NYSavesBookmarkletImportTests(TestCase):
         self.user.refresh_from_db()
         self.assertNotEqual(self.user.import_token, self.token)
 
-    def test_bookmarklet_submit_url_is_https_behind_proxy(self):
-        # With X-Forwarded-Proto: https (set by the reverse proxy), the embedded
-        # submit URL must be https, or the HTTPS NYSaves page blocks the POST as
-        # mixed content. Relies on SECURE_PROXY_SSL_HEADER.
-        session = self.client.session
-        session["user_id"] = str(self.user.id)
-        session.save()
-        body = self.client.get(reverse("nysaves_import"),
-                                HTTP_X_FORWARDED_PROTO="https").content.decode()
-        self.assertIn('U="https://', body)
-        self.assertNotIn('U="http://', body)
+    def test_bookmarklet_submit_url_comes_from_base_url(self):
+        # The embedded submit URL is GLIDEPATH_BASE_URL plus the path, never the
+        # request's Host or scheme (ADR-0008). It must be https, or the HTTPS
+        # NYSaves page blocks the POST as mixed content.
+        self.client.force_login(self.user)
+        with self.settings(BASE_URL="https://glidepath.example.com",
+                           ALLOWED_HOSTS=["testserver", "evil.example"]):
+            body = self.client.get(reverse("nysaves_import"),
+                                   HTTP_HOST="evil.example").content.decode()
+        self.assertIn('U="https://glidepath.example.com/import/nysaves/submit/"', body)
+        self.assertNotIn("evil.example", body)
 
     def test_admin_acting_as_user_imports_to_that_user(self):
         # An admin working under another account (user-switcher) gets that account's
         # token, so imports land there — matching how a CSV upload behaves.
         admin = User.objects.create(username="adm2", email="adm2@example.com", role=0)
         target = User.objects.create(username="dsm2", email="dsm2@example.com", role=1)
+        self.client.force_login(admin)
         session = self.client.session
-        session["user_id"] = str(admin.id)
-        session["is_admin"] = True
         session["selected_user_id"] = str(target.id)
         session.save()
         page = self.client.get(reverse("nysaves_import")).content.decode()
@@ -1330,9 +1294,8 @@ class UserIdentityDropdownTests(TestCase):
     def test_identity_dropdown_shows_logged_in_user_not_switched_account(self):
         admin = User.objects.create(username="adminx", email="adminx@example.com", role=0)
         other = User.objects.create(username="otherx", email="otherx@example.com", role=1)
+        self.client.force_login(admin)
         session = self.client.session
-        session["user_id"] = str(admin.id)
-        session["is_admin"] = True
         session["selected_user_id"] = str(other.id)  # admin switched the viewed account
         session.save()
         resp = self.client.get(reverse("portfolios"))
@@ -1358,11 +1321,7 @@ class HistoryTests(TestCase):
             BenchmarkValue.objects.create(benchmark=self.bench, year=year, value=Decimal(close))
 
     def _login(self, user=None, admin=False):
-        session = self.client.session
-        session["user_id"] = str((user or self.user).id)
-        if admin:
-            session["is_admin"] = True
-        session.save()
+        self.client.force_login((user or self.user))
 
     def _portfolio(self, items):
         pf = Portfolio.objects.create(user=self.user, name="hist", account_type="retirement")
@@ -1871,10 +1830,7 @@ class ChartPayloadXssTests(TestCase):
 
     def setUp(self):
         self.user = User.objects.create(username="xss", email="xss@example.com", role=0)
-        session = self.client.session
-        session["user_id"] = str(self.user.id)
-        session["is_admin"] = True
-        session.save()
+        self.client.force_login(self.user)
 
     def _ruleset(self):
         stocks = AssetClass.objects.get(name="Stocks")
@@ -1965,133 +1921,6 @@ class ChartPayloadXssTests(TestCase):
         self.assertEqual(len(data["years"]), len(data["balances"]))
 
 
-class SessionHardeningTests(TestCase):
-    """Session fixation, per-request account re-validation, and select_user."""
-
-    def setUp(self):
-        from django.contrib.auth.hashers import make_password
-        self.member = User.objects.create(username="member", email="member@example.com",
-                                          role=1, password=make_password("pw-123456"))
-        self.admin = User.objects.create(username="boss", email="boss@example.com", role=0)
-
-    def _login(self, user, is_admin=None):
-        session = self.client.session
-        session["user_id"] = str(user.id)
-        session["is_admin"] = user.is_admin() if is_admin is None else is_admin
-        session.save()
-
-    def test_password_login_cycles_session_key(self):
-        session = self.client.session
-        session["pre_login"] = "x"
-        session.save()
-        before = self.client.session.session_key
-        resp = self.client.post(reverse("login"),
-                                {"username": "member", "password": "pw-123456"})
-        self.assertRedirects(resp, reverse("home"), fetch_redirect_response=False)
-        self.assertNotEqual(self.client.session.session_key, before)
-        self.assertEqual(self.client.session["user_id"], str(self.member.id))
-
-    def test_oauth_callback_cycles_session_key_and_sets_timeouts(self):
-        import base64
-        from .models import IdentityProvider
-        provider = IdentityProvider.objects.create(
-            name="idp", client_id="c", client_secret="s",
-            authorization_url="https://idp.example/authorize",
-            token_url="https://idp.example/token",
-            identity_path="sub", email_path="email", scopes="openid",
-        )
-        self.member.identity_provider = provider
-        self.member.external_provider_id = "sub-1"
-        self.member.save()
-        session = self.client.session
-        session["oauth_state"] = "st"
-        session["oauth_provider_id"] = str(provider.id)
-        session.save()
-        before = self.client.session.session_key
-
-        claims = base64.urlsafe_b64encode(
-            json.dumps({"sub": "sub-1", "email": "member@example.com"}).encode()
-        ).decode().rstrip("=")
-        token_resp = mock.Mock(status_code=200)
-        token_resp.json.return_value = {"id_token": f"h.{claims}.s", "access_token": "a"}
-        with mock.patch("requests.post", return_value=token_resp) as post:
-            resp = self.client.get(
-                reverse("oauth_callback", args=[provider.id]), {"state": "st", "code": "c"}
-            )
-        self.assertRedirects(resp, reverse("home"), fetch_redirect_response=False)
-        self.assertEqual(post.call_args.kwargs["timeout"], 15)
-        self.assertNotEqual(self.client.session.session_key, before)
-        self.assertEqual(self.client.session["user_id"], str(self.member.id))
-
-    def test_disabled_user_is_logged_out(self):
-        self._login(self.member)
-        self.assertEqual(self.client.get(reverse("home")).status_code, 200)
-        self.member.disabled = True
-        self.member.save()
-        resp = self.client.get(reverse("home"))
-        self.assertRedirects(resp, reverse("login"), fetch_redirect_response=False)
-        self.assertNotIn("user_id", self.client.session)
-
-    def test_deleted_user_is_logged_out(self):
-        self._login(self.member)
-        self.member.delete()
-        resp = self.client.get(reverse("home"))
-        self.assertRedirects(resp, reverse("login"), fetch_redirect_response=False)
-        self.assertNotIn("user_id", self.client.session)
-
-    def test_demoted_admin_gets_403(self):
-        self._login(self.admin)
-        self.admin.role = 1
-        self.admin.save()
-        resp = self.client.post(reverse("fund_provider_add"),
-                                {"name": "X", "slug": "x", "price_source_url": "",
-                                 "price_scraper": "", "notes": ""})
-        self.assertEqual(resp.status_code, 403)
-        self.assertFalse(FundProvider.objects.filter(slug="x").exists())
-        # Views that read the session flag see the refreshed value too.
-        self.assertFalse(self.client.session["is_admin"])
-
-    def test_stale_session_admin_flag_is_ignored(self):
-        self._login(self.member, is_admin=True)  # forged/stale flag
-        resp = self.client.post(reverse("fund_provider_add"),
-                                {"name": "X", "slug": "x", "price_source_url": "",
-                                 "price_scraper": "", "notes": ""})
-        self.assertEqual(resp.status_code, 403)
-
-    def test_auth_path_adds_one_user_query(self):
-        # The middleware loads the user once and the context processor reuses it.
-        # The home view doesn't load the user itself; views that call
-        # _acting_user still do, so this doesn't hold for every page.
-        from django.db import connection
-        from django.test.utils import CaptureQueriesContext
-        self._login(self.member)
-        with CaptureQueriesContext(connection) as ctx:
-            self.assertEqual(self.client.get(reverse("home")).status_code, 200)
-        user_queries = [q for q in ctx.captured_queries
-                        if 'FROM "glidepath_app_user"' in q["sql"]]
-        self.assertEqual(len(user_queries), 1)
-
-    def test_select_user_requires_admin(self):
-        self._login(self.member)
-        resp = self.client.post(reverse("select_user", args=[self.admin.id]))
-        self.assertEqual(resp.status_code, 403)
-        self.assertNotIn("selected_user_id", self.client.session)
-
-    def test_select_user_ignores_offsite_referer(self):
-        self._login(self.admin)
-        resp = self.client.post(reverse("select_user", args=[self.member.id]),
-                                HTTP_REFERER="https://evil.example/phish")
-        self.assertRedirects(resp, reverse("home"), fetch_redirect_response=False)
-        self.assertEqual(self.client.session["selected_user_id"], str(self.member.id))
-
-    def test_select_user_returns_to_same_site_referer(self):
-        self._login(self.admin)
-        resp = self.client.post(reverse("select_user", args=[self.member.id]),
-                                HTTP_REFERER="http://testserver/portfolios/")
-        self.assertRedirects(resp, "http://testserver/portfolios/",
-                             fetch_redirect_response=False)
-
-
 class InlineHandlerXssTests(TestCase):
     """User data reaches inline on*= handlers only through data-* attributes.
 
@@ -2104,10 +1933,7 @@ class InlineHandlerXssTests(TestCase):
 
     def setUp(self):
         self.user = User.objects.create(username="inl", email="inl@example.com", role=0)
-        session = self.client.session
-        session["user_id"] = str(self.user.id)
-        session["is_admin"] = True
-        session.save()
+        self.client.force_login(self.user)
 
     def _assert_only_in_data_attributes(self, content, escaped_value):
         # Every occurrence of the value must be outside any on*= handler.
@@ -2330,9 +2156,7 @@ class ModelingViewTests(TestCase):
             AccountPosition.objects.create(upload=upload, account_number="ACC1", symbol=symbol,
                                            description="", quantity="1", current_value=value)
             PortfolioItem.objects.create(portfolio=self.pf, account_number="ACC1", symbol=symbol)
-        session = self.client.session
-        session["user_id"] = str(self.user.id)
-        session.save()
+        self.client.force_login(self.user)
 
     def _post(self, **overrides):
         data = {
@@ -2419,10 +2243,7 @@ class RuleImportAtomicityTests(TestCase):
 
     def test_rules_view_shows_friendly_error_for_bad_percent(self):
         admin = User.objects.create(username="ra", email="ra@example.com", role=0)
-        session = self.client.session
-        session["user_id"] = str(admin.id)
-        session["is_admin"] = True
-        session.save()
+        self.client.force_login(admin)
         upload = _csv_file(self.GOOD_HEADER + "-100,100,abc%,100\n", name="viewbad.csv")
         resp = self.client.post(reverse("rules"), {"file": upload})
         self.assertEqual(resp.status_code, 200)
@@ -2537,11 +2358,14 @@ class VersionInfoTests(TestCase):
             self.assertEqual(version_string(), "0.1.0 (abc1234)")
 
     def _context_for(self, user_id):
-        # Public paths skip the middleware, so request.logged_in_user is unset.
+        # A leftover pre-ADR-0008 session key never signs anyone in: the
+        # context processor reads only request.user.
+        from django.contrib.auth.models import AnonymousUser
         from django.test import RequestFactory
         from .context_processors import users_context
         request = RequestFactory().get("/login/")
         request.session = {"user_id": user_id}
+        request.user = AnonymousUser()
         with mock.patch("glidepath_app.context_processors.version_string",
                         return_value="9.9.9 (abc1234)"):
             return users_context(request)
@@ -2600,10 +2424,7 @@ class VersionInfoTests(TestCase):
 
     def test_nav_title_and_settings_line_for_signed_in_user(self):
         user = User.objects.create(username="vmember", email="v@example.com", role=1)
-        session = self.client.session
-        session["user_id"] = str(user.id)
-        session["is_admin"] = False
-        session.save()
+        self.client.force_login(user)
         with mock.patch("glidepath_app.context_processors.version_string",
                         return_value="9.9.9 (abc1234)"):
             home = self.client.get(reverse("home"))

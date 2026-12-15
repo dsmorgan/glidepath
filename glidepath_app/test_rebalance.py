@@ -328,9 +328,7 @@ class AllocationInvariantTests(TestCase):
 
 
 def _login(client, user):
-    session = client.session
-    session["user_id"] = str(user.id)
-    session.save()
+    client.force_login(user)
 
 
 def _json_script(content, element_id):

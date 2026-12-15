@@ -13,7 +13,7 @@ Usage:
 import getpass
 import sys
 from django.core.management.base import BaseCommand, CommandError
-from django.contrib.auth.hashers import make_password
+from django.contrib.auth import password_validation
 from django.core.validators import validate_email
 from django.core.exceptions import ValidationError
 from glidepath_app.models import User
@@ -81,8 +81,11 @@ class Command(BaseCommand):
         if password != password_confirm:
             raise CommandError('Passwords do not match')
 
-        # Hash the password
-        hashed_password = make_password(password)
+        existing = User.objects.filter(username=username).first()
+        try:
+            password_validation.validate_password(password, existing)
+        except ValidationError as exc:
+            raise CommandError(' '.join(exc.messages))
 
         try:
             if user_exists:
@@ -91,8 +94,10 @@ class Command(BaseCommand):
                 user.email = email
                 user.name = name
                 user.role = role
-                user.password = hashed_password
+                # A new password also signs the user out of every session.
+                user.set_password(password)
                 user.identity_provider = None  # Internal user
+                user.external_provider_id = ''
                 user.disabled = False  # Enabled
                 user.save()
 
@@ -104,15 +109,16 @@ class Command(BaseCommand):
                 self.stdout.write(f'  Status: Updated existing user')
             else:
                 # Create new user
-                user = User.objects.create(
+                user = User(
                     username=username,
                     email=email,
                     name=name,
                     role=role,
-                    password=hashed_password,
                     identity_provider=None,  # Internal user
                     disabled=False  # Enabled
                 )
+                user.set_password(password)
+                user.save()
 
                 self.stdout.write(
                     self.style.SUCCESS(

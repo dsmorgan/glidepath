@@ -55,12 +55,12 @@ def funds():
 
 
 def login(client, user, admin=False, act_as=None):
-    session = client.session
-    session["user_id"] = str(user.id)
-    session["is_admin"] = admin
+    """Sign in; the role comes from user.role (admin is kept for call sites)."""
+    client.force_login(user)
     if act_as is not None:
+        session = client.session
         session["selected_user_id"] = str(act_as.id)
-    session.save()
+        session.save()
 
 
 class MembershipAnalysisTests(TestCase):

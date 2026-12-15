@@ -1,8 +1,9 @@
 from decimal import Decimal
 import uuid
+from django.conf import settings
+from django.contrib.auth.base_user import AbstractBaseUser, BaseUserManager
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
-from django.contrib.auth.hashers import make_password
 from django.utils import timezone
 
 from .fields import EncryptedTextField
@@ -242,7 +243,12 @@ class VirtualFundComposition(models.Model):
 
 
 class IdentityProvider(models.Model):
-    """Stores OAuth2/OIDC identity provider configurations."""
+    """An OpenID Connect provider users can sign in with (ADR-0008).
+
+    Authlib reads the provider's endpoints and signing keys from the discovery
+    document under ``issuer``. Users are matched on provider plus the ID
+    token's ``sub`` claim only.
+    """
 
     PROVIDER_TYPE_CHOICES = [
         (0, "OAuth2/OIDC"),
@@ -251,14 +257,15 @@ class IdentityProvider(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     name = models.CharField(max_length=100, unique=True)
     type = models.IntegerField(choices=PROVIDER_TYPE_CHOICES, default=0)
-    redirect_url = models.URLField(blank=True)
+    issuer = models.URLField(
+        blank=True,
+        help_text="OIDC issuer URL; its /.well-known/openid-configuration document "
+                  "names the endpoints and signing keys",
+    )
     auto_provision_users = models.BooleanField(default=False)
     disabled = models.BooleanField(default=False, help_text="Prevents new logins from this provider")
     client_id = models.CharField(max_length=500)
     client_secret = EncryptedTextField()
-    authorization_url = models.URLField()
-    token_url = models.URLField()
-    identity_path = models.CharField(max_length=200, help_text="JSON path to user identity in provider response")
     email_path = models.CharField(max_length=200, help_text="JSON path to email in provider response")
     name_path = models.CharField(max_length=200, blank=True, help_text="JSON path to name in provider response")
     scopes = models.CharField(max_length=500, help_text="Space-separated OAuth scopes")
@@ -272,12 +279,34 @@ class IdentityProvider(models.Model):
         return self.name
 
 
-class User(models.Model):
-    """Stores user account information and authentication details."""
+class UserManager(BaseUserManager):
+    """Creates users for Django's auth tools (createsuperuser, tests)."""
 
+    def create_user(self, username, email, password=None, **extra_fields):
+        user = self.model(username=username, email=self.normalize_email(email), **extra_fields)
+        # None leaves an unusable password: the user can't sign in locally.
+        user.set_password(password)
+        user.save(using=self._db)
+        return user
+
+    def create_superuser(self, username, email, password=None, **extra_fields):
+        extra_fields.setdefault("role", User.ROLE_ADMIN)
+        return self.create_user(username, email, password, **extra_fields)
+
+
+class User(AbstractBaseUser):
+    """A Glidepath account, and Django's user model (AUTH_USER_MODEL, ADR-0008).
+
+    Keeps its own table, UUID key, ``role`` (ADR-0007), and ``disabled`` flag;
+    ``is_active`` is ``not disabled``. A local password is optional: users
+    who only sign in through an identity provider have an unusable one.
+    """
+
+    ROLE_ADMIN = 0
+    ROLE_USER = 1
     ROLE_CHOICES = [
-        (0, "Administrator"),
-        (1, "User"),
+        (ROLE_ADMIN, "Administrator"),
+        (ROLE_USER, "User"),
     ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -294,6 +323,8 @@ class User(models.Model):
     )
     role = models.IntegerField(choices=ROLE_CHOICES, default=1)
     disabled = models.BooleanField(default=False)
+    # Overrides AbstractBaseUser.password to keep the existing column. Django
+    # password hash; unusable ("!...") for users without a local password.
     password = models.CharField(max_length=255, blank=True, help_text="Only used for internal users")
     import_token = models.CharField(
         max_length=64, blank=True, default="", db_index=True,
@@ -318,12 +349,24 @@ class User(models.Model):
             ),
         ]
 
+    objects = UserManager()
+
+    USERNAME_FIELD = "username"
+    EMAIL_FIELD = "email"
+    REQUIRED_FIELDS = ["email"]
+
     def __str__(self) -> str:
         return self.username
 
+    @property
+    def is_active(self) -> bool:
+        """Django's auth backends refuse inactive users, and
+        AuthenticationMiddleware signs them out on their next request."""
+        return not self.disabled
+
     def is_admin(self) -> bool:
         """Check if user is an administrator."""
-        return self.role == 0
+        return self.role == self.ROLE_ADMIN
 
     def is_internal_user(self) -> bool:
         """Check if user is an internal (non-identity provider) user."""
@@ -343,6 +386,32 @@ class User(models.Model):
         return self.import_token
 
 
+
+class StepUpFailure(models.Model):
+    """Wrong current passwords entered in one signed-in session (step-up,
+    password change). auth.password_matches reserves an attempt here with an
+    atomic increment before it checks the password, so parallel requests
+    can't get past SESSION_PASSWORD_FAILURE_LIMIT. The row lives exactly as
+    long as its session: deleting the session (logout, a password change
+    cycling the key, clearsessions) deletes it, and nothing purges it by age,
+    so a stolen long-lived session never gets fresh guesses."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='+')
+    session = models.OneToOneField('sessions.Session', on_delete=models.CASCADE, related_name='+')
+    attempts = models.PositiveIntegerField(default=0)
+    last_attempt = models.DateTimeField(default=timezone.now, db_index=True)
+
+
+class SignInDeviceFailure(models.Model):
+    """A failed local sign-in that carried a valid device cookie
+    (auth.DEVICE_COOKIE). throttle.py stops exempting a cookie from the
+    username-wide lock after DEVICE_FAILURE_LIMIT of these in the window,
+    and prunes older rows."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='+')
+    nonce = models.CharField(max_length=64, db_index=True)
+    attempt_time = models.DateTimeField(default=timezone.now, db_index=True)
+
 class AccountUpload(models.Model):
     """Stores metadata about uploaded account position CSV files."""
 
@@ -354,7 +423,7 @@ class AccountUpload(models.Model):
     ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="account_uploads")
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="account_uploads")
     upload_datetime = models.DateTimeField(auto_now_add=True)
     file_datetime = models.CharField(max_length=200, help_text="Raw date/time string from CSV file")
     as_of = models.DateTimeField(
@@ -481,7 +550,7 @@ class Account(models.Model):
     ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="accounts")
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="accounts")
     account_number = models.CharField(max_length=50)
     name = models.CharField(max_length=200, blank=True,
                             help_text="Account name from the newest snapshot.")
@@ -518,7 +587,7 @@ class Portfolio(models.Model):
     """Stores portfolio configurations for grouping account positions."""
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="portfolios")
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="portfolios")
     name = models.CharField(max_length=200)
     ruleset = models.ForeignKey(
         RuleSet, on_delete=models.SET_NULL, null=True, blank=True, related_name="portfolios"
@@ -716,7 +785,7 @@ class HistoricalValue(models.Model):
     """
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="historical_values")
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="historical_values")
     year = models.IntegerField(help_text="Value as of Dec 31 of this year.")
     account_number = models.CharField(max_length=50, blank=True, default="")
     symbol = models.CharField(max_length=50, blank=True, default="")
@@ -761,7 +830,7 @@ class HistoricalCashFlow(models.Model):
     """
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="historical_cash_flows")
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="historical_cash_flows")
     year = models.IntegerField()
     flow_type = models.CharField(max_length=20, choices=FLOW_TYPE_CHOICES)
     account_number = models.CharField(max_length=50, blank=True, default="")
@@ -824,7 +893,7 @@ class AssumptionUpload(models.Model):
     ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    user = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name="assumption_uploads")
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="assumption_uploads")
     upload_datetime = models.DateTimeField(auto_now_add=True)
     file_datetime = models.CharField(max_length=200, unique=True, help_text="Date/time string from file (e.g., 'November 2025, data as of 30 September 2025')")
     upload_type = models.CharField(max_length=50, choices=UPLOAD_TYPE_CHOICES)

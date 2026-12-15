@@ -175,13 +175,13 @@
 </div>
 {% endif %}
 
-<!-- Password Change Section (Non-Admin Users) -->
-{% if not is_admin %}
+<!-- Password Change Section (users with a local password) -->
+{% if password_form %}
 <div class="bg-white shadow rounded-lg p-6 mb-6">
     <h1 class="text-3xl font-bold text-gray-900 mb-6">Change Password</h1>
 
     <p class="text-gray-700 mb-6">
-        Update your password to ensure your account remains secure. Your password must be at least 8 characters long.
+        Enter your current password and a new one of at least 8 characters. Changing it signs you out everywhere else.
     </p>
 
     {% if password_success_message %}
@@ -190,9 +190,14 @@
     </div>
     {% endif %}
 
-    {% if password_error_message %}
+    {% if password_form.errors %}
     <div class="bg-red-50 border-l-4 border-red-400 p-4 mb-6">
-        <p class="text-red-700">{{ password_error_message }}</p>
+        {% for field in password_form %}{% for error in field.errors %}
+        <p class="text-red-700">{{ error }}</p>
+        {% endfor %}{% endfor %}
+        {% for error in password_form.non_field_errors %}
+        <p class="text-red-700">{{ error }}</p>
+        {% endfor %}
     </div>
     {% endif %}
 
@@ -201,15 +206,31 @@
         <input type="hidden" name="password_change_submit" value="1">
 
         <div>
-            <label for="new_password" class="block text-sm font-medium text-gray-700 mb-1">
+            <label for="old_password" class="block text-sm font-medium text-gray-700 mb-1">
+                Current Password
+            </label>
+            <input
+                type="password"
+                id="old_password"
+                name="old_password"
+                required
+                autocomplete="current-password"
+                class="w-full border border-gray-300 rounded-md p-2"
+                placeholder="Enter your current password"
+            />
+        </div>
+
+        <div>
+            <label for="new_password1" class="block text-sm font-medium text-gray-700 mb-1">
                 New Password
             </label>
             <input
                 type="password"
-                id="new_password"
-                name="new_password"
+                id="new_password1"
+                name="new_password1"
                 required
                 minlength="8"
+                autocomplete="new-password"
                 class="w-full border border-gray-300 rounded-md p-2"
                 placeholder="Enter new password"
             />
@@ -217,15 +238,16 @@
         </div>
 
         <div>
-            <label for="confirm_password" class="block text-sm font-medium text-gray-700 mb-1">
-                Confirm Password
+            <label for="new_password2" class="block text-sm font-medium text-gray-700 mb-1">
+                Confirm New Password
             </label>
             <input
                 type="password"
-                id="confirm_password"
-                name="confirm_password"
+                id="new_password2"
+                name="new_password2"
                 required
                 minlength="8"
+                autocomplete="new-password"
                 class="w-full border border-gray-300 rounded-md p-2"
                 placeholder="Re-enter new password"
             />
@@ -237,6 +259,70 @@
             </button>
         </div>
     </form>
+</div>
+{% endif %}
+
+<!-- Identity Provider Link Section -->
+{% if link_providers or link_message or logged_in_user.identity_provider %}
+<div class="bg-white shadow rounded-lg p-6 mb-6">
+    <h1 class="text-3xl font-bold text-gray-900 mb-6">Sign-in Providers</h1>
+
+    {% if link_message %}
+    <div class="bg-gray-50 border-l-4 border-gray-400 p-4 mb-6">
+        <p class="text-gray-700">{{ link_message }}</p>
+    </div>
+    {% endif %}
+
+    <p class="text-gray-700 mb-4">
+        {% if logged_in_user.identity_provider %}
+        Linked provider: <strong>{{ logged_in_user.identity_provider.name }}</strong>. You can sign in with it.
+        {% else %}
+        Your account isn't linked to an identity provider.
+        {% endif %}
+        Linking a provider lets you sign in with it and replaces any existing link.
+    </p>
+
+    <form method="post" class="space-y-4">
+        {% csrf_token %}
+        {% if has_password %}
+        <div>
+            <label for="link_current_password" class="block text-sm font-medium text-gray-700 mb-1">
+                Current Password
+            </label>
+            <input
+                type="password"
+                id="link_current_password"
+                name="current_password"
+                required
+                autocomplete="current-password"
+                class="w-full border border-gray-300 rounded-md p-2"
+                placeholder="Confirm it's you before changing a link"
+            />
+        </div>
+        {% else %}
+        <p class="text-sm text-gray-500">
+            To change a link, sign in again first if you signed in more than 10 minutes ago.
+        </p>
+        {% endif %}
+
+        <div>
+            {% for provider in link_providers %}
+            <button type="submit" formaction="{% url 'oidc_link' provider.id %}" class="px-6 py-2 mr-2 bg-indigo-600 text-white rounded-md hover:bg-indigo-700">
+                Link {{ provider.name }}
+            </button>
+            {% endfor %}
+            {% if logged_in_user.identity_provider and has_password %}
+            <button type="submit" formaction="{% url 'oidc_unlink' %}" class="px-6 py-2 bg-red-600 text-white rounded-md hover:bg-red-700">
+                Unlink {{ logged_in_user.identity_provider.name }}
+            </button>
+            {% endif %}
+        </div>
+    </form>
+    {% if logged_in_user.identity_provider and not has_password %}
+    <p class="mt-4 text-sm text-gray-500">
+        You sign in only with {{ logged_in_user.identity_provider.name }}, so you can't unlink it. Ask an administrator to set a password first.
+    </p>
+    {% endif %}
 </div>
 {% endif %}
 

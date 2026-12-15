@@ -72,9 +72,7 @@ def etrade_csv(account="Rollover IRA -0001", generated="Generated at Nov 12 2025
 
 
 def _login(client, user):
-    session = client.session
-    session["user_id"] = str(user.id)
-    session.save()
+    client.force_login(user)
 
 
 class ParseFileDatetimeTests(TestCase):
