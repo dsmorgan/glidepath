@@ -349,7 +349,16 @@ class User(AbstractBaseUser):
         return self.username
 
     def save(self, *args, **kwargs):
+        # set_password() leaves the raw password in _password until the save
+        # (which clears it), so this is true exactly when a password was set:
+        # Settings, the admin user form, manage_user, `manage.py
+        # changepassword`. A hash upgrade at sign-in clears _password before
+        # saving, so it doesn't count.
+        password_changed = self._password is not None
         super().save(*args, **kwargs)
+        if password_changed:
+            from .import_tokens import revoke_for_password_change
+            revoke_for_password_change(self)
         # An admin's import tokens for other users (created while acting as
         # them) end when the admin is demoted or disabled (#104).
         # import_tokens.authenticate also refuses them, which covers

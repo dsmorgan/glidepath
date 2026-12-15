@@ -16,7 +16,6 @@ from django.core.management.base import BaseCommand, CommandError
 from django.contrib.auth import password_validation
 from django.core.validators import validate_email
 from django.core.exceptions import ValidationError
-from glidepath_app import import_tokens
 from glidepath_app.models import User
 
 
@@ -101,8 +100,6 @@ class Command(BaseCommand):
                 user.external_provider_id = ''
                 user.disabled = False  # Enabled
                 user.save()
-                # ...and ends the user's bookmarklet import tokens (#104).
-                import_tokens.revoke_for_password_change(user, changed_by=None)
 
                 self.stdout.write(
                     self.style.SUCCESS(

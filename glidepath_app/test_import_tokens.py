@@ -13,6 +13,7 @@ from unittest import mock
 
 from django.conf import settings
 from django.contrib.auth import SESSION_KEY
+from django.contrib.auth.hashers import PBKDF2PasswordHasher
 from django.contrib.sessions.models import Session
 from django.core.exceptions import ImproperlyConfigured
 from django.core.management import call_command
@@ -460,6 +461,31 @@ class PasswordChangeRevokesTests(TestCase):
             call_command("manage_user", "--username", self.admin.username, "--email",
                          self.admin.email, "--role", "admin", stdout=io.StringIO())
         self.assertStatuses(401, 401)
+
+    def test_django_changepassword_command(self):
+        with mock.patch("getpass.getpass", return_value=self.NEW_PASSWORD):
+            call_command("changepassword", self.admin.username, stdout=io.StringIO())
+        self.admin.refresh_from_db()
+        self.assertTrue(self.admin.check_password(self.NEW_PASSWORD))
+        self.assertStatuses(401, 401)
+
+    def test_hash_upgrade_at_sign_in_revokes_nothing(self):
+        # A hash with fewer PBKDF2 iterations than the current default gets
+        # re-hashed when the password is checked; that isn't a change.
+        hasher = PBKDF2PasswordHasher()
+        old_hash = hasher.encode(PASSWORD, hasher.salt(), iterations=1000)
+        User.objects.filter(pk=self.admin.pk).update(password=old_hash)
+        resp = Client().post(reverse("login"), {"username": self.admin.username,
+                                                "password": PASSWORD})
+        self.assertEqual(resp.status_code, 302)
+        self.admin.refresh_from_db()
+        self.assertNotEqual(self.admin.password, old_hash)  # upgraded
+        self.assertStatuses(200, 200)
+
+    def test_other_saves_revoke_nothing(self):
+        self.admin.name = "Renamed"
+        self.admin.save()
+        self.assertStatuses(200, 200)
 
     def test_page_says_a_password_change_revokes_the_token(self):
         self.client.force_login(self.admin)

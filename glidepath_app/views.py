@@ -259,7 +259,6 @@ def settings_view(request):
             if password_form.is_valid():
                 user = password_form.save()
                 update_session_auth_hash(request, user)
-                import_tokens.revoke_for_password_change(user, changed_by=request.user)
                 password_success_message = "Password changed. Your other sessions are signed out."
                 password_form = ThrottledPasswordChangeForm(request)
                 # The new hash revoked every device cookie; reissue this one.
@@ -1938,8 +1937,6 @@ def user_detail(request, user_id=None):
         form = UserForm(request.POST, instance=user)
         if form.is_valid():
             saved = form.save()
-            if form.cleaned_data.get('password'):
-                import_tokens.revoke_for_password_change(saved, changed_by=request.user)
             # A new password ends the user's sessions; keep the admin's own.
             if saved.pk == request.user.pk and form.cleaned_data.get('password'):
                 update_session_auth_hash(request, saved)

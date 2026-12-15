@@ -12,7 +12,7 @@ another user also needs that admin to still exist, be active, and be an
 admin.
 
 A password change or reset revokes the user's tokens and the ones they
-created for others (revoke_for_password_change).
+created for others (revoke_for_password_change, called from User.save()).
 
 Logs carry token and user ids and a fixed reason, never token text.
 Rejections anyone can cause (unknown or malformed tokens) log at DEBUG.
@@ -74,20 +74,18 @@ def revoke(user, revoked_by):
     return count
 
 
-def revoke_for_password_change(user, changed_by):
-    """A password change or admin reset ends the user's own token and any
-    token the user created for someone else while acting as them (#104).
+def revoke_for_password_change(user):
+    """A password change or reset ends the user's own token and any token
+    the user created for someone else while acting as them (#104).
 
-    Called from every place a password is changed on purpose: Settings, the
-    admin user form, and manage_user. Not hooked into set_password(), which
-    also runs when Django upgrades a hash at sign-in.
+    User.save() calls it after every save that follows set_password(), but
+    not after a hash upgrade at sign-in.
     """
     count = ImportToken.objects.filter(
         Q(user=user) | Q(created_by=user), revoked_at__isnull=True,
     ).update(revoked_at=timezone.now())
     if count:
-        logger.info('Import tokens revoked for password change of user %s by user %s (%d)',
-                    user.pk, getattr(changed_by, 'pk', None), count)
+        logger.info('Import tokens revoked for password change of user %s (%d)', user.pk, count)
     return count
 
 

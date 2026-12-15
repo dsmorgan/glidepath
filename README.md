@@ -839,7 +839,8 @@ and do nothing else:
   account. That token stops working if the admin is demoted, disabled, or
   deleted.
 - Changing your password revokes your token, and so does an admin resetting
-  it (in the user form or with `manage_user`). For an admin, it also revokes
+  it (in the user form, with `manage_user`, or with `manage.py
+  changepassword`). For an admin, it also revokes
   the tokens they created for other users.
 - A disabled user's token stops working. Logs record token and user ids,
   never the token.
