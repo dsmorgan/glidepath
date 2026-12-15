@@ -229,6 +229,7 @@ def settings_view(request):
     session_form = SessionSettingsForm(instance=session_settings)
     # Only users with a local password can change it; it needs the current one.
     password_form = ThrottledPasswordChangeForm(request) if request.user.has_usable_password() else None
+    reissue_device_cookie = False
 
     if request.method == "POST":
         # Handle API Settings form
@@ -257,6 +258,10 @@ def settings_view(request):
                 update_session_auth_hash(request, user)
                 password_success_message = "Password changed. Your other sessions are signed out."
                 password_form = ThrottledPasswordChangeForm(request)
+                # The new hash revoked every device cookie; reissue this one.
+                reissue_device_cookie = True
+            elif not request.user.is_authenticated:
+                return redirect('login')  # too many wrong current passwords
 
     # Warn admins while secrets sit under the public development key.
     encryption_warning = None
@@ -294,7 +299,10 @@ def settings_view(request):
         "encryption_recovery_command": RECOVERY_COMMAND,
     }
 
-    return render(request, "glidepath_app/settings.html", context)
+    response = render(request, "glidepath_app/settings.html", context)
+    if reissue_device_cookie:
+        set_device_cookie(response, request.user)
+    return response
 
 
 def rules_view(request):
@@ -1712,8 +1720,11 @@ def oidc_link(request, provider_id):
     if provider is None:
         request.session['oidc_link_message'] = 'Linking failed. Try again or ask an administrator.'
         return redirect('settings')
+    user_id = request.user.pk
     if not step_up_ok(request, request.POST.get('current_password', '')):
-        logger.warning('OIDC link: user %s, provider %s: step-up failed', request.user.pk, provider.pk)
+        logger.warning('OIDC link: user %s, provider %s: step-up failed', user_id, provider.pk)
+        if not request.user.is_authenticated:
+            return redirect('login')  # too many wrong current passwords
         request.session['oidc_link_message'] = STEP_UP_FAILED_MESSAGE
         return redirect('settings')
     try:
@@ -1746,6 +1757,8 @@ def oidc_unlink(request):
         return redirect('settings')
     if not step_up_ok(request, request.POST.get('current_password', '')):
         logger.warning('OIDC unlink: user %s: step-up failed', user.pk)
+        if not request.user.is_authenticated:
+            return redirect('login')  # too many wrong current passwords
         request.session['oidc_link_message'] = STEP_UP_FAILED_MESSAGE
         return redirect('settings')
     provider_id = user.identity_provider_id
@@ -1754,7 +1767,8 @@ def oidc_unlink(request):
     user.save(update_fields=['identity_provider', 'external_provider_id', 'updated_at'])
     logger.info('OIDC unlink: user %s removed provider %s', user.pk, provider_id)
     request.session['oidc_link_message'] = 'Removed. You no longer sign in with that provider.'
-    return redirect('settings')
+    # The link change revoked every device cookie; reissue this one.
+    return set_device_cookie(redirect('settings'), user)
 
 
 @login_not_required
@@ -1788,7 +1802,8 @@ def oauth_callback(request, provider_id):
         request.session['oidc_link_message'] = (
             f'Linked {provider.name} to your account. If you didn\'t do this, remove the link '
             'below and change your password.')
-        return redirect('settings')
+        # The link change revoked every device cookie; reissue this one.
+        return set_device_cookie(redirect('settings'), request.user)
 
     try:
         user = oidc.sign_in_user(provider, oidc.verified_claims(request, provider))

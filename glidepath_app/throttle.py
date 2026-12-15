@@ -8,8 +8,10 @@ username across every address: AXES_USERNAME_FAILURE_LIMIT failures within
 AXES_USERNAME_WINDOW.
 
 The username lock never applies to (see is_exempt):
-- a session already signed in as that user (step-up, password change);
-- a login that carries a valid device cookie for that user (auth.py).
+- a session already signed in as that user (step-up, password change),
+  which auth.password_matches signs out after a few wrong passwords;
+- a login that carries a valid device cookie for that user (auth.py),
+  until that cookie has DEVICE_FAILURE_LIMIT failures in the window.
 Both still hit the per-(username, IP) lock.
 
 The username lock is time-bounded. Only failures made while the username
@@ -28,7 +30,8 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.utils import timezone
 
-from .auth import device_user_id
+from .auth import device_for
+from .models import SignInDeviceFailure
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +49,16 @@ def username_failures(username):
         username=username, locked_out=False, attempt_time__gte=_window_start()).count()
 
 
+# Failed sign-ins one device cookie may carry within the window before it
+# stops exempting its holder from the username-wide lock.
+DEVICE_FAILURE_LIMIT = 10
+
+
+def device_failures(nonce):
+    return SignInDeviceFailure.objects.filter(
+        nonce=nonce, attempt_time__gte=_window_start()).count()
+
+
 def username_locked(username):
     return username_failures(username) >= settings.AXES_USERNAME_FAILURE_LIMIT
 
@@ -58,9 +71,8 @@ def is_exempt(request, username):
     user = getattr(request, 'user', None)
     if user is not None and user.is_authenticated and user.get_username() == username:
         return True
-    device_user = device_user_id(request)
-    return bool(device_user) and get_user_model().objects.filter(
-        pk=device_user, username=username).exists()
+    device = device_for(request, username)
+    return device is not None and device_failures(device[1]) < DEVICE_FAILURE_LIMIT
 
 
 class ThrottleHandler(AxesDatabaseHandler):
@@ -79,6 +91,10 @@ class ThrottleHandler(AxesDatabaseHandler):
             return
         username = get_client_username(request, credentials)
         AccessFailureLog.objects.filter(attempt_time__lt=_window_start()).delete()
+        SignInDeviceFailure.objects.filter(attempt_time__lt=_window_start()).delete()
+        device = device_for(request, username)
+        if device is not None:
+            SignInDeviceFailure.objects.create(user=device[0], nonce=device[1])
         if (not getattr(request, 'axes_locked_out', False) and username_locked(username)
                 and not is_exempt(request, username)):
             user_id = get_user_model().objects.filter(username=username).values_list(
@@ -93,4 +109,5 @@ class ThrottleHandler(AxesDatabaseHandler):
             ip_address=ip_address, username=username, ip_or_username=ip_or_username)
         if username:
             AccessFailureLog.objects.filter(username=username).delete()
+            SignInDeviceFailure.objects.filter(user__username=username).delete()
         return count

@@ -2,12 +2,14 @@
 
 import ipaddress
 import logging
+import secrets
 import time
 
 from django.conf import settings
 from django.core import signing
-from django.core.exceptions import ImproperlyConfigured
+from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.shortcuts import render
+from django.utils.crypto import constant_time_compare, salted_hmac
 
 logger = logging.getLogger(__name__)
 
@@ -54,20 +56,38 @@ def _throttle_address(address):
 
 
 # Device cookie (OWASP "device cookie" pattern): set on every successful
-# sign-in, signed and bound to the user id. A login attempt that carries a
-# valid one for the same user skips the username-wide lock
-# (throttle.ThrottleHandler) but not the per-(username, IP) lock, so an
-# attacker spraying guesses from many addresses can't lock a user out of the
-# browsers they already use.
+# sign-in. A login attempt that carries a valid one for the same user skips
+# the username-wide lock (throttle.ThrottleHandler) but not the
+# per-(username, IP) lock, so an attacker spraying guesses from many addresses
+# can't lock a user out of the browsers they already use.
+#
+# The signed value holds the user id, a random per-device nonce, and an HMAC
+# binding both to the user's session auth hash (which changes with the
+# password) and provider link. A password change, an admin reset, or a link
+# change therefore revokes every device cookie for that user. throttle.py
+# also stops honoring one nonce after DEVICE_FAILURE_LIMIT failures.
+# Logout keeps the cookie: it only marks a browser the user has signed in
+# from and grants nothing without the password.
 DEVICE_COOKIE = 'glidepath_device'
 DEVICE_COOKIE_SALT = 'glidepath.auth.device'
-DEVICE_COOKIE_MAX_AGE = 365 * 24 * 60 * 60
+DEVICE_COOKIE_MAX_AGE = 90 * 24 * 60 * 60
+
+
+def _device_binding(user, nonce):
+    return salted_hmac(
+        'glidepath.auth.device-binding',
+        f'{nonce}:{user.get_session_auth_hash()}:{user.identity_provider_id or ""}:'
+        f'{user.external_provider_id}',
+    ).hexdigest()
 
 
 def set_device_cookie(response, user):
+    """Issue a fresh device cookie (new nonce) for ``user``."""
+    nonce = secrets.token_urlsafe(16)
     response.set_cookie(
         DEVICE_COOKIE,
-        signing.dumps({'u': str(user.pk)}, salt=DEVICE_COOKIE_SALT),
+        signing.dumps({'u': str(user.pk), 'n': nonce, 'h': _device_binding(user, nonce)},
+                      salt=DEVICE_COOKIE_SALT),
         max_age=DEVICE_COOKIE_MAX_AGE,
         httponly=True,
         secure=settings.SESSION_COOKIE_SECURE,
@@ -76,17 +96,29 @@ def set_device_cookie(response, user):
     return response
 
 
-def device_user_id(request):
-    """The user id in the request's device cookie, if it is valid."""
+def device_for(request, username):
+    """``(user, nonce)`` if the request carries a valid device cookie for the
+    user named ``username``; otherwise ``None``."""
+    from .models import User
     value = request.COOKIES.get(DEVICE_COOKIE)
-    if not value:
+    if not value or not username:
         return None
     try:
         data = signing.loads(value, salt=DEVICE_COOKIE_SALT, max_age=DEVICE_COOKIE_MAX_AGE)
     except signing.BadSignature:
         return None
-    user_id = data.get('u') if isinstance(data, dict) else None
-    return user_id if isinstance(user_id, str) else None
+    if not isinstance(data, dict):
+        return None
+    user_id, nonce, binding = data.get('u'), data.get('n'), data.get('h')
+    if not all(isinstance(v, str) and v for v in (user_id, nonce, binding)):
+        return None
+    try:
+        user = User.objects.get(pk=user_id, username=username)
+    except (User.DoesNotExist, ValueError, ValidationError):
+        return None
+    if not constant_time_compare(binding, _device_binding(user, nonce)):
+        return None
+    return user, nonce
 
 
 def client_str(username, ip_address, user_agent, path_info, request):
@@ -133,18 +165,36 @@ STEP_UP_SECONDS = 10 * 60
 SIGNED_IN_AT_KEY = 'signed_in_at'
 
 
+# Wrong current passwords one signed-in session may enter (step-up, password
+# change) before it is signed out. The per-(username, IP) lock applies too;
+# the username-wide lock doesn't (throttle.is_exempt).
+SESSION_PASSWORD_FAILURE_LIMIT = 5
+SESSION_PASSWORD_FAILURES_KEY = 'reauth_failures'
+
+
 def password_matches(request, user, password):
-    """True if ``password`` is ``user``'s password.
+    """True if ``password`` is ``user``'s password, for a session already
+    signed in as ``user`` (step-up, password change).
 
     Checked through authenticate(), not check_password(), so django-axes
-    counts wrong guesses and its lockouts apply here too (step-up, password
-    change).
+    counts wrong guesses and its lockouts apply. After
+    SESSION_PASSWORD_FAILURE_LIMIT wrong passwords the session is signed out
+    (request.user becomes anonymous; callers redirect to the login page).
     """
-    from django.contrib.auth import authenticate
-    if not password:
-        return False
-    checked = authenticate(request, username=user.get_username(), password=password)
-    return checked is not None and checked.pk == user.pk
+    from django.contrib.auth import authenticate, logout
+    checked = None
+    if password:
+        checked = authenticate(request, username=user.get_username(), password=password)
+    if checked is not None and checked.pk == user.pk:
+        request.session.pop(SESSION_PASSWORD_FAILURES_KEY, None)
+        return True
+    failures = request.session.get(SESSION_PASSWORD_FAILURES_KEY, 0) + 1
+    request.session[SESSION_PASSWORD_FAILURES_KEY] = failures
+    if failures >= SESSION_PASSWORD_FAILURE_LIMIT:
+        logger.warning('Signed out user %s after %d wrong current passwords in one session',
+                       user.pk, failures)
+        logout(request)
+    return False
 
 
 def mark_signed_in(request):

@@ -13,11 +13,17 @@ schema of those five tables does not change.
   Authlib reads the endpoints and signing keys from the issuer's discovery
   document, and users are matched on the ID token's sub claim. Existing
   providers stay disabled for sign-in until an admin enters the issuer.
+- Creates SignInDeviceFailure (login throttling, glidepath_app/throttle.py).
 - Deletes every session. Old sessions lack Django's auth keys, so nobody is
   signed in by them anyway; deleting them also drops the usernames and email
   addresses the old login code cached there.
 """
 
+import uuid
+
+import django.db.models.deletion
+import django.utils.timezone
+from django.conf import settings
 from django.contrib.auth.hashers import make_password
 from django.db import migrations, models
 
@@ -94,6 +100,15 @@ class Migration(migrations.Migration):
         migrations.RemoveField(
             model_name='identityprovider',
             name='token_url',
+        ),
+        migrations.CreateModel(
+            name='SignInDeviceFailure',
+            fields=[
+                ('id', models.UUIDField(default=uuid.uuid4, editable=False, primary_key=True, serialize=False)),
+                ('nonce', models.CharField(db_index=True, max_length=64)),
+                ('attempt_time', models.DateTimeField(db_index=True, default=django.utils.timezone.now)),
+                ('user', models.ForeignKey(on_delete=django.db.models.deletion.CASCADE, related_name='+', to=settings.AUTH_USER_MODEL)),
+            ],
         ),
         migrations.RunPython(delete_sessions, migrations.RunPython.noop),
     ]

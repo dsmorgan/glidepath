@@ -168,14 +168,21 @@ header; development without it falls back to the request's host.
 
 Login throttling counts failed sign-ins per username and client IP; an IPv6
 client counts as its /64. Wrong current passwords on the Settings page (link,
-unlink, password change) count too. Separately, 50 failures for one username
-from any mix of addresses within an hour lock that username until the oldest
-of them is an hour old; guesses made while it's locked don't extend the lock.
-That lock doesn't apply to a browser the user signed in from before (it holds
-a signed, HttpOnly `glidepath_device` cookie for a year) or to a session
-that's already signed in. A new browser can still be locked out for the hour,
-and someone who keeps guessing can keep renewing that, so keep a linked
-identity provider or shell access to run the reset command. Behind a
+unlink, password change) count too, and five of them in one session sign that
+session out. Separately, 50 failures for one username from any mix of
+addresses within an hour lock that username until the oldest of them is an
+hour old; guesses made while it's locked don't extend the lock.
+
+That username-wide lock doesn't apply to a session that's already signed in,
+or to a browser the user signed in from before. Each successful sign-in gives
+the browser a `glidepath_device` cookie (signed, HttpOnly, 90 days) tied to
+the user's password and provider link, so changing the password, an admin
+reset, or linking or unlinking a provider voids every such cookie (the
+browser that made the change gets a new one). A cookie that carries 10 failed
+sign-ins within the hour stops counting. Signing out keeps the cookie: it
+grants nothing without the password. A new browser can still be locked out
+for the hour, and someone who keeps guessing can keep renewing that, so keep
+a linked identity provider or shell access to run the reset command. Behind a
 proxy, every request arrives from the proxy's address, so set
 `GLIDEPATH_TRUSTED_PROXY_COUNT` to the number of proxies that append to
 `X-Forwarded-For` (`1` for a single HTTPS proxy). Left at `0`, a lockout

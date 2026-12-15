@@ -235,6 +235,9 @@ glidepath/
 - **Constraints**: Unique together on (identity_provider, external_provider_id) when both are set
 - Related to: IdentityProvider (many:1 optional), AccountUpload (1:many), Portfolio (1:many)
 
+**SignInDeviceFailure** - A failed local sign-in that carried a valid device cookie (`throttle.py`, ADR-0008)
+- `user`, `nonce` (the cookie's random nonce), `attempt_time`; rows older than the username window are pruned
+
 **AccountUpload** - Stores metadata about uploaded account position CSV files
 - `id`: UUID primary key
 - `user`: Foreign key to User
@@ -584,7 +587,7 @@ Multi-account-type / 529 coverage (same file):
 - **InlineHandlerXssTests** — user data reaches inline `on*=` handlers only through `data-*` attributes (portfolio create/edit account numbers, fund tickers, benchmark names), and the funds sort/order query params are whitelisted
 - **HealthzTests** (`test_health.py`) — `/healthz` is public, returns only `ok`, works with DEBUG off, still enforces ALLOWED_HOSTS, and returns 503 without detail when the database is unreadable or unmigrated
 - **test_auth.py** (ADR-0008) — `OIDCSignInTests`/`OIDCLinkTests` run Authlib against a fake provider at the HTTP adapter (forged signature, wrong `iss`/`aud`/`nonce`, expired, missing ID token, state mismatch, no email linking for users or admins, verified-email provisioning, linking and unlinking from Settings with step-up, expired link flows); `SessionHardeningTests` (session-key cycling, disabled/deleted users signed out, demoted admins get 403, one user query, act-as and `select_user`); `LoginFailureTests` (one message, axes lockouts per username + IP, proxy count); `PasswordChangeTests` (current password, other sessions end)
-- **test_auth_hardening.py** — password fields masked in axes' stored POST data, IPv6 /64 folding, the per-username limit (lock, attempts during it don't extend it, window expiry, reset, ids-only log), device cookie (attributes; a known browser signs in through a spray, still per-pair locked; another user's or a tampered cookie doesn't exempt; signed-in step-up and password change aren't blocked), password change counted by axes, replayed link callbacks, link data for another state, `?error=` codes in logs, admins can't set a link in the user form, and 0038 reversing with a provider row
+- **test_auth_hardening.py** — password fields masked in axes' stored POST data, IPv6 /64 folding, the per-username limit (lock, attempts during it don't extend it, window expiry, reset, ids-only log), device cookie (attributes; a known browser signs in through a spray, still per-pair locked; another user's, tampered, or stale cookies (password change, admin reset, unlink) don't exempt; the per-cookie failure cap; signed-in step-up and password change aren't blocked), five wrong current passwords sign a session out, password change counted by axes, replayed link callbacks, link data for another state, `?error=` codes in logs, admins can't set a link in the user form, and 0038 reversing with a provider row
 - **Account as-of tests** (`test_account_as_of.py`) — file-date parsing (Fidelity, E-Trade, numeric, zones, unrecognized and future dates), storage under USE_TZ on/off, importers stamp `as_of`, ordering by file date (older export uploaded later, same-date ties, account missing from a newer export), stale flags, Account sync and the 0037 backfill, as-of display on Accounts/upload detail/portfolio/CSV/529 dashboard, year-end capture by file date
 - **VersionInfoTests** — `GLIDEPATH_BUILD_COMMIT` wins, `.git` HEAD parsing (loose ref, packed-refs, detached, gitdir pointer) without running git, nav title + Settings line for signed-in users only, none on the login page
 
@@ -668,11 +671,20 @@ Glidepath uses `django.contrib.auth` with `glidepath_app.User` as
   `locked_out=False`, so attempts during a lock don't extend it. It prunes
   rows older than the window and logs only the user id when it trips.
   `throttle.is_exempt` skips it (not the per-pair lock) for a session signed
-  in as that user and for a valid device cookie for that user
-  (`auth.DEVICE_COOKIE`: `django.core.signing`, salted, bound to the user id,
-  HttpOnly, SameSite=Lax, Secure in production, one year; set on every
-  successful local or OIDC sign-in). Reset (both limits):
+  in as that user and for a valid device cookie for that user.
+- Device cookie (`auth.DEVICE_COOKIE`, set on every successful local or OIDC
+  sign-in): `django.core.signing`, salted, holding the user id, a random
+  nonce, and an HMAC over the nonce, `get_session_auth_hash()`, and the
+  provider link, so a password change, admin reset, or link change revokes
+  every cookie; the views reissue one to the browser that made the change.
+  HttpOnly, SameSite=Lax, Secure in production, 90 days. Logout keeps it
+  (it grants nothing without the password). `SignInDeviceFailure` rows count
+  failures per nonce; at `throttle.DEVICE_FAILURE_LIMIT` (10) in the window
+  the cookie stops exempting. Reset (both limits and the cookie counts):
   `manage.py axes_reset_username`.
+- `auth.password_matches` counts wrong current passwords per session; at
+  `SESSION_PASSWORD_FAILURE_LIMIT` (5) it signs the session out (ids-only
+  log) and the views redirect to the login page.
 - Axes stores failed requests' POST data; `AXES_SENSITIVE_PARAMETERS` masks
   every password field and the CSRF token. Any new password input must be
   added there.

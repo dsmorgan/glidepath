@@ -386,6 +386,17 @@ class User(AbstractBaseUser):
         return self.import_token
 
 
+
+class SignInDeviceFailure(models.Model):
+    """A failed local sign-in that carried a valid device cookie
+    (auth.DEVICE_COOKIE). throttle.py stops exempting a cookie from the
+    username-wide lock after DEVICE_FAILURE_LIMIT of these in the window,
+    and prunes older rows."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='+')
+    nonce = models.CharField(max_length=64, db_index=True)
+    attempt_time = models.DateTimeField(default=timezone.now, db_index=True)
+
 class AccountUpload(models.Model):
     """Stores metadata about uploaded account position CSV files."""
 

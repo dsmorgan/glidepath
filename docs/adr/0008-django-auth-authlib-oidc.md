@@ -56,7 +56,7 @@ on provider plus `sub`. When no user matches:
 **django-axes throttles local login,** by username and client IP (an IPv6
 /64 counts as one address), plus a per-username limit across all
 addresses (50 an hour) that spares signed-in sessions and browsers with a
-device cookie for that user. Every local login failure shows the same
+revocable device cookie for that user. Every local login failure shows the same
 message; OIDC failures show a generic message and log the detail.
 
 **Password change uses Django's `PasswordChangeForm`,** which requires the

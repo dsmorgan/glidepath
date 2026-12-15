@@ -7,12 +7,14 @@ in logs, the link-state comparison, and admins not setting a link in the user
 form. Every value here is a made-up placeholder.
 """
 from datetime import timedelta
+from unittest import mock
 from urllib.parse import parse_qs, urlparse
 
 from axes.models import AccessAttempt, AccessFailureLog
 from django.contrib.auth import SESSION_KEY
 from django.core.management import call_command
 from django.db import connection
+from django.http import HttpResponse
 from django.db.migrations.executor import MigrationExecutor
 from django.test import Client, RequestFactory, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
@@ -166,7 +168,7 @@ class DeviceCookieTests(TestCase):
         self.assertTrue(cookie["httponly"])
         self.assertTrue(cookie["secure"])
         self.assertEqual(cookie["samesite"], "Lax")
-        self.assertGreater(int(cookie["max-age"]), 30 * 24 * 3600)
+        self.assertEqual(int(cookie["max-age"]), 90 * 24 * 3600)
         self.assertNotIn("member", cookie.value)
 
     def test_a_known_device_signs_in_through_a_spray(self):
@@ -216,12 +218,118 @@ class DeviceCookieTests(TestCase):
         self.member.refresh_from_db()
         self.assertTrue(self.member.check_password("Another-pw-5512"))
 
+    def test_a_password_change_revokes_device_cookies(self):
+        browser = self.device()
+        # The user changes their password in another browser.
+        other = Client()
+        self.assertEqual(login(other, ip="192.0.2.201").status_code, 302)
+        resp = other.post(reverse("settings"), {
+            "password_change_submit": "1", "old_password": PASSWORD,
+            "new_password1": "Another-pw-5512", "new_password2": "Another-pw-5512"},
+            REMOTE_ADDR="192.0.2.201")
+        self.assertEqual(resp.status_code, 200)
+        other.post(reverse("logout"))
+        self.spray()
+        # The old cookie's binding is stale; the reissued one still works.
+        self.assertEqual(login(browser, password="Another-pw-5512", ip="203.0.113.10").status_code, 429)
+        self.assertEqual(login(other, password="Another-pw-5512", ip="203.0.113.10").status_code, 302)
+
+    def test_an_admin_password_reset_revokes_device_cookies(self):
+        browser = self.device()
+        self.member.set_password("Reset-pw-9034")
+        self.member.save()
+        self.spray()
+        self.assertEqual(login(browser, password="Reset-pw-9034", ip="203.0.113.11").status_code, 429)
+
+    def test_an_unlink_revokes_other_device_cookies(self):
+        provider = make_provider()
+        self.member.identity_provider = provider
+        self.member.external_provider_id = "sub-1"
+        self.member.save()
+        browser = self.device()
+        here = Client()
+        self.assertEqual(login(here, ip="192.0.2.202").status_code, 302)
+        with self.assertLogs("glidepath_app.views", "INFO"):
+            here.post(reverse("oidc_unlink"), {"current_password": PASSWORD},
+                      REMOTE_ADDR="192.0.2.202")
+        here.post(reverse("logout"))
+        self.spray()
+        self.assertEqual(login(browser, ip="203.0.113.12").status_code, 429)
+        self.assertEqual(login(here, ip="203.0.113.12").status_code, 302)
+
+    def cookie_failures(self, browser, count):
+        for n in range(count):
+            login(browser, password="wrong", ip=f"203.0.114.{n // 4 + 1}")
+
+    def test_a_cookie_stays_exempt_below_its_failure_cap(self):
+        browser = self.device()
+        self.cookie_failures(browser, 9)
+        self.spray()
+        self.assertEqual(login(browser, ip="203.0.113.13").status_code, 302)
+
+    def test_the_failure_cap_ends_a_cookies_exemption(self):
+        browser = self.device()
+        self.cookie_failures(browser, 10)
+        self.spray()
+        self.assertEqual(login(browser, ip="203.0.113.14").status_code, 429)
+        # axes_reset_username clears the cookie's count with the rest.
+        call_command("axes_reset_username", "member", verbosity=0)
+        self.assertEqual(login(browser, ip="203.0.113.14").status_code, 302)
+
     def test_the_lock_log_names_only_the_user_id(self):
         with self.assertLogs("glidepath_app.throttle", "WARNING") as logs:
             self.spray()
         text = "\n".join(logs.output)
         self.assertIn(str(self.member.pk), text)
         self.assertNotIn("member", text.replace(str(self.member.pk), ""))
+
+
+class SessionPasswordLimitTests(TestCase):
+    """A signed-in session gets five wrong current passwords, then is signed
+    out, whatever address each came from."""
+
+    def setUp(self):
+        self.member = local_user()
+        self.provider = make_provider()
+        self.client.force_login(self.member)
+
+    def step_up(self, password, n):
+        return self.client.post(reverse("oidc_link", args=[self.provider.id]),
+                                {"current_password": password}, REMOTE_ADDR=f"192.0.2.{n + 1}")
+
+    def test_five_wrong_step_up_passwords_sign_the_session_out(self):
+        for n in range(4):
+            with self.assertLogs("glidepath_app.views", "WARNING"):
+                self.assertRedirects(self.step_up("wrong", n), reverse("settings"),
+                                     fetch_redirect_response=False)
+        self.assertEqual(self.client.session.get(SESSION_KEY), str(self.member.pk))
+        with self.assertLogs("glidepath_app", "WARNING") as logs:
+            resp = self.step_up("wrong", 4)
+        self.assertRedirects(resp, reverse("login"), fetch_redirect_response=False)
+        self.assertNotIn(SESSION_KEY, self.client.session)
+        text = "\n".join(logs.output)
+        self.assertIn(f"Signed out user {self.member.pk}", text)
+        self.assertNotIn("member@", text)
+
+    def test_a_right_password_resets_the_session_count(self):
+        for n in range(4):
+            with self.assertLogs("glidepath_app.views", "WARNING"):
+                self.step_up("wrong", n)
+        with mock.patch("glidepath_app.oidc.start", return_value=HttpResponse("started")):
+            self.assertContains(self.step_up(PASSWORD, 10), "started")
+        for n in range(4):
+            with self.assertLogs("glidepath_app.views", "WARNING"):
+                self.step_up("wrong", 20 + n)
+        self.assertEqual(self.client.session.get(SESSION_KEY), str(self.member.pk))
+
+    def test_wrong_passwords_on_the_password_form_count_too(self):
+        for n in range(5):
+            resp = self.client.post(reverse("settings"), {
+                "password_change_submit": "1", "old_password": "wrong",
+                "new_password1": "Another-pw-5512", "new_password2": "Another-pw-5512"},
+                REMOTE_ADDR=f"192.0.3.{n + 1}")
+        self.assertRedirects(resp, reverse("login"), fetch_redirect_response=False)
+        self.assertNotIn(SESSION_KEY, self.client.session)
 
 
 class PasswordChangeThrottleTests(TestCase):
@@ -238,9 +346,13 @@ class PasswordChangeThrottleTests(TestCase):
         for _ in range(4):
             self.assertEqual(self.change("wrong").status_code, 200)
         self.assertEqual(AccessAttempt.objects.get().failures_since_start, 4)
-        # The fifth wrong guess locks the account out, like on the login page.
+        # The fifth wrong guess locks the pair out, like on the login page,
+        # and signs this session out (auth.SESSION_PASSWORD_FAILURE_LIMIT).
         self.assertEqual(self.change("wrong").status_code, 429)
-        # Locked out: even the right current password changes nothing.
+        self.assertNotIn(SESSION_KEY, self.client.session)
+        # Signed in again from the same address: still locked, so even the
+        # right current password changes nothing.
+        self.client.force_login(self.member)
         self.assertEqual(self.change(PASSWORD).status_code, 429)
         self.member.refresh_from_db()
         self.assertTrue(self.member.check_password(PASSWORD))
