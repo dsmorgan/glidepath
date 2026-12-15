@@ -507,6 +507,7 @@ def accounts_view(request):
                             f"skipped: {'; '.join(result['errors'])}. Refresh prices or supply "
                             "Unit Price/Current Value, then re-upload."
                         )
+                    warnings.extend(result.get('warnings') or [])
                     if warnings:
                         warning = " ".join(warnings)
                 else:
@@ -2777,5 +2778,6 @@ def nysaves_import_submit(request):
         'matched': result['matched'],
         'unmatched': result['unmatched'],
         'errors': result['errors'],
+        'warnings': result.get('warnings', []),
         'upload_id': str(result['upload'].id),
     }))

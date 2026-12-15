@@ -2,6 +2,7 @@
 
 import csv
 import logging
+from datetime import date
 import re
 from io import StringIO
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -384,6 +385,10 @@ def _parse_money(value: str):
         return None
 
 
+# A units-only import is valued at the fund's stored price; warn when that price
+# is older than this many days (or has no recorded date).
+NYSAVES_STALE_PRICE_DAYS = 7
+
 NYSAVES_CSV_COLUMNS = [
     "Account Number", "Account Name", "Portfolio Name",
     "Units", "Unit Price", "Current Value",
@@ -456,7 +461,9 @@ def ingest_nysaves_rows(rows, user: User, filename: str,
     matched_positions = []
     unmatched = []
     errors = []
+    warnings = []
     total_rows = 0
+    today = date.today()
 
     for row in rows:
         portfolio_name = (row.get('Portfolio Name') or '').strip()
@@ -482,6 +489,23 @@ def ingest_nysaves_rows(rows, user: User, filename: str,
         unit_price = _parse_money(row.get('Unit Price'))
         if unit_price is None:
             unit_price = fund.unit_price  # fall back to latest scraped price (may be None)
+            if unit_price is not None and _parse_money(row.get('Current Value')) is None:
+                age = (today - fund.price_as_of).days if fund.price_as_of else None
+                if age is None:
+                    problem = "its price has no recorded date"
+                elif age < 0:
+                    problem = f"its price is dated in the future ({fund.price_as_of.isoformat()})"
+                elif age > NYSAVES_STALE_PRICE_DAYS:
+                    problem = (f"its price is from {fund.price_as_of.isoformat()} "
+                               f"({age} days old, limit {NYSAVES_STALE_PRICE_DAYS})")
+                else:
+                    problem = None
+                if problem:
+                    warnings.append(
+                        f"{fund.name} (acct {account_number}) was valued at the stored "
+                        f"unit price {unit_price}, but {problem}. Refresh prices or "
+                        "supply Unit Price/Current Value, then re-upload."
+                    )
 
         current_value = _parse_money(row.get('Current Value'))
         if current_value is None:
@@ -547,6 +571,7 @@ def ingest_nysaves_rows(rows, user: User, filename: str,
         'matched': len(matched_positions),
         'unmatched': unmatched,
         'errors': errors,
+        'warnings': warnings,
         'total_rows': total_rows,
     }
 
