@@ -277,7 +277,7 @@ class ReuploadTests(TestCase):
         with mock.patch(CAPTURE + "._today", return_value=datetime(2026, 1, 10).date()):
             call_command("capture_year_end_values", stdout=StringIO())
         value = HistoricalValue.objects.get(user=self.user, year=2025,
-                                            account_number="N-1")
+                                            account_number="N-1", symbol="")
         self.assertEqual(str(value.value), "10.00")
 
     def test_nysaves_two_sends_the_same_day_replace(self):
