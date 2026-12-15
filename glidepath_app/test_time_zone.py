@@ -189,21 +189,17 @@ class MigrationTests(TransactionTestCase):
             if isinstance(f, models.DateTimeField)
         }
         # Columns created by migrations after 0033 never held naive Chicago
-        # values, so 0033 doesn't need to see them.
-        loader = MigrationExecutor(connection).loader
-        after_0033 = loader.project_state(self.after).apps
-        at_leaf = loader.project_state(loader.graph.leaf_nodes()).apps
-
-        def datetime_columns(registry):
-            return {
-                (m._meta.db_table, f.column)
-                for m in registry.get_models()
-                if not m._meta.proxy and m._meta.managed
-                for f in m._meta.local_concrete_fields
-                if isinstance(f, models.DateTimeField)
-            }
-        added_later = datetime_columns(at_leaf) - datetime_columns(after_0033)
+        # values, so 0033 doesn't need to see them. List each one here by
+        # hand: a later AlterField that turns an old text column into a
+        # DateTimeField must fail this test, not pass as "added later".
+        added_later = {
+            ('glidepath_app_account', 'created_at'),
+            ('glidepath_app_account', 'updated_at'),
+            ('glidepath_app_account', 'last_as_of'),
+            ('glidepath_app_accountupload', 'as_of'),
+        }
         self.assertTrue(columns <= old | added_later, columns - old - added_later)
+        self.assertTrue(added_later <= columns - old, added_later - (columns - old))
         self.assertIn(('django_session', 'expire_date'), old)
 
     def test_empty_and_unparseable_values_are_left_and_counted(self):
