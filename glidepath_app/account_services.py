@@ -31,6 +31,11 @@ def normalize_symbol(symbol: str) -> str:
     return normalized.strip()
 
 
+def is_pending_activity_symbol(symbol: str) -> bool:
+    """True for Fidelity's "Pending activity" pseudo-position (not a holding)."""
+    return re.sub(r'[^a-z]', '', (symbol or '').lower()) == 'pendingactivity'
+
+
 def extract_file_datetime(file_content: str) -> str:
     """
     Extract the file datetime string from the CSV content.
@@ -619,6 +624,7 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
             'ticker_breakdown': {},
             'category_details': [],
             'total_value': Decimal('0.00'),
+            'pending_activity': [],
         }
 
     # Get account numbers and symbols from portfolio
@@ -638,6 +644,9 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
     # Aggregate positions by (account_number, symbol) to track per-account holdings
     # Key: (account_number, symbol) -> Dict with value and quantity
     symbol_account_data = {}  # (account_number, symbol) -> {'value': Decimal, 'quantity': Decimal}
+    # Fidelity "Pending activity" rows are not holdings: keep them out of the
+    # allocation and rebalance math, but report them so the UI can show them.
+    pending_activity = []
     for account_number, symbol in account_symbols:
         upload = latest_uploads.get(account_number)
         if not upload:
@@ -663,6 +672,14 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
                 quantity = Decimal(quantity_str) if quantity_str else Decimal('0')
             except (InvalidOperation, AttributeError):
                 quantity = Decimal('0')
+
+            if is_pending_activity_symbol(symbol):
+                pending_activity.append({
+                    'account_number': account_number,
+                    'ticker': symbol,
+                    'value': float(current_value),
+                })
+                continue
 
             # Store per-account data
             key = (account_number, symbol)
@@ -972,6 +989,7 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
         'enrollment_age': portfolio.enrollment_age,
         'enrollment_status': enrollment_status,
         'rebalance_data': rebalance_data,
+        'pending_activity': pending_activity,
     }
 
 

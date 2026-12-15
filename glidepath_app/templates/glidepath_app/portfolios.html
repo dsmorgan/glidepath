@@ -231,6 +231,17 @@
                     {% endfor %}
                 </div>
 
+                {% if analysis_data.pending_activity %}
+                <div class="mt-6 bg-amber-50 border border-amber-300 rounded-lg p-4 text-sm text-amber-900">
+                    <p class="font-semibold mb-2">Pending activity (not counted in allocation or rebalance)</p>
+                    <ul>
+                        {% for p in analysis_data.pending_activity %}
+                        <li class="font-mono">{{ p.account_number }} &middot; {{ p.ticker }}: {{ p.value|floatformat:2 }}</li>
+                        {% endfor %}
+                    </ul>
+                </div>
+                {% endif %}
+
                 <!-- Total Summary -->
                 <div class="mt-6 bg-indigo-50 border-2 border-indigo-200 rounded-lg p-6">
                     <div class="flex justify-between items-center">
