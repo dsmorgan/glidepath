@@ -93,7 +93,7 @@ docker-compose run --rm web python manage.py test
 - Group account positions into portfolios
 
 ### Account Management
-- Upload up to 10 account position CSV files at once (Fidelity, E-Trade, NYSaves; the source is detected from each file's contents)
+- Upload up to 10 account position CSV files at once (Fidelity positions, E-Trade, NYSaves; the source is detected from each file's contents; at most 1 MB per file and 5 MB per upload; Fidelity transaction histories are refused)
 - Import NY 529 (NYSaves) holdings with a bookmarklet; see [Importing NYSaves holdings](#importing-nysaves-holdings)
 - Track holdings with real-time pricing data
 - View portfolio analysis and allocation vs. target

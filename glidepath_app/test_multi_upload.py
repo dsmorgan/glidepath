@@ -138,3 +138,96 @@ class AffectedPortfoliosTests(UploadTestBase):
         html = self.client.get(reverse("accounts")).content.decode()
         self.assertNotIn("Theirs", html)
         self.assertNotIn("affected portfolio", html)
+
+
+HISTORY = ("Run Date,Account,Account Number,Action,Symbol,Description,Type,Quantity,"
+           "Price ($),Amount ($)\n01/02/2025,Acct,F1,YOU BOUGHT,VTI,VTI FUND,Cash,1,1,-1\n"
+           '\n"Date downloaded Nov-08-2025 7:54 p.m ET"\n')
+
+
+class LimitsTests(UploadTestBase):
+    def test_oversized_file_reported_nothing_stored(self):
+        from .upload_batch import MAX_FILE_BYTES
+        big = FIDELITY + "#" * MAX_FILE_BYTES
+        resp = self.post(f("big.csv", big), f("ok.csv", NYSAVES), follow=True)
+        self.assertContains(resp, "larger than 1 MB")
+        self.assertEqual(list(AccountUpload.objects.values_list("upload_type", flat=True)),
+                         ["nysaves"])
+
+    def test_batch_total_refused(self):
+        from unittest import mock
+        with mock.patch("glidepath_app.views.MAX_BATCH_BYTES", 100):
+            resp = self.post(f("a.csv", FIDELITY), f("b.csv", NYSAVES), follow=True)
+        self.assertContains(resp, "add up to more than")
+        self.assertFalse(AccountUpload.objects.exists())
+
+    def test_detection_reads_only_first_lines(self):
+        late = "\n" * 60 + "Symbol,Value $\n"
+        self.assertIsNone(detect_upload_source("Account Summary\n" + late))
+        inside = "\n" * 20 + "Symbol,Value $\n"
+        self.assertEqual(detect_upload_source("Account Summary\n" + inside), "etrade")
+
+
+class WrongSourceTests(UploadTestBase):
+    def test_transaction_history_not_stored(self):
+        self.assertIsNone(detect_upload_source(HISTORY))
+        resp = self.post(f("h.csv", HISTORY), follow=True)
+        self.assertContains(resp, "looks like a transaction history")
+        self.assertFalse(AccountUpload.objects.exists())
+
+    def test_fidelity_needs_value_columns(self):
+        self.assertIsNone(detect_upload_source("Account Number,Symbol\nF1,VTI\n"))
+
+    def test_header_must_be_first_physical_line(self):
+        self.assertIsNone(detect_upload_source("\n" + FIDELITY))
+        self.assertEqual(detect_upload_source(
+            NYSAVES.replace("Units", " Units ")), "nysaves")
+
+
+class ReportHandlingTests(UploadTestBase):
+    def test_stored_upload_reported_ok_when_message_building_fails(self):
+        from unittest import mock
+        with mock.patch("glidepath_app.upload_batch._describe", side_effect=RuntimeError("x")):
+            resp = self.post(f("a.csv", FIDELITY), follow=True)
+        self.assertEqual(AccountUpload.objects.count(), 1)
+        self.assertContains(resp, "Imported. Details are unavailable")
+
+    def test_unexpected_importer_error_logged_without_filename(self):
+        from unittest import mock
+        with mock.patch("glidepath_app.upload_batch.import_fidelity_csv",
+                        side_effect=RuntimeError("secret-name.csv")):
+            with self.assertLogs("glidepath_app.upload_batch", "WARNING") as logs:
+                resp = self.post(f("secret-name.csv", FIDELITY), follow=True)
+        text = "\n".join(logs.output)
+        self.assertIn(f"user={self.user.pk} source=fidelity exc=RuntimeError", text)
+        self.assertNotIn("secret-name", text)
+        self.assertContains(resp, "nothing was stored")
+
+    def test_results_for_another_user_dropped(self):
+        self.post(f("a.csv", FIDELITY))
+        other = User.objects.create(username="o2", email="o2@example.com")
+        self.client.force_login(other)
+        self.assertNotContains(self.client.get(reverse("accounts")), "upload-report")
+
+    def test_stale_results_dropped(self):
+        from unittest import mock
+        self.post(f("a.csv", FIDELITY))
+        with mock.patch("glidepath_app.views.time.time", return_value=__import__("time").time() + 301):
+            self.assertNotContains(self.client.get(reverse("accounts")), "upload-report")
+
+    def test_fresh_results_shown(self):
+        self.post(f("a.csv", FIDELITY))
+        self.assertContains(self.client.get(reverse("accounts")), "upload-report")
+
+
+class AffectedPortfolioIdsTests(TestCase):
+    def test_other_users_portfolio_never_returned(self):
+        from .upload_batch import affected_portfolio_ids
+        mine = User.objects.create(username="m1", email="m1@example.com")
+        theirs = User.objects.create(username="m2", email="m2@example.com")
+        p_mine = Portfolio.objects.create(user=mine, name="m", year_born=1990, retirement_age=65)
+        p_theirs = Portfolio.objects.create(user=theirs, name="t", year_born=1990, retirement_age=65)
+        for p in (p_mine, p_theirs):
+            PortfolioItem.objects.create(portfolio=p, account_number="X1", symbol="VTI")
+        self.assertEqual(affected_portfolio_ids(mine, {"X1"}), [str(p_mine.id)])
+        self.assertEqual(affected_portfolio_ids(mine, set()), [])

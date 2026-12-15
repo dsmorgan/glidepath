@@ -3,6 +3,7 @@ import csv
 import io
 import logging
 import math
+import time
 from datetime import timedelta
 
 import requests
@@ -30,7 +31,9 @@ from .forms import ThrottledPasswordChangeForm, GlidepathRuleUploadForm, APISett
 from .models import GlidepathRule, RuleSet, APISettings, Fund, AssetCategory, User, IdentityProvider, Account, AccountUpload, AccountPosition, Portfolio, PortfolioAccount, PortfolioItem, AssumptionUpload, AssumptionData, SessionSettings, FundProvider, VirtualFund, ImportToken
 from .services import export_glidepath_rules, import_glidepath_rules, import_blackrock_assumptions
 from .ticker_service import query_ticker as query_ticker_service
-from .upload_batch import MAX_FILES as MAX_UPLOAD_FILES, import_files as import_upload_files
+from .upload_batch import (
+    MAX_BATCH_BYTES, MAX_FILES as MAX_UPLOAD_FILES, import_files as import_upload_files,
+)
 from .account_services import import_fidelity_csv, NYSAVES_UNSTORABLE_SUFFIX, import_etrade_csv, parse_nysaves_csv, ingest_nysaves_rows, replaced_note, get_portfolio_analysis, analyze_portfolio, float_payload, calculate_rebalance_recommendations, describe_unvalued, unvalued_warning, current_uploads, missing_from_newer_exports, sync_accounts, member_holdings, portfolio_membership, excluded_warning, Membership
 from .scraper_service import refresh_virtual_fund_prices
 from .decorators import admin_required
@@ -481,6 +484,9 @@ def funds_view(request):
     return render(request, "glidepath_app/funds.html", context)
 
 
+UPLOAD_REPORT_TTL = 300  # seconds an upload report stays showable
+
+
 def accounts_view(request):
     """Accounts management view - manage investment accounts."""
     error = None
@@ -517,13 +523,24 @@ def accounts_view(request):
             request.session['accounts_error'] = (
                 f"You can upload at most {MAX_UPLOAD_FILES} files at a time; "
                 f"you chose {len(files)}. Nothing was uploaded.")
+        elif sum(f.size for f in files) > MAX_BATCH_BYTES:
+            request.session['accounts_error'] = (
+                f"The files add up to more than {MAX_BATCH_BYTES // (1024 * 1024)} MB. "
+                "Nothing was uploaded; choose fewer or smaller files.")
         else:
-            request.session['accounts_upload_results'] = import_upload_files(files, current_user)
+            report = import_upload_files(files, current_user)
+            report['user_id'] = str(current_user.pk)
+            report['created_at'] = time.time()
+            request.session['accounts_upload_results'] = report
         return redirect('accounts')
     form = AccountUploadForm()
 
     # Results of the last upload, shown once (Post/Redirect/Get)
     upload_report = request.session.pop('accounts_upload_results', None)
+    if upload_report and not (
+            current_user and upload_report.get('user_id') == str(current_user.pk)
+            and 0 <= time.time() - upload_report.get('created_at', 0) < UPLOAD_REPORT_TTL):
+        upload_report = None  # another user's, or stale
     if upload_report and current_user:
         upload_report['portfolios'] = list(
             Portfolio.objects.filter(user=current_user, id__in=upload_report.get('portfolio_ids', []))
