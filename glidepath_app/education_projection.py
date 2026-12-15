@@ -29,7 +29,7 @@ education projection can be layered on later (spec section 12.4).
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 
-from .account_services import get_portfolio_analysis
+from .account_services import analyze_portfolio
 
 
 def _d(value) -> Decimal:
@@ -139,8 +139,8 @@ def calculate_education_projection(portfolio) -> dict:
     if missing:
         return {"available": False, "missing": missing}
 
-    analysis = get_portfolio_analysis(portfolio)
-    current_balance = _d(analysis.get("total_value", 0))
+    analysis = analyze_portfolio(portfolio)
+    current_balance = analysis["total_value"]
 
     years_to_enrollment = int(portfolio.years_to_enrollment)
     college_duration = int(portfolio.college_duration_years or 4)

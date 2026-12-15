@@ -263,6 +263,7 @@ glidepath/
 - `cost_basis_total`: Total cost basis (string)
 - `average_cost_basis`: Average cost per share (string)
 - `type`: Position type (string)
+- `quantity_decimal`, `last_price_decimal`, `current_value_decimal`: Decimal (20 digits, 6 places) parsed from the three text columns by `money.parse_amount` in `save()` (migration 0034 filled existing rows). NULL means blank or unreadable text (`--`, `n/a`), never 0. Analysis reads only these; the text columns stay as the brokerage's display/audit copy. `bulk_create()`/`update()` skip `save()`, so set both there.
 - Related to: AccountUpload (many:1)
 
 **Portfolio** - Stores portfolio configurations for grouping account positions
@@ -310,7 +311,7 @@ time_window = current_year - year_born - age      # age = retirement_age OR enro
 - **Fund** — `preference` (display/recommendation priority; 1–10 = recommended), with `is_recommended` / `get_sort_preference` helpers.
 
 #### Services
-- **account_services.py** — `parse_nysaves_csv()` parses a NYSaves holdings export and matches portfolio names to seeded VirtualFunds by normalized name (surfacing unmatched/unvaluable rows rather than importing them as $0). `explode_virtual_fund()` / `resolve_position_asset_categories()` do the look-through: a virtual fund's value is distributed across `AssetCategory` per its composition. `get_portfolio_analysis()` handles both real tickers and virtual-fund explosion plus the unified time-window above.
+- **account_services.py** — `parse_nysaves_csv()` parses a NYSaves holdings export and matches portfolio names to seeded VirtualFunds by normalized name (surfacing unmatched/unvaluable rows rather than importing them as $0). `explode_virtual_fund()` / `resolve_position_asset_categories()` do the look-through: a virtual fund's value is distributed across `AssetCategory` per its composition. `analyze_portfolio()` handles both real tickers and virtual-fund explosion plus the unified time-window above, all money in Decimal; `get_portfolio_analysis()` is the same dict converted by `float_payload()` for the Chart.js payloads and Monte Carlo (the only float boundary). Holdings whose `current_value_decimal` is NULL are left out of every total, listed in `unvalued`, and shown as a warning on the portfolio, 529 dashboard, and modeling pages and as a rebalance note.
 - **scraper_service.py** — `refresh_virtual_fund_prices(provider_slug)` updates VirtualFund unit prices via a provider-specific scraper in the `SCRAPERS` registry (NYSaves uses the acs529 JSON API). `last_price_refresh` is stamped **only when ≥1 fund updates**, which drives a 1-hour UI refresh cooldown. `_normalize_name()` bridges feed-vs-catalog naming.
 - **education_projection.py** — `calculate_education_projection(portfolio)` produces a deterministic year-by-year accumulation→withdrawal balance trajectory, funding gap, and `calculate_required_contribution()` back-solver. The deterministic analogue of `monte_carlo.py` for retirement.
 
@@ -566,6 +567,7 @@ Multi-account-type / 529 coverage (same file):
 - **ModelingViewTests** — unmapped positions warn without blocking the simulation; retiree labels render with the `json_script` chart payload; a lifespan before retirement age is a form error
 - **RuleImportAtomicityTests** — failed rule imports leave no RuleSet; bad percent (including NaN/Infinity) or age cells give a friendly error, not a 500
 - **RebalanceRoundingTests** — rebalance totals are summed in whole cents so a netted plan reports balanced
+- **Decimal money** (`test_decimal_money.py`) — `parse_amount` formats (`$`, commas, parentheses, `--`, `n/a`, NaN, overflow), `AccountPosition.save()` fills the Decimal columns, all three importers, unvalued holdings excluded and warned on the portfolio/529/modeling pages and in rebalance notes, and the 0034 data migration (MigrationExecutor, synthetic rows across batches)
 - **HistoryTests** — year-end value XOR constraint and account-beats-symbol precedence, cash-flow attribution, flow-adjusted benchmark math, History page CRUD + admin-only benchmark gating, `capture_year_end_values` window/idempotency, chart-payload XSS hardening
 - **ChartPayloadXssTests** — every chart payload (portfolios, rules, assumptions, modeling, 529 dashboard) renders via `|json_script`; a `</script>` account number cannot break out
 - **InlineHandlerXssTests** — user data reaches inline `on*=` handlers only through `data-*` attributes (portfolio create/edit account numbers, fund tickers, benchmark names), and the funds sort/order query params are whitelisted

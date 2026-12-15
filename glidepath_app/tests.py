@@ -2450,7 +2450,7 @@ class RebalanceRoundingTests(TestCase):
                 cat("B1", "Bonds", 100.0, 40.0012, "A1"),
             ],
         }
-        with mock.patch("glidepath_app.account_services.get_portfolio_analysis",
+        with mock.patch("glidepath_app.account_services.analyze_portfolio",
                         return_value=analysis):
             rb = calculate_rebalance_recommendations(pf, tolerance=2.0)
 
