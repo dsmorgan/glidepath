@@ -41,6 +41,10 @@ def is_pending_activity_symbol(symbol: str) -> bool:
     return re.sub(r'[^a-z]', '', (symbol or '').lower()) == 'pendingactivity'
 
 
+# What extract_file_datetime returns for a file with no date line.
+DATE_NOT_FOUND = "Date not found in file"
+
+
 def extract_file_datetime(file_content: str) -> str:
     """
     Extract the file datetime string from the CSV content.
@@ -62,7 +66,7 @@ def extract_file_datetime(file_content: str) -> str:
             date_str = line.strip().strip('"')
             return date_str
 
-    return "Date not found in file"
+    return DATE_NOT_FOUND
 
 
 def is_valid_position_row(row: dict) -> bool:
@@ -87,42 +91,70 @@ def is_valid_position_row(row: dict) -> bool:
     return True
 
 
-@transaction.atomic
+def has_no_date_line(file_datetime) -> bool:
+    """True when an export had no date line (``extract_file_datetime`` found
+    none), so its ``file_datetime`` text says nothing about the data."""
+    text = (file_datetime or '').strip()
+    return not text or text == DATE_NOT_FOUND
+
+
 def replace_superseded_uploads(user, upload_type, account_numbers, as_of,
                                as_of_source, file_datetime) -> int:
     """Delete the user's earlier uploads that a new upload makes redundant.
+
+    Call it inside the importer's transaction, just before creating the new
+    upload, so a failed import never loses the earlier one.
 
     Replacement never keys on the filename: two accounts exported under the
     same default name are different snapshots. An earlier upload is replaced
     only when it is the same snapshot of the same accounts (ADR-0012):
 
-    - same user and source (``upload_type``);
-    - the same data date: an equal ``as_of`` for a parsed file date, equal
-      date-line text when the file date wasn't recognized, or, for sources
-      with no file date (NYSaves), another import-time snapshot;
+    - same user, source (``upload_type``) and ``as_of_source``;
+    - the same data date:
+      - ``file``: an equal ``as_of`` (the export's own timestamp);
+      - ``unparsed`` with a date line: equal date-line text (the brokerage's
+        stamp of that export, in a format we don't read);
+      - ``upload`` (NYSaves) and ``unparsed`` with no date line: ``as_of`` is
+        the import time, so only an earlier one of these from the same local
+        calendar day (``TIME_ZONE``) counts. A no-date-line text never matches
+        a file that has one, and an import from another day is kept as
+        history for year-end capture;
     - every account it holds is also in the new upload, so replacing it never
       drops an account. A different account never replaces another.
 
-    Uploads with a different data date stay: ADR-0012 picks the current one
-    by file date, and older ones feed year-end capture. Returns the count
-    deleted.
+    Returns the count deleted.
     """
     candidates = AccountUpload.objects.filter(
         user=user, upload_type=upload_type, as_of_source=as_of_source)
     if as_of_source == 'file':
-        candidates = candidates.filter(as_of=as_of)
-    elif as_of_source == 'unparsed':
-        candidates = candidates.filter(file_datetime=file_datetime)
-    ids = [u.pk for u in candidates]
-    if not ids:
+        same_data = list(candidates.filter(as_of=as_of))
+    elif as_of_source == 'unparsed' and not has_no_date_line(file_datetime):
+        same_data = list(candidates.filter(file_datetime=file_datetime))
+    else:
+        day = file_dates.local_date(as_of)
+        same_data = [
+            u for u in candidates
+            if file_dates.local_date(u.as_of) == day
+            and (as_of_source != 'unparsed' or has_no_date_line(u.file_datetime))
+        ]
+    if not same_data:
         return 0
     held = _accounts_by_upload(user, upload_type)
     new_accounts = set(account_numbers)
-    redundant = [pk for pk in ids if held.get(pk, set()) <= new_accounts]
+    redundant = [u.pk for u in same_data if held.get(u.pk, set()) <= new_accounts]
     AccountUpload.objects.filter(pk__in=redundant).delete()
     return len(redundant)
 
 
+def replaced_note(count: int) -> str:
+    """The sentence an import result shows for replaced uploads, or ''."""
+    if not count:
+        return ''
+    noun = 'upload' if count == 1 else 'uploads'
+    return f"Replaced {count} earlier {noun} of the same data."
+
+
+@transaction.atomic
 def import_fidelity_csv(file_obj, user: User, filename: str) -> AccountUpload:
     """
     Import a Fidelity portfolio positions CSV file.
@@ -169,7 +201,7 @@ def import_fidelity_csv(file_obj, user: User, filename: str) -> AccountUpload:
     as_of, as_of_source = file_dates.file_as_of(file_datetime)
     # A file can hold several accounts; an identical re-export replaces the
     # earlier upload, other accounts' uploads stay.
-    replace_superseded_uploads(
+    replaced = replace_superseded_uploads(
         user, 'fidelity',
         {(row.get('Account Number') or '').strip() for row in valid_rows},
         as_of, as_of_source, file_datetime)
@@ -207,6 +239,7 @@ def import_fidelity_csv(file_obj, user: User, filename: str) -> AccountUpload:
         )
 
     sync_accounts(user)
+    upload.replaced_uploads = replaced  # for the import result message
     return upload
 
 
@@ -377,7 +410,7 @@ def import_etrade_csv(file_obj, user: User, filename: str) -> AccountUpload:
         raise ValueError("No valid position data found in E-Trade CSV file")
 
     as_of, as_of_source = file_dates.file_as_of(file_datetime)
-    replace_superseded_uploads(
+    replaced = replace_superseded_uploads(
         user, 'etrade', {p['account_number'] for p in positions},
         as_of, as_of_source, file_datetime)
     # Create AccountUpload record
@@ -414,6 +447,7 @@ def import_etrade_csv(file_obj, user: User, filename: str) -> AccountUpload:
         )
 
     sync_accounts(user)
+    upload.replaced_uploads = replaced  # for the import result message
     return upload
 
 
@@ -576,9 +610,9 @@ def ingest_nysaves_rows(rows, user: User, filename: str,
 
     # NYSaves has no export: the holdings are read from the live account page
     # (or typed in), so they are as of the import itself. A new import of the
-    # same accounts supersedes the earlier import-time snapshot.
+    # same accounts replaces an earlier one only from the same local day.
     as_of = timezone.now()
-    replace_superseded_uploads(
+    replaced = replace_superseded_uploads(
         user, 'nysaves', {pos['account_number'] for pos in matched_positions},
         as_of, 'upload', file_datetime)
     upload = AccountUpload.objects.create(
@@ -615,6 +649,7 @@ def ingest_nysaves_rows(rows, user: User, filename: str,
         'errors': errors,
         'warnings': warnings,
         'total_rows': total_rows,
+        'replaced': replaced,
     }
 
 
