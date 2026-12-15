@@ -12,7 +12,9 @@
   }
   function num(s) { return (s || "").replace(/[$,]/g, "").trim(); }
   var an = document.querySelector(".unite-header-account-number");
-  var acct = an ? tx(an.textContent) : "";
+  // Drop format and control characters (zero-width space, BOM, ...), which
+  // \s misses, so a number made only of them counts as blank (#188).
+  var acct = an ? tx(an.textContent.replace(/\p{Cf}/gu, "").replace(/\p{Cc}/gu, " ")) : "";
   var opt = document.querySelector("#jumpAcct option:checked") ||
     document.querySelector("#jumpAcct option[selected]");
   var name = opt ? tx(opt.textContent).replace(/^\d+\s*-\s*/, "") : "";

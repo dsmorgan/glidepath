@@ -17,7 +17,9 @@ was created for.
 from dataclasses import dataclass
 from typing import Callable
 
-from .account_services import describe_unvalued, ingest_fidelity_rows, ingest_nysaves_rows
+from .account_services import (
+    clean_account_number, describe_unvalued, ingest_fidelity_rows, ingest_nysaves_rows,
+)
 from .models import ImportToken
 
 NO_ACCOUNT_NUMBER = (
@@ -66,8 +68,7 @@ def submitted_accounts(payload: dict) -> list:
     for account in accounts:
         if not isinstance(account, dict):
             raise PayloadError('Each account must be an object.')
-        number = account.get('account_number')
-        number = number.strip() if isinstance(number, str) else ''
+        number = clean_account_number(account.get('account_number'))
         if not number:
             raise PayloadError(NO_ACCOUNT_NUMBER)
         if len(number) > MAX_ACCOUNT_NUMBER:
