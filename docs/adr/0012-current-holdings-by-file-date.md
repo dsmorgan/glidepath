@@ -62,6 +62,13 @@ membership (#113), the sync status board (#127), household and beneficiary
   ("not in the newest Fidelity export of …") but still counted. It may have
   closed or rolled over into another account. `capture_year_end_values`
   skips such accounts unless you pass `--final`.
+- Re-importing replaces an earlier upload only when it is the same snapshot
+  of the same accounts, never by filename (#120; this replaces ADR-0004's
+  filename rule): same user and source, no account missing from the new
+  upload, and the same data date. That is an equal file date, or equal text
+  for an unrecognized date line. NYSaves imports and files with no date line
+  are dated by import time, so they replace only one from the same local
+  calendar day; other days stay for year-end capture.
 - **`Account`** is a row per (owner, account number), matching how every
   other table already keys accounts. It holds the name, institution (the
   upload type), account type, tax type, beneficiary, and `last_as_of`.

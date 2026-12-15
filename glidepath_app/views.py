@@ -25,7 +25,7 @@ from .forms import GlidepathRuleUploadForm, APISettingsForm, FundForm, UserForm,
 from .models import GlidepathRule, RuleSet, APISettings, Fund, AssetCategory, User, IdentityProvider, Account, AccountUpload, AccountPosition, Portfolio, PortfolioItem, AssumptionUpload, AssumptionData, SessionSettings, FundProvider, VirtualFund
 from .services import export_glidepath_rules, import_glidepath_rules, import_blackrock_assumptions
 from .ticker_service import query_ticker as query_ticker_service
-from .account_services import import_fidelity_csv, NYSAVES_UNSTORABLE_SUFFIX, import_etrade_csv, parse_nysaves_csv, ingest_nysaves_rows, get_portfolio_analysis, analyze_portfolio, float_payload, calculate_rebalance_recommendations, describe_unvalued, unvalued_warning, current_uploads, missing_from_newer_exports, sync_accounts
+from .account_services import import_fidelity_csv, NYSAVES_UNSTORABLE_SUFFIX, import_etrade_csv, parse_nysaves_csv, ingest_nysaves_rows, replaced_note, get_portfolio_analysis, analyze_portfolio, float_payload, calculate_rebalance_recommendations, describe_unvalued, unvalued_warning, current_uploads, missing_from_newer_exports, sync_accounts
 from .scraper_service import refresh_virtual_fund_prices
 from .decorators import admin_required
 
@@ -512,7 +512,9 @@ def accounts_view(request):
                 if upload_type in ('fidelity', 'etrade'):
                     importer = import_fidelity_csv if upload_type == 'fidelity' else import_etrade_csv
                     upload = importer(file_obj, current_user, filename)
-                    success = f"Successfully uploaded {upload.entry_count} positions from {filename}"
+                    success = " ".join(filter(None, [
+                        f"Successfully uploaded {upload.entry_count} positions from {filename}.",
+                        replaced_note(upload.replaced_uploads)]))
                     unvalued = [
                         {'account_number': p.account_number, 'ticker': p.symbol,
                          'text': p.current_value}
@@ -526,7 +528,9 @@ def accounts_view(request):
                         )
                 elif upload_type == 'nysaves':
                     result = parse_nysaves_csv(file_obj, current_user, filename)
-                    success = f"Successfully uploaded {result['matched']} position(s) from {filename}"
+                    success = " ".join(filter(None, [
+                        f"Successfully uploaded {result['matched']} position(s) from {filename}.",
+                        replaced_note(result['replaced'])]))
                     warnings = []
                     if result['unmatched']:
                         unmatched = sorted(set(result['unmatched']))
@@ -2860,7 +2864,9 @@ def nysaves_import_submit(request):
 
     Body (text/plain JSON, to avoid a CORS preflight):
         {token, account_number, account_name, positions: [{portfolio_name, units}]}
-    Returns {ok, matched, unmatched, errors, upload_id} with CORS headers.
+    Returns {ok, matched, unmatched, errors, warnings, replaced, replaced_note,
+    upload_id} with CORS headers; replaced counts earlier same-day imports of
+    the account that this one replaced.
     """
     if request.method == 'OPTIONS':
         return _cors(HttpResponse(status=204))
@@ -2913,5 +2919,7 @@ def nysaves_import_submit(request):
         'unmatched': result['unmatched'],
         'errors': result['errors'],
         'warnings': result.get('warnings', []),
+        'replaced': result['replaced'],
+        'replaced_note': replaced_note(result['replaced']),
         'upload_id': str(result['upload'].id),
     }))
