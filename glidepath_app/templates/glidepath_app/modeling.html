@@ -65,6 +65,9 @@
             <div>
                 <p class="text-sm text-gray-600">Current Balance</p>
                 <p class="text-xl font-bold text-indigo-600 font-mono">${{ balance_info.total_balance|floatformat:2|intcomma }}</p>
+                {% if balance_info.pending_total %}
+                <p class="text-xs text-gray-500 mt-1">Includes ${{ balance_info.pending_total|floatformat:2|intcomma }} pending activity (not allocated)</p>
+                {% endif %}
                 {% if balance_info.upload_date %}
                 <p class="text-xs text-gray-500 mt-1">
                     As of {{ balance_info.upload_date|date:"M d, Y" }}

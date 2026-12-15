@@ -625,6 +625,8 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
             'category_details': [],
             'total_value': Decimal('0.00'),
             'pending_activity': [],
+            'pending_total': 0.0,
+            'invested_total': 0.0,
         }
 
     # Get account numbers and symbols from portfolio
@@ -835,7 +837,12 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
             category_breakdown['Unknown'] += value
 
     # Calculate total value
-    total_value = sum(ticker_breakdown.values()) if ticker_breakdown else Decimal('0')
+    # `invested_total` (no pending activity) is the base for allocation
+    # percentages and rebalancing; `total_value` also includes pending activity
+    # so it matches the brokerage's account total.
+    invested_total = sum(ticker_breakdown.values()) if ticker_breakdown else Decimal('0')
+    pending_total = sum((Decimal(str(p['value'])) for p in pending_activity), Decimal('0'))
+    total_value = invested_total + pending_total
 
     # Calculate target allocations from glidepath rule if available
     # Do this BEFORE formatting so we can add missing categories
@@ -899,7 +906,7 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
         subtotal_float = float(details['total'])
 
         # Calculate current percentage (always, even without glidepath rule)
-        current_pct = (subtotal_float / float(total_value) * 100) if total_value > 0 else 0
+        current_pct = (subtotal_float / float(invested_total) * 100) if invested_total > 0 else 0
 
         formatted_category_details.append({
             'category': details.get('category_name', category_key),  # Use category_name for display
@@ -925,7 +932,7 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
     # Add target and difference information to category details if we have a matching rule
     if matching_rule:
         # Convert total_value to float for calculations to avoid Decimal/float type issues
-        total_value_float = float(total_value)
+        total_value_float = float(invested_total)
 
         for category_item in formatted_category_details:
             category_name = category_item['category']
@@ -977,6 +984,8 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
         'target_category_breakdown': target_category_breakdown,
         'category_details': formatted_category_details,
         'total_value': float(total_value),
+        'invested_total': float(invested_total),
+        'pending_total': float(pending_total),
         'current_year': current_year,
         'year_born': portfolio.year_born,
         'retirement_age': portfolio.retirement_age,
@@ -1125,7 +1134,8 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
             'message': 'No glidepath rule assigned or retirement age not set'
         }
 
-    total_value = analysis_data['total_value']
+    # Pending activity is excluded from rebalance math.
+    total_value = analysis_data.get('invested_total', analysis_data['total_value'])
     if total_value <= 0:
         return {
             'recommendations': [],
@@ -1139,9 +1149,18 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
     all_categories = []
     any_category_exceeded = False
 
+    notes = []
     for category_item in analysis_data['category_details']:
         category_name = category_item['category']
         asset_class = category_item['asset_class']
+        if category_name in ('Other', 'Unknown') and category_item['subtotal'] < 0:
+            # A negative unmapped bucket (e.g. margin cash) would otherwise turn
+            # into a "buy" of it. Never trade Unknown/Other upward.
+            notes.append(
+                f"{category_name} holds a negative balance "
+                f"(${category_item['subtotal']:,.2f}) and was left out of the plan."
+            )
+            continue
         actual_pct = category_item.get('current_pct', 0)
         target_pct = category_item.get('target_pct', 0)
         actual_dollar = category_item['subtotal']
@@ -1444,4 +1463,5 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
         'total_buys': _from_cents(total_buys),
         'total_sells': _from_cents(total_sells),
         'net_balanced': total_sells == total_buys,
+        'notes': notes,
     }

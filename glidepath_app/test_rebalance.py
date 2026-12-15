@@ -57,11 +57,27 @@ class PendingActivityTests(TestCase):
 
     def test_analysis_excludes_pending_activity(self):
         a = get_portfolio_analysis(self._portfolio())
-        self.assertEqual(a["total_value"], 10000.0)
+        # Total matches the account total (pending included); allocation uses
+        # the invested total without it.
+        self.assertEqual(a["total_value"], 8500.0)
+        self.assertEqual(a["invested_total"], 10000.0)
+        self.assertEqual(a["pending_total"], -1500.0)
         self.assertNotIn("Unknown", a["category_breakdown"])
         self.assertEqual([c["category"] for c in a["category_details"] if c["category"] == "Unknown"], [])
         self.assertEqual(len(a["pending_activity"]), 1)
         self.assertEqual(a["pending_activity"][0]["value"], -1500.0)
+
+    def test_negative_unmapped_row_is_never_bought(self):
+        pf = build_portfolio(self.user, [
+            ("LC", "Large Cap", 6000, True),
+            ("GV", "Govt", 4000, True),
+            ("MARGINCASH", None, -1500, False),
+        ])
+        rb = calculate_rebalance_recommendations(pf, tolerance=2.0)
+        for r in rb["recommendations"]:
+            self.assertNotIn(r["category"], ("Unknown", "Other"))
+            self.assertNotEqual(r["action"] == "Buy" and r["category"], "Unknown")
+        self.assertTrue(rb["notes"])
 
     def test_rebalance_does_not_buy_unknown(self):
         rb = calculate_rebalance_recommendations(self._portfolio(), tolerance=2.0)

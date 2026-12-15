@@ -233,7 +233,7 @@
 
                 {% if analysis_data.pending_activity %}
                 <div class="mt-6 bg-amber-50 border border-amber-300 rounded-lg p-4 text-sm text-amber-900">
-                    <p class="font-semibold mb-2">Pending activity (not counted in allocation or rebalance)</p>
+                    <p class="font-semibold mb-2">Includes ${{ analysis_data.pending_total|floatformat:2 }} pending activity (not allocated or rebalanced)</p>
                     <ul>
                         {% for p in analysis_data.pending_activity %}
                         <li class="font-mono">{{ p.account_number }} &middot; {{ p.ticker }}: {{ p.value|floatformat:2 }}</li>
@@ -255,7 +255,8 @@
             <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
             {# Payloads go through |json_script (never |safe): account numbers and tickers #}
             {# come from user uploads and must not be able to break out of a <script>. #}
-            {{ analysis_data.total_value|json_script:"analysis-total-value" }}
+            {{ analysis_data.invested_total|json_script:"analysis-total-value" }}
+            {{ analysis_data.total_value|json_script:"analysis-account-total" }}
             {{ analysis_data.category_details|json_script:"analysis-category-details" }}
             {{ analysis_data.class_breakdown|json_script:"analysis-class-breakdown" }}
             {{ analysis_data.target_class_breakdown|json_script:"analysis-target-class-breakdown" }}
@@ -276,7 +277,7 @@
                 }
 
                 // Initialize total value display
-                document.getElementById('totalValue').textContent = '$' + formatNumber(readJsonScript('analysis-total-value'));
+                document.getElementById('totalValue').textContent = '$' + formatNumber(readJsonScript('analysis-account-total'));
 
                 // Initialize accordion header metrics and table values
                 document.addEventListener('DOMContentLoaded', function() {
@@ -586,6 +587,9 @@
         </div>
 
         {% if rebalance_data %}
+            {% for note in rebalance_data.notes %}
+                <div class="bg-yellow-50 border-l-4 border-yellow-400 p-4 mb-4"><p class="text-yellow-700">{{ note }}</p></div>
+            {% endfor %}
             {% if rebalance_data.message %}
                 <!-- No rebalancing possible message -->
                 <div class="bg-yellow-50 border-l-4 border-yellow-400 p-4">

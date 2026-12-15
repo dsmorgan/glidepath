@@ -510,6 +510,8 @@ class Portfolio(models.Model):
 
         return {
             'total_balance': analysis.get('total_value', 0),
+            # Pending activity is part of total_balance but is not allocated.
+            'pending_total': analysis.get('pending_total', 0),
             # Current dollar value by asset class (includes "Other"/"Unknown").
             'allocation': analysis.get('class_breakdown', {}),
             'upload_date': upload_date,
