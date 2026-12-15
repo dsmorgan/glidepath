@@ -121,14 +121,14 @@ class RunJobTests(SimpleTestCase):
         push.assert_called_once_with("BACKUP_DB", True, "OK", None)
         self.assertIn("hello", "\n".join(logs.output))
 
-    def test_failure_is_contained_and_pushes_down_with_last_line(self):
+    def test_failure_is_contained_and_pushes_down_with_class_name(self):
         push = mock.Mock()
         code = "import sys; print('working'); sys.stderr.write('CommandError: disk full\\n'); sys.exit(1)"
         with self.assertLogs("glidepath_app.scheduler", level=logging.ERROR):
             self.assertFalse(scheduler.run_job(ScriptJob(code), push=push))
         name, ok, message, _ = push.call_args.args
         self.assertFalse(ok)
-        self.assertEqual(message, "exit code 1: CommandError: disk full")
+        self.assertEqual(message, "failed (CommandError)")
 
     def test_push_message_never_uses_stdout(self):
         # stdout can carry user data; only stderr feeds the push message.
@@ -136,7 +136,7 @@ class RunJobTests(SimpleTestCase):
         code = "import sys; print('capuser ACCT-98765'); sys.exit(1)"
         with self.assertLogs("glidepath_app.scheduler", level=logging.ERROR):
             self.assertFalse(scheduler.run_job(ScriptJob(code), push=push))
-        self.assertEqual(push.call_args.args[2], "exit code 1")
+        self.assertEqual(push.call_args.args[2], "failed")
 
     def test_hung_job_is_killed_at_timeout_and_reported(self):
         push = mock.Mock()
@@ -145,7 +145,7 @@ class RunJobTests(SimpleTestCase):
         self.assertFalse(ok)
         _, ok, message, _ = push.call_args.args
         self.assertFalse(ok)
-        self.assertIn("timed out after 1s", message)
+        self.assertEqual(message, "timeout")
 
     def test_job_that_cannot_start_is_a_failure(self):
         job = ScriptJob("")
@@ -153,7 +153,7 @@ class RunJobTests(SimpleTestCase):
         push = mock.Mock()
         with self.assertLogs("glidepath_app.scheduler", level=logging.ERROR):
             self.assertFalse(scheduler.run_job(job, push=push))
-        self.assertIn("could not start", push.call_args.args[2])
+        self.assertEqual(push.call_args.args[2], "start failed (FileNotFoundError)")
 
     def test_stop_lets_running_job_finish_without_signaling_it(self):
         stop = threading.Event()
@@ -180,7 +180,7 @@ class RunJobTests(SimpleTestCase):
             ok = scheduler.run_job(ScriptJob("import time; time.sleep(60)"),
                                    push=push, stop=stop, grace=1)
         self.assertFalse(ok)
-        self.assertIn("after the stop request; killed", push.call_args.args[2])
+        self.assertEqual(push.call_args.args[2], "stopped")
 
     def test_real_manage_py_command_runs(self):
         push = mock.Mock()
@@ -373,7 +373,7 @@ class CaptureYearEndPickTests(TestCase):
         self.assertIn("16.5 days from the year end, so", out)
         self.assertIn("may differ", out)
         self.assertIn("Recorded 1 value(s) more than 7 days", error)
-        self.assertIn("capuser ****A1 (16.5 days)", out)
+        self.assertIn(f"user {self.user.id} **** (16.5 days)", out)
 
     def test_error_message_has_no_usernames_or_account_numbers(self):
         # The scheduler forwards the error text to Uptime Kuma.
@@ -384,7 +384,7 @@ class CaptureYearEndPickTests(TestCase):
         for secret in ("capuser", "ACCT", "98765", "8765", "A1"):
             self.assertNotIn(secret, error)
         # The details stay in the output, with account numbers masked.
-        self.assertIn("capuser ****8765", out)
+        self.assertIn(f"user {self.user.id} ****8765", out)
         self.assertNotIn("ACCT-98765", out)
 
     def test_explicit_final_or_year_records_far_upload(self):
