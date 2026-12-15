@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed (2026-12-15)
+Accepted (2026-12-15)
 
 Amends ADR-0005: values may carry an account and a symbol together, and
 portfolios count values and cash flows by member.
