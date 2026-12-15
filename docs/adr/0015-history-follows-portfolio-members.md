@@ -4,9 +4,8 @@
 
 Proposed (2026-12-15)
 
-Amends ADR-0005: `HistoricalValue` may now carry an account number and a
-symbol together, and a portfolio counts values and cash flows by member
-rather than by account number.
+Amends ADR-0005: values may carry an account and a symbol together, and
+portfolios count values and cash flows by member.
 
 ## Context
 
@@ -21,80 +20,93 @@ single holdings. Issue #114 lists what goes wrong:
   cash flows.
 - A year where one member has no value is summed as if complete, and the
   flow-adjusted benchmark can start from that understated total.
-- `capture_year_end_values` skipped an upload whose total was zero or less
-  without saying so.
 
-A symbol-only value can't fix the first two: it is one user-wide total per
-symbol and doesn't say which account the fund was in.
+A fund-only value can't fix the first two: it names no account.
 
 ## Decision
 
 - **Holding entries.** `HistoricalValue` allows an account number and a symbol
   together: that holding's Dec 31 value in that account. The check
-  constraint (migration 0041) now only requires one of the two. The
-  existing unique key (user, year, account number, symbol) keeps one value
-  per holding.
+  constraint (migration 0041) now only requires one of the two; reversing
+  0041 refuses while holding entries exist. Year-end values may be $0 (an
+  emptied or closed account); negatives are refused.
 - **Capture records holdings.** `capture_year_end_values` records the account
-  entry and, from the same upload, one holding entry per symbol whose total
-  is above zero. An account that already has its account entry gets only
-  its holding entries, and only from an upload within 7 days of the year
-  end that no newer export left out. Nothing is overwritten.
+  entry and, from the same upload and in the same transaction, one holding
+  entry per symbol above zero. Blank symbols and pending activity get none,
+  and the output gives the difference when the holdings don't add up to the
+  account value. An account that already has its account entry gets only
+  its missing holding entries, from an upload within 7 days of the year end
+  that no newer export left out. Nothing is overwritten.
+- **Holding entries are parts, never a stand-in.** A year's holding entries
+  are the account's *complete* list only when the account entry exists and
+  they add up to it, apart from what capture leaves out. Holding entries
+  never replace a missing account entry, for a portfolio or the household.
 - **Portfolio values follow members** (`history_service._portfolio_series`):
-  - A whole-account member counts its account entry, else the sum of its
-    holding entries. Symbol-only entries never stand in for it.
-  - A symbol-level member account counts its member symbols' holding entries
-    when the account has holding entries that year; a member symbol missing
-    from them wasn't held and counts as zero. Without holding entries, it
-    counts the account entry only if the portfolio lists every holding in the
-    account's current snapshot (or the account has no snapshot), so
-    portfolios built before ADR-0013 keep their history. Otherwise
-    symbol-only entries fill in, as before.
-  - Today's live point is the member holdings' current value, the same basis.
-- **Cash flows.** Flows are recorded per account, so a portfolio counts them
-  only for accounts it holds whole by the rules above. Flows of an account
-  it holds only part of are left out of its totals and benchmark, and the
-  History section names the account. Glidepath doesn't prorate them.
+  - A whole-account member counts its account entry. Fund-only entries never
+    stand in for it.
+  - A symbol-level member account counts its account entry in a year the
+    portfolio held every holding of the account. That is judged from the
+    year's own evidence: the complete holding list, else the account's
+    upload closest to that year end. Cash-like, pending and $0 positions
+    don't count as holdings. With no evidence for the year, the account
+    entry counts and the year is marked *approximate*, so portfolios built
+    before ADR-0013 keep their history.
+  - Otherwise each member symbol counts its holding entry. A symbol the
+    evidence shows wasn't held (absent from a complete list or from the
+    year-end upload) counts as not held, not as $0. Else its fund-only entry
+    fills in, unless some account has a holding entry for that symbol that
+    year. Else it is missing. An account value the rule doesn't use is
+    reported on the page.
+  - A zero total shows no value. Today's point is the member holdings'
+    current value.
+- **Cash flows.** Flows are recorded per account, so a portfolio counts an
+  account's flows only in years it held the whole account by the same
+  per-year rule. Other years' flows are left out and named. When left-out
+  flows fall after the benchmark's start, the benchmark is hidden: the
+  portfolio's growth would include money the benchmark never got.
+  Glidepath doesn't prorate flows.
 - **Incomplete years.** A member (a whole account, or one symbol of a
   symbol-level account) exists from the first to the last year with
-  evidence of it: a value, an upload that holds it, or, for a whole account,
-  a cash flow. A completed year inside that span without a value is flagged
-  "partial" and lists the missing members. Before its first evidence a member
-  is treated as not yet held. The flow-adjusted benchmark starts at the
-  first year that isn't flagged, and the page says when it skipped one.
-- **Household totals** on the History page count each account once (its
-  account entry, else its holding entries) plus symbol-only entries as they
-  are, and flag years the same way. Two portfolios that both include an
-  account whole each show it, which is right for each portfolio; only the
-  household total sums across accounts, and it never sums portfolios.
+  evidence of it: a value, an upload where it has a positive value, or an
+  account value, holding entries or cash flow showing the account existed.
+  A completed year in that span without a value is flagged "partial" with
+  the missing members; the current year never is. Outside the span a member
+  is not yet held, or closed. The benchmark starts at the first unflagged
+  year with a value, and the page says why when it starts late or not at
+  all.
+- **Household totals** on the History page count each account once, through
+  its account entry, plus fund-only entries except where some account has
+  a holding entry for that symbol and year (the page warns). Years are
+  flagged the same way. Two portfolios that both include an account whole
+  each show it, which is right for each; the household total sums
+  accounts, never portfolios.
 
 ## Consequences
 
 - A partial portfolio's past matches what it holds, and two portfolios that
   split an account add up to the account.
-- Partial portfolios show no value for years captured before this change
-  until holding entries exist. Running
-  `capture_year_end_values --year <year>` adds them from uploads still near
-  that year end; older years need holding values entered by hand or by CSV.
-  Those years are flagged when uploads show the holding existed then.
-- The benchmark for a partial portfolio misses contributions that went into
-  the member funds, so it can read low. The page says so.
-- "Holds every holding" is judged on the current snapshot, so a portfolio
-  that later leaves out a new fund stops using account entries for its past
-  years. That is the ADR-0013 rule applied to history.
-- Symbol-only entries keep their ambiguity: the household total adds them to
-  account entries, and the page warns against entering both for one fund.
-- The History page lists holding entries apart from account entries, folded
-  by default, so captures don't bury the account rows.
+- Years captured before this change have no holding entries. A partial
+  portfolio uses the account value only for years with no evidence, marked
+  approximate; for years with a year-end upload showing other holdings it
+  shows no value and flags the year until holding entries exist.
+  `capture_year_end_values --year <year> --holdings-only` adds them from
+  uploads still near that year end; older years need holding values
+  entered by hand or by CSV.
+- An approximate year can still overstate a partial portfolio; the badge
+  says so.
+- A partial portfolio's benchmark is hidden when it would miss
+  contributions.
+- Fund-only entries keep some ambiguity: the household total still adds them
+  to account entries when no holding entry exists for the symbol.
 
 ## Alternatives considered
 
-- **Prorate the account entry by the holding's share.** Needs the holding's
-  share at the year end, which is what a holding entry stores directly.
+- **Prorate account values or cash flows by holding share.** The share is
+  what a holding entry stores directly, and contributions often go to one
+  fund, so a prorated flow would be wrong unseen.
 - **Record holding entries only for symbol-level members.** Membership
-  changes later; a portfolio that switches to single holdings would have no
-  past values. Recording every holding costs a few rows per account per year.
-- **Prorate cash flows by holding share.** Contributions often go to one fund,
-  so a share-based split would be wrong in a way nobody sees. Leaving them
-  out with a note is honest.
+  changes later, and every holding costs only a few rows a year.
+- **Judge "every holding" by today's snapshot.** One new fund or $0 cash
+  row would wipe a legacy portfolio's history.
 - **Drop the benchmark when any year is partial.** Loses the comparison for
   every complete year after a gap.

@@ -3,6 +3,19 @@
 from django.db import migrations, models
 
 
+def refuse_with_holding_entries(apps, schema_editor):
+    """Reversing restores the account-XOR-symbol check, which every holding
+    entry (account and symbol together) would fail."""
+    HistoricalValue = apps.get_model("glidepath_app", "HistoricalValue")
+    count = (HistoricalValue.objects.exclude(account_number="")
+             .exclude(symbol="").count())
+    if count:
+        raise RuntimeError(
+            f"Can't reverse 0041: {count} year-end holding value(s) have both an "
+            "account number and a symbol, which the old check constraint "
+            "forbids. Delete them first (back up the database), then reverse.")
+
+
 class Migration(migrations.Migration):
 
     dependencies = [
@@ -18,4 +31,6 @@ class Migration(migrations.Migration):
             model_name='historicalvalue',
             constraint=models.CheckConstraint(condition=models.Q(models.Q(('account_number', ''), _negated=True), models.Q(('symbol', ''), _negated=True), _connector='OR'), name='historicalvalue_account_or_symbol'),
         ),
+        # Last, so that reversing checks before the old constraint returns.
+        migrations.RunPython(migrations.RunPython.noop, refuse_with_holding_entries),
     ]

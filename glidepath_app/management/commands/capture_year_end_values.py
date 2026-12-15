@@ -19,8 +19,11 @@ push reports it, and you can correct the value on the History page.
 
 Next to each account entry the command records one holding entry per symbol
 in the same upload (account number and symbol, ADR-0015), so a portfolio that
-holds part of an account gets that part's year-end value. Symbols whose total
-is zero or less get no holding entry. An account that already has its account
+holds part of an account gets that part's year-end value. Blank symbols,
+pending activity and symbols totaling zero or less get no holding entry; when
+the holding entries don't add up to the account entry, the output says by how
+much. The account entry and its holding entries are written in one
+transaction. An account that already has its account
 entry but no holding entries gets its holding entries only, and only from an
 upload within 7 days of the year end that a newer export didn't leave out
 (``--year <year> --holdings-only`` backfills them for a past year while the
@@ -43,8 +46,10 @@ from decimal import Decimal
 from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
+from django.db import transaction
+
 from glidepath_app.account_services import (
-    missing_from_newer_exports, missing_note,
+    is_pending_activity_symbol, missing_from_newer_exports, missing_note,
 )
 from glidepath_app.models import (
     AccountPosition, AccountUpload, HistoricalValue, User,
@@ -165,30 +170,41 @@ class Command(BaseCommand):
 
     def holding_totals(self, account_number, upload) -> dict:
         """{symbol: Decimal} for the account's positions in ``upload`` whose
-        symbol totals more than zero. Several rows for one symbol add up."""
+        symbol totals more than zero. Several rows for one symbol add up.
+        Blank symbols and pending activity (not a holding) are left out."""
         totals = {}
         for position in AccountPosition.objects.filter(
                 upload=upload, account_number=account_number):
             symbol = (position.symbol or "").strip()
-            if not symbol:
+            if not symbol or is_pending_activity_symbol(symbol):
                 continue
             totals[symbol] = totals.get(symbol, Decimal("0")) + (
                 position.current_value_decimal or Decimal("0"))
         return {s: v for s, v in totals.items() if v > 0}
 
-    def record_holdings(self, user, year, account_number, upload) -> int:
+    def record_holdings(self, user, year, account_number, upload, total) -> int:
         """Create the missing holding entries for the account from ``upload``;
-        returns how many were created. Never overwrites an entry."""
+        returns how many were created. Never overwrites an entry. When it
+        creates any, says by how much the upload's holdings fall short of (or
+        exceed) the account ``total``."""
+        holdings = self.holding_totals(account_number, upload)
         existing = set(HistoricalValue.objects.filter(
             user=user, year=year, account_number=account_number,
         ).exclude(symbol="").values_list("symbol", flat=True))
         rows = [
             HistoricalValue(user=user, year=year, account_number=account_number,
                             symbol=symbol, value=value.quantize(Decimal("0.01")))
-            for symbol, value in self.holding_totals(account_number, upload).items()
+            for symbol, value in holdings.items()
             if symbol not in existing
         ]
         HistoricalValue.objects.bulk_create(rows)
+        difference = (total - sum(holdings.values(), Decimal("0"))).quantize(Decimal("0.01"))
+        if rows and difference:
+            self.stdout.write(
+                f"  user {user.id} {year} {_mask(account_number)}: holding values "
+                f"differ from the account value by {difference} (pending "
+                f"activity, blank symbols, or holdings of zero or less)."
+            )
         return len(rows)
 
     def _holdings_only(self, user, year, account_number, candidates,
@@ -200,13 +216,14 @@ class Command(BaseCommand):
         for upload in candidates:
             if gap_days(upload, year_end) > MAX_GAP_DAYS:
                 return 0
-            if self.account_total(user, account_number, upload, quiet=True) is None:
+            total = self.account_total(user, account_number, upload, quiet=True)
+            if total is None:
                 continue
             if missing_from_newer_exports(
                     user, {account_number: upload}, before=window_end
             ).get(account_number) is not None:
                 return 0
-            added = self.record_holdings(user, year, account_number, upload)
+            added = self.record_holdings(user, year, account_number, upload, total)
             if added:
                 self.stdout.write(
                     f"  user {user.id} {year} {_mask(account_number)}: account "
@@ -243,9 +260,6 @@ class Command(BaseCommand):
                 recorded = HistoricalValue.objects.filter(
                     user=user, year=year, account_number=account_number)
                 has_value = recorded.filter(symbol="").exists()
-                if has_value and recorded.exclude(symbol="").exists():
-                    skipped += 1
-                    continue
                 if options["holdings_only"] and not has_value:
                     continue
                 candidates = by_closeness(
@@ -259,9 +273,9 @@ class Command(BaseCommand):
                 )
                 if has_value:
                     # The account entry exists (a manual backfill, or a
-                    # capture from before holding entries): add holding
-                    # entries only from a close upload no newer export left
-                    # out, and stay quiet otherwise.
+                    # capture from before holding entries): add the missing
+                    # holding entries only from a close upload no newer
+                    # export left out, and stay quiet otherwise.
                     added = self._holdings_only(user, year, account_number,
                                                 candidates, year_end, window_end)
                     if added:
@@ -318,12 +332,13 @@ class Command(BaseCommand):
                         f"January {WINDOW_LAST_DAY} run records the best one)."
                     )
                     continue
-                HistoricalValue.objects.create(
-                    user=user, year=year, account_number=account_number,
-                    value=total.quantize(Decimal("0.01")),
-                )
+                with transaction.atomic():
+                    HistoricalValue.objects.create(
+                        user=user, year=year, account_number=account_number,
+                        value=total.quantize(Decimal("0.01")),
+                    )
+                    added = self.record_holdings(user, year, account_number, chosen, total)
                 created += 1
-                added = self.record_holdings(user, year, account_number, chosen)
                 holdings_created += added
                 self.stdout.write(
                     f"  user {user.id} {year} {_mask(account_number)}: recorded "

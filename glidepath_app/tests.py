@@ -1651,17 +1651,28 @@ class HistoryTests(TestCase):
         # 2022: 1000 * 99/100 (return spans the gap) + 10000 (carried 2021 flow)
         self.assertEqual(sim[2022], Decimal("10990"))
 
-    def test_add_value_rejects_zero_and_negative(self):
+    def test_add_value_takes_zero_but_rejects_negative(self):
         from .models import HistoricalValue
         self._login()
-        for bad in ("0", "-5000"):
-            resp = self.client.post(reverse("history"), {
-                "action": "add_value", "year": "2023",
-                "account_number": "A1", "value": bad,
-            })
-            self.assertEqual(resp.status_code, 200)
-            self.assertContains(resp, "greater than zero")
+        # A year-end value may be 0 (an emptied or closed account, #114);
+        # a negative one is refused.
+        resp = self.client.post(reverse("history"), {
+            "action": "add_value", "year": "2023",
+            "account_number": "A1", "value": "-5000",
+        })
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, "can&#x27;t be negative")
         self.assertFalse(HistoricalValue.objects.filter(user=self.user).exists())
+        resp = self.client.post(reverse("history"), {
+            "action": "add_value", "year": "2023", "account_number": "A1", "value": "0",
+        })
+        self.assertEqual(resp.status_code, 302)
+        for bad in ("0", "-5"):
+            resp = self.client.post(reverse("history"), {
+                "action": "add_flow", "year": "2023", "flow_type": "contribution",
+                "amount": bad,
+            })
+            self.assertContains(resp, "greater than zero")
 
     def test_validation_messages_are_friendly(self):
         self._login()

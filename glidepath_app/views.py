@@ -1075,11 +1075,13 @@ def history_view(request):
             raise ValueError("Year must be between 1900 and 2100.")
         return year
 
-    def _amount(field):
+    def _amount(field, allow_zero=False):
         amount = _parse_money(request.POST.get(field))
         if amount is None:
             raise ValueError("Enter a valid dollar amount (e.g. 12345.67).")
-        if amount <= 0:
+        if allow_zero and amount < 0:
+            raise ValueError("Amount can't be negative (enter 0 for an emptied account).")
+        if not allow_zero and amount <= 0:
             raise ValueError("Amount must be greater than zero.")
         return amount
 
@@ -1095,7 +1097,7 @@ def history_view(request):
                 HistoricalValue.objects.update_or_create(
                     user=current_user, year=_year(),
                     account_number=account, symbol=symbol,
-                    defaults={'value': _amount('value')},
+                    defaults={'value': _amount('value', allow_zero=True)},
                 )
             elif action == 'delete_value':
                 HistoricalValue.objects.filter(
@@ -1202,7 +1204,7 @@ def history_view(request):
     def _bucket(year):
         return years.setdefault(year, {
             'year': year, 'values': [], 'holdings': [], 'value_total': None,
-            'missing': [], 'flows': [],
+            'missing': [], 'fund_overlaps': [], 'flows': [],
             'contributions': Decimal('0'), 'withdrawals': Decimal('0'),
         })
 
@@ -1210,6 +1212,7 @@ def history_view(request):
         bucket = _bucket(year)
         bucket['value_total'] = household['total']
         bucket['missing'] = household['missing']
+        bucket['fund_overlaps'] = household['fund_overlaps']
     for entry in values:
         bucket = _bucket(entry.year)
         if entry.account_number and entry.symbol:
@@ -1257,6 +1260,7 @@ def history_csv_template(request):
         "Year,Type,Account Number,Symbol,Label,Amount\n"
         "2023,value,224191631,,,150000.00\n"
         "2023,value,,VTI,,25000.00\n"
+        "2023,value,X12345678,VXUS,,8000.00\n"
         "2023,contribution,224191631,,Annual contribution,6500\n"
         "2024,withdrawal,NYS-001,,Fall 2024 semester,15000\n"
     )
