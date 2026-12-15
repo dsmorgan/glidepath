@@ -252,8 +252,10 @@ def run_job(job: Job, environ=None, push=push_status, stop: threading.Event = No
             elif proc.returncode < 0:
                 message = f"ended by signal {-proc.returncode}"
             else:
-                # A CommandError ends up as the last line on stderr.
-                detail = _last_line("".join(errs)) or _last_line("".join(outs))
+                # A CommandError ends up as the last line on stderr. Never
+                # take stdout: it can hold user data (names, account numbers)
+                # that must not reach the push monitor.
+                detail = _last_line("".join(errs))
                 message = f"exit code {proc.returncode}" + (f": {detail}" if detail else "")
     elapsed = time.monotonic() - started
     for label, parts in (("output", outs), ("error output", errs)):

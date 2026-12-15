@@ -589,7 +589,9 @@ it already recorded.
   does the same.
 
 Whenever a run records a value more than 7 days from the year end, it logs a
-warning and exits non-zero, so the job's push reports `down`. Check that value
+warning naming each account (account numbers masked to their last 4
+characters) and exits non-zero with only a count, so the job's push reports
+`down` without any account details. Check that value
 on the History page and correct it if needed.
 
 `refresh_fund_prices` fails for a provider when the provider has active funds
@@ -661,7 +663,8 @@ error output) to the container's log. For alerts, create an Uptime Kuma "Push"
 monitor per job and set `GLIDEPATH_JOB_PUSH_URL_<JOB>` (for example
 `GLIDEPATH_JOB_PUSH_URL_BACKUP_DB`) to its push URL. You can paste the URL as
 Kuma shows it, with `?status=up&msg=OK&ping=`: after each run the scheduler
-sets `status` to `up` or `down` and `msg` to `OK` or a short error, replacing
+sets `status` to `up` or `down` and `msg` to `OK` or a short error (the last
+line of the job's error output, never its regular output), replacing
 the values in the URL and keeping the other parameters. Each push has a
 5-second timeout. Set the monitor's heartbeat interval to a bit over 24 hours:
 Kuma then alerts on a `down` push and also when a push doesn't arrive at all

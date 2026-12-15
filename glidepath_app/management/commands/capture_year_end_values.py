@@ -66,6 +66,12 @@ def by_closeness(uploads, year_end):
     return sorted(uploads, key=key)
 
 
+def _mask(account_number: str) -> str:
+    """The account number with all but its last 4 characters hidden, for
+    output that ends up in logs."""
+    return "****" + str(account_number)[-4:]
+
+
 def _today() -> date:
     return datetime.now().date()
 
@@ -114,7 +120,7 @@ class Command(BaseCommand):
                 total += parsed or Decimal("0")
         if unparseable:
             self.stdout.write(self.style.WARNING(
-                f"  {user.username} {account_number}: {unparseable} "
+                f"  {user.username} {_mask(account_number)}: {unparseable} "
                 f"position(s) in {upload.filename} have unparseable values — "
                 f"not using that upload rather than recording an understated "
                 f"total."
@@ -162,7 +168,7 @@ class Command(BaseCommand):
                 if not candidates:
                     stale += 1
                     self.stdout.write(
-                        f"  {user.username} {account_number}: no upload in "
+                        f"  {user.username} {_mask(account_number)}: no upload in "
                         f"{year} window — skipped (closed account or backfill "
                         f"needed manually)."
                     )
@@ -176,7 +182,7 @@ class Command(BaseCommand):
                 if chosen is None:
                     unusable += 1
                     self.stdout.write(self.style.WARNING(
-                        f"  {user.username} {account_number}: none of its "
+                        f"  {user.username} {_mask(account_number)}: none of its "
                         f"{len(candidates)} upload(s) in the {year} window has "
                         f"a usable value — enter the year-end value manually "
                         f"on the History page."
@@ -186,7 +192,7 @@ class Command(BaseCommand):
                 if gap > MAX_GAP_DAYS and not final:
                     waiting += 1
                     self.stdout.write(
-                        f"  {user.username} {account_number}: closest upload "
+                        f"  {user.username} {_mask(account_number)}: closest upload "
                         f"({chosen.upload_datetime:%Y-%m-%d}) is {gap:.1f} days "
                         f"from the year end; waiting for a closer upload (the "
                         f"January {WINDOW_LAST_DAY} run records the best one)."
@@ -198,14 +204,14 @@ class Command(BaseCommand):
                 )
                 created += 1
                 self.stdout.write(
-                    f"  {user.username} {year} {account_number}: {total:.2f} "
+                    f"  {user.username} {year} {_mask(account_number)}: {total:.2f} "
                     f"(upload of {chosen.upload_datetime:%Y-%m-%d}, "
                     f"{gap:.1f} days from the year end)"
                 )
                 if gap > MAX_GAP_DAYS:
-                    far.append(f"{user.username} {account_number} ({gap:.1f} days)")
+                    far.append(f"{user.username} {_mask(account_number)} ({gap:.1f} days)")
                     self.stdout.write(self.style.WARNING(
-                        f"  {user.username} {year} {account_number}: the closest "
+                        f"  {user.username} {year} {_mask(account_number)}: the closest "
                         f"upload is {gap:.1f} days from the year end, so "
                         f"this value may differ from the real year-end value. "
                         f"Correct it on the History page if needed."
@@ -217,6 +223,12 @@ class Command(BaseCommand):
             f"{unusable} had no usable value; {waiting} waiting for a closer upload."
         ))
         if far:
+            self.stdout.write(self.style.WARNING(
+                f"Recorded more than {MAX_GAP_DAYS} days from the year end: "
+                + ", ".join(far)))
+            # Only a count here: the scheduler forwards this message to the
+            # push monitor (Uptime Kuma), which is outside the app, so it must
+            # not carry usernames or account numbers.
             raise CommandError(
                 f"Recorded {len(far)} value(s) more than {MAX_GAP_DAYS} days from "
-                f"the year end: {', '.join(far)}. Check them on the History page.")
+                f"the year end; see the command output and the History page.")

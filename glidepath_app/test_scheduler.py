@@ -130,6 +130,14 @@ class RunJobTests(SimpleTestCase):
         self.assertFalse(ok)
         self.assertEqual(message, "exit code 1: CommandError: disk full")
 
+    def test_push_message_never_uses_stdout(self):
+        # stdout can carry user data; only stderr feeds the push message.
+        push = mock.Mock()
+        code = "import sys; print('capuser ACCT-98765'); sys.exit(1)"
+        with self.assertLogs("glidepath_app.scheduler", level=logging.ERROR):
+            self.assertFalse(scheduler.run_job(ScriptJob(code), push=push))
+        self.assertEqual(push.call_args.args[2], "exit code 1")
+
     def test_hung_job_is_killed_at_timeout_and_reported(self):
         push = mock.Mock()
         with self.assertLogs("glidepath_app.scheduler", level=logging.ERROR):
@@ -285,7 +293,7 @@ class CaptureYearEndPickTests(TestCase):
 
     def setUp(self):
         from glidepath_app.models import User
-        self.user = User.objects.create(username="ye", email="ye@example.com")
+        self.user = User.objects.create(username="capuser", email="capuser@example.com")
 
     def upload(self, when, value, account="A1", symbols=("VTI",)):
         from glidepath_app.models import AccountPosition, AccountUpload
@@ -305,7 +313,7 @@ class CaptureYearEndPickTests(TestCase):
         error = None
         with mock.patch(CAPTURE + "._today", return_value=today):
             try:
-                call_command("capture_year_end_values", "--username", "ye", *args,
+                call_command("capture_year_end_values", "--username", "capuser", *args,
                              stdout=out)
             except CommandError as exc:
                 error = str(exc)
@@ -364,8 +372,20 @@ class CaptureYearEndPickTests(TestCase):
         self.assertEqual(value, Decimal("100.00"))
         self.assertIn("16.5 days from the year end, so", out)
         self.assertIn("may differ", out)
-        self.assertIn("more than 7 days", error)
-        self.assertIn("ye A1 (16.5 days)", error)
+        self.assertIn("Recorded 1 value(s) more than 7 days", error)
+        self.assertIn("capuser ****A1 (16.5 days)", out)
+
+    def test_error_message_has_no_usernames_or_account_numbers(self):
+        # The scheduler forwards the error text to Uptime Kuma.
+        self.upload(datetime(2025, 12, 10, 12, 0), "100", account="ACCT-98765")
+        self.upload(datetime(2025, 12, 12, 12, 0), "100")
+        _, out, error = self.capture("--final")
+        self.assertIn("Recorded 2 value(s) more than 7 days", error)
+        for secret in ("capuser", "ACCT", "98765", "8765", "A1"):
+            self.assertNotIn(secret, error)
+        # The details stay in the output, with account numbers masked.
+        self.assertIn("capuser ****8765", out)
+        self.assertNotIn("ACCT-98765", out)
 
     def test_explicit_final_or_year_records_far_upload(self):
         from glidepath_app.models import HistoricalValue
