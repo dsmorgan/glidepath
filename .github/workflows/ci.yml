@@ -30,3 +30,14 @@ jobs:
 
       - name: Run tests
         run: python manage.py test
+
+  css:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rebuild Tailwind CSS
+        run: scripts/build_css.sh
+
+      - name: Fail if the committed CSS is stale
+        run: git diff --exit-code -- glidepath_app/static/glidepath_app/tailwind.css

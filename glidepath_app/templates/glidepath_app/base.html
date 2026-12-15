@@ -4,8 +4,8 @@
 <head>
     <meta charset="utf-8">
     <title>{% block title %}Glidepath{% endblock %}</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script src="https://unpkg.com/htmx.org@1.9.9"></script>
+    <link rel="stylesheet" href="{% static 'glidepath_app/tailwind.css' %}">
+    <script src="{% static 'glidepath_app/htmx.min.js' %}"></script>
     <script src="{% static 'glidepath_app/chart.min.js' %}"></script>
     <script src="{% static 'glidepath_app/chartAdapter.js' %}"></script>
 </head>
