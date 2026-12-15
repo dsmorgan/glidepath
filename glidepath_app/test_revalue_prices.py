@@ -648,17 +648,48 @@ class PriceOverrideTests(RevalueTestCase):
         with mock.patch.dict(scraper_service.SCRAPERS, {"nysaves": lambda p: feed}):
             self.client.post(reverse("refresh_education_prices", args=[pf.id]))
         page = self.client.get(reverse("education_dashboard", args=[pf.id]))
-        self.assertContains(page, f"1 price(s) moved more than 25% from the imported "
-                                  f"prices and aren&#x27;t used yet: {GROWTH}.")
-        self.assertContains(page, "waiting for an admin to accept them")
+        self.assertContains(page, "A price change over 25% for your holdings is waiting "
+                                  "for an admin to accept it.")
         self.assertContains(page, "an admin can accept it on the Virtual Funds page")
         self.assertNotContains(page, "Accept selected prices")
-        # The read-only Virtual Funds page lists it without a control.
-        funds = self.client.get(reverse("virtual_funds"))
-        self.assertContains(funds, "Price changes to accept")
-        self.assertContains(funds, "An admin has to accept a price")
-        self.assertNotContains(funds, 'name="accept"')
-        self.assertNotContains(funds, "Accept selected prices")
+        self.assertNotContains(page, "aren&#x27;t used yet")
+
+    def test_owner_gets_no_notice_for_funds_only_others_hold(self):
+        """The pending list comes from every user's holdings: an owner who
+        doesn't hold the waiting fund hears nothing about it."""
+        other = User.objects.create(username="rv-other", email="rvo@example.com")
+        text = ("Account Number,Account Name,Portfolio Name,Units,Unit Price,Current Value\n"
+                f"NYS-9,Kid B,{BOND},4,50.00,\n")
+        upload = parse_nysaves_csv(_csv(text), other, "n.csv")["upload"]
+        AccountUpload.objects.filter(pk=upload.pk).update(as_of=_days_ago(10))
+        year = current_calendar_year()
+        pf = Portfolio.objects.create(
+            user=other, name="other", account_type="education", year_born=year - 8,
+            enrollment_age=18, retirement_age=65, annual_withdrawal=Decimal("1000"),
+            return_assumption=Decimal("5"))
+        PortfolioItem.objects.create(portfolio=pf, account_number="NYS-9", symbol=BOND_SLUG)
+        self.client.force_login(other)
+        day = timezone.localdate() - timedelta(days=1)
+        feed = {GROWTH: (Decimal("30.00"), day), BOND: (Decimal("51.00"), day)}
+        with mock.patch.dict(scraper_service.SCRAPERS, {"nysaves": lambda p: feed}):
+            self.client.post(reverse("refresh_education_prices", args=[pf.id]))
+        page = self.client.get(reverse("education_dashboard", args=[pf.id]))
+        self.assertContains(page, "updated 2 of 2 scraped fund(s).")
+        self.assertNotContains(page, "waiting for an admin")
+        self.assertNotContains(page, GROWTH)
+
+    def test_non_admin_virtual_funds_page_shows_no_pending_details(self):
+        self._refresh({GROWTH: "30.00"})
+        viewer = User.objects.create(username="rv-viewer", email="rvv@example.com")
+        for user in (viewer, self.user):
+            self.client.force_login(user)
+            page = self.client.get(reverse("virtual_funds"))
+            self.assertEqual(page.status_code, 200)
+            self.assertEqual([e["pending"] for e in page.context["providers"]],
+                             [[] for _ in page.context["providers"]])
+            for text in ("Price changes to accept", "Accept selected prices",
+                         'name="accept"', "+50%", "20.0000", "Imported Price"):
+                self.assertNotContains(page, text)
 
     def test_admin_refresh_says_where_to_accept(self):
         self.client.force_login(self.admin)

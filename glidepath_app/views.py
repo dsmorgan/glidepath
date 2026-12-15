@@ -2440,8 +2440,10 @@ def virtual_funds_view(request):
             'provider': provider,
             'funds': provider.virtual_funds.all(),
             # Prices past the change limit that wait for an admin (ADR-0014).
+            # Admins only: the list is derived from every user's holdings.
             'pending': pending_price_changes(
-                [fund for fund in provider.virtual_funds.all() if fund.is_active]),
+                [fund for fund in provider.virtual_funds.all() if fund.is_active])
+                if is_admin else [],
             'can_refresh': can_refresh,
             'minutes_ago': minutes_ago,
             'matrix_categories': matrix_categories,
@@ -2528,13 +2530,15 @@ def delete_virtual_fund(request, fund_id):
     return redirect('virtual_funds')
 
 
-def _refresh_provider_with_cooldown(provider, is_admin=True):
+def _refresh_provider_with_cooldown(provider, is_admin=True, own_funds=None):
     """Run a virtual-fund price refresh, honoring the cooldown.
 
     Returns (level, message) where level is 'info' (throttled), 'error', or
     'success'. Shared by the admin Virtual Funds page and the 529 dashboard;
     ``is_admin`` picks the wording for prices past the change limit (only an
-    admin can accept them).
+    admin can accept them). Admins get the fund names; anyone else gets a
+    generic notice, and only when one of ``own_funds`` (fund names their
+    portfolio holds) waits, since the list comes from every user's holdings.
     last_price_refresh is stamped only when prices were retrieved, so the cooldown
     blocks re-polling without blocking retries of failed/empty fetches.
     """
@@ -2570,15 +2574,15 @@ def _refresh_provider_with_cooldown(provider, is_admin=True):
     if result.get('undated'):
         summary += (f" {len(result['undated'])} price(s) had no date, so they don't "
                     "revalue holdings.")
-    if result.get('over_limit'):
-        summary += (f" {len(result['over_limit'])} price(s) moved more than "
-                    f"{PRICE_CHANGE_LIMIT * 100:.0f}% from the imported prices and "
-                    f"aren't used yet: {', '.join(result['over_limit'])}.")
-        if is_admin:
-            summary += (" If they're right, accept them under \"Price changes to "
-                        "accept\" on the Virtual Funds page.")
-        else:
-            summary += " They're waiting for an admin to accept them."
+    limit = f"{PRICE_CHANGE_LIMIT * 100:.0f}%"
+    if is_admin and result.get('over_limit'):
+        summary += (f" {len(result['over_limit'])} price(s) moved more than {limit} "
+                    "from the imported prices and aren't used yet: "
+                    f"{', '.join(result['over_limit'])}. If they're right, accept them "
+                    "under \"Price changes to accept\" on the Virtual Funds page.")
+    elif set(result.get('over_limit', [])) & set(own_funds or ()):
+        summary += (f" A price change over {limit} for your holdings is waiting for an "
+                    "admin to accept it.")
     return ('success', summary)
 
 
@@ -2668,7 +2672,10 @@ def refresh_education_prices(request, portfolio_id):
         request.session['edu_refresh_level'] = 'error'
         request.session['edu_refresh_message'] = "No 529 provider found for this portfolio's holdings."
     else:
-        level, message = _refresh_provider_with_cooldown(provider, is_admin)
+        own_funds = {position.virtual_fund.name for position
+                     in member_holdings(portfolio, upload_type='nysaves')['included']
+                     if position.virtual_fund}
+        level, message = _refresh_provider_with_cooldown(provider, is_admin, own_funds)
         request.session['edu_refresh_level'] = level
         request.session['edu_refresh_message'] = message
     return redirect('education_dashboard', portfolio_id=portfolio.id)

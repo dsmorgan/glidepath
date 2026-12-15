@@ -47,15 +47,16 @@ looks plausible. Otherwise it is the imported value.**
     older than the price (`PRICE_GAP_REIMPORT_DAYS`), a move that large may
     be real, so the warning asks for a re-import instead.
 - An admin can override the 25% bound. The Virtual Funds page lists each
-  fund whose current price some holding refuses only for the bound, with
-  the imported and new prices, their dates and the change. Accepting
-  selected prices records the shown price on the fund
+  fund whose current price some holding refuses only for the bound.
+  Accepting selected prices records the shown price on the fund
   (`accepted_unit_price`, `accepted_price_as_of`), and only if it is still
   the fund's price, so a refresh after the page loaded accepts nothing.
   Holdings imported before that date then use a price within 25% of the
   accepted one, so the next refresh doesn't refuse again. Future-dated and
-  undated prices can't be accepted. The 529 owner's refresh, the admin
-  refresh and the nightly job name the funds that wait.
+  undated prices can't be accepted. The list draws on every user's
+  holdings, so only admins see it; the admin refresh and the nightly job
+  name the funds that wait, and a 529 owner's refresh only says a change
+  to their own holdings waits for an admin.
 - A feed row without a price date stores no date (it never becomes
   today's), so it can't revalue anything.
 - Real tickers keep their imported value. Revaluing them needs a stored
