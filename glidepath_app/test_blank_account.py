@@ -42,7 +42,8 @@ class SubmitBlankAccountTests(TestCase):
                                 data=json.dumps(body))
 
     def test_blank_or_missing_account_number_is_refused(self):
-        for account_number in ("", "   ", " \t\n ", " ", None, 123, ["A1"], {"a": 1}):
+        for account_number in ("", "   ", " \t\n ", "\u00a0", "\u200b", "\ufeff", " \u200b ",
+                               "\u2060\u200d", None, 123, ["A1"], {"a": 1}):
             with self.subTest(account_number=account_number):
                 resp = self.post({"token": self.token, "account_number": account_number,
                                   "account_name": "Kid A", "positions": POSITIONS})
@@ -70,6 +71,13 @@ class SubmitBlankAccountTests(TestCase):
         self.assertEqual(resp.status_code, 200, resp.content)
         self.assertEqual(AccountPosition.objects.get().account_number, "X1234")
 
+    def test_zero_width_characters_are_removed_before_storing(self):
+        resp = self.post({"token": self.token, "account_number": "\u200bX12\u200d34\ufeff",
+                          "account_name": "Kid A", "positions": POSITIONS})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(AccountPosition.objects.get().account_number, "X1234")
+        self.assertEqual(Account.objects.get().account_number, "X1234")
+
 
 class CsvBlankAccountTests(TestCase):
     def setUp(self):
@@ -84,6 +92,22 @@ class CsvBlankAccountTests(TestCase):
                     parse_nysaves_csv(_csv_file(text), self.user, "n.csv")
                 self.assertIn("Income Portfolio row has no Account Number", str(cm.exception))
                 nothing_stored(self)
+
+    def test_a_zero_width_account_number_is_blank(self):
+        text = HEADER + "\u200b\ufeff,Kid A,Income Portfolio,10,5.00,\n"
+        with self.assertRaisesMessage(ValueError, "Income Portfolio row has no Account Number"):
+            parse_nysaves_csv(_csv_file(text), self.user, "n.csv")
+        nothing_stored(self)
+        text = HEADER + "\u200bX1234,Kid A,Income Portfolio,10,5.00,\n"
+        parse_nysaves_csv(_csv_file(text), self.user, "n.csv")
+        self.assertEqual(AccountPosition.objects.get().account_number, "X1234")
+
+    def test_header_names_are_stripped(self):
+        text = ("Account Number ,Account Name, Portfolio Name ,Units,Unit Price,Current Value\n"
+                "X1234,Kid A,Income Portfolio,10,5.00,\n")
+        result = parse_nysaves_csv(_csv_file(text), self.user, "n.csv")
+        self.assertEqual(result["matched"], 1)
+        self.assertEqual(AccountPosition.objects.get().account_number, "X1234")
 
     def test_blank_footer_rows_are_still_skipped(self):
         text = HEADER + "X1234,Kid A,Income Portfolio,10,5.00,\n,,,,,\n"
@@ -160,21 +184,22 @@ class BookmarkletBlankAccountTests(TestCase):
         }
 
     def test_send_stops_on_a_blank_account_number(self):
-        for account in (None, "", "   \n  "):
+        for account in (None, "", "   \n  ", "\u200b", " \ufeff\u2060 "):
             with self.subTest(account=account):
                 out = run_bookmarklet(self.code["bm-post-code"], account)
                 self.assertEqual(out["posts"], [])
                 self.assertEqual(out["alerts"], [NO_ACCOUNT_NUMBER])
 
     def test_send_posts_the_account_number(self):
-        out = run_bookmarklet(self.code["bm-post-code"], "  X1234 ")
+        out = run_bookmarklet(self.code["bm-post-code"], "  \u200bX1234 ")
         self.assertEqual(len(out["posts"]), 1)
         self.assertEqual(out["posts"][0]["account_number"], "X1234")
         self.assertEqual(out["posts"][0]["positions"][0]["units"], "1.5")
 
     def test_copy_as_csv_stops_on_a_blank_account_number(self):
-        out = run_bookmarklet(self.code["bm-csv-code"], "")
-        self.assertEqual(out["copied"], [])
-        self.assertEqual(out["alerts"], [NO_ACCOUNT_NUMBER])
+        for account in ("", "\u200b"):
+            out = run_bookmarklet(self.code["bm-csv-code"], account)
+            self.assertEqual(out["copied"], [])
+            self.assertEqual(out["alerts"], [NO_ACCOUNT_NUMBER])
         out = run_bookmarklet(self.code["bm-csv-code"], "X1234")
         self.assertIn("X1234,", out["copied"][0])

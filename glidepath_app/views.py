@@ -30,7 +30,7 @@ from .forms import ThrottledPasswordChangeForm, GlidepathRuleUploadForm, APISett
 from .models import GlidepathRule, RuleSet, APISettings, Fund, AssetCategory, User, IdentityProvider, Account, AccountUpload, AccountPosition, Portfolio, PortfolioAccount, PortfolioItem, AssumptionUpload, AssumptionData, SessionSettings, FundProvider, VirtualFund, ImportToken
 from .services import export_glidepath_rules, import_glidepath_rules, import_blackrock_assumptions
 from .ticker_service import query_ticker as query_ticker_service
-from .account_services import import_fidelity_csv, NYSAVES_UNSTORABLE_SUFFIX, import_etrade_csv, parse_nysaves_csv, ingest_nysaves_rows, replaced_note, get_portfolio_analysis, analyze_portfolio, float_payload, calculate_rebalance_recommendations, describe_unvalued, unvalued_warning, current_uploads, missing_from_newer_exports, sync_accounts, member_holdings, portfolio_membership, excluded_warning, Membership
+from .account_services import clean_account_number, import_fidelity_csv, NYSAVES_UNSTORABLE_SUFFIX, import_etrade_csv, parse_nysaves_csv, ingest_nysaves_rows, replaced_note, get_portfolio_analysis, analyze_portfolio, float_payload, calculate_rebalance_recommendations, describe_unvalued, unvalued_warning, current_uploads, missing_from_newer_exports, sync_accounts, member_holdings, portfolio_membership, excluded_warning, Membership
 from .scraper_service import refresh_virtual_fund_prices
 from .decorators import admin_required
 from . import import_tokens, oidc
@@ -2740,8 +2740,7 @@ def nysaves_import_submit(request):
     if user is None:
         return _cors(JsonResponse({'ok': False, 'error': IMPORT_TOKEN_REJECTED}, status=401))
 
-    account_number = payload.get('account_number')
-    account_number = account_number.strip() if isinstance(account_number, str) else ''
+    account_number = clean_account_number(payload.get('account_number'))
     account_name = payload.get('account_name')
     account_name = account_name.strip() if isinstance(account_name, str) else ''
     # A blank number would store positions under an empty account (#188):

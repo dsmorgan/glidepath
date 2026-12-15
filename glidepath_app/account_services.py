@@ -4,6 +4,7 @@ import csv
 import logging
 from datetime import date
 import re
+import unicodedata
 from io import StringIO
 from decimal import Decimal, ROUND_HALF_UP, ROUND_FLOOR
 from django.db import transaction
@@ -451,6 +452,18 @@ def import_etrade_csv(file_obj, user: User, filename: str) -> AccountUpload:
     return upload
 
 
+def clean_account_number(value) -> str:
+    """An account number with format characters removed, then stripped (#188).
+
+    Drops every Unicode format character (category Cf: zero-width space,
+    joiners, word joiner, BOM), which ``str.strip()`` keeps, so a number made
+    only of them counts as blank. Returns '' for anything but a string.
+    """
+    if not isinstance(value, str):
+        return ''
+    return ''.join(c for c in value if unicodedata.category(c) != 'Cf').strip()
+
+
 def _parse_money(value: str):
     """Parse a money/number string into a Decimal, or None (see money.parse_amount)."""
     return parse_amount(value)
@@ -500,6 +513,8 @@ def parse_nysaves_csv(file_obj, user: User, filename: str) -> dict:
     reader = csv.DictReader(StringIO(content))
     if not reader.fieldnames:
         raise ValueError("CSV file is empty")
+    # "Account Number " in the header must still name the column.
+    reader.fieldnames = [(h or '').strip() for h in reader.fieldnames]
 
     headers = {(h or '').strip() for h in reader.fieldnames}
     missing = [c for c in ("Account Number", "Portfolio Name", "Units") if c not in headers]
@@ -542,7 +557,7 @@ def ingest_nysaves_rows(rows, user: User, filename: str,
 
     for row in rows:
         portfolio_name = (row.get('Portfolio Name') or '').strip()
-        account_number = (row.get('Account Number') or '').strip()
+        account_number = clean_account_number(row.get('Account Number'))
         if not portfolio_name and not account_number:
             continue  # skip blank/footer rows
         total_rows += 1
