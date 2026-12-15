@@ -655,7 +655,9 @@ class Portfolio(models.Model):
             current snapshot's date), as_of_days, as_of_stale, as_of_missing,
             unmapped_positions (list of {'symbol', 'account_number', 'value'}),
             unvalued_positions (list of {'account_number', 'ticker', 'text'}:
-            holdings whose value is blank or unreadable, left out of the balance)
+            holdings whose value is blank or unreadable, left out of the balance),
+            excluded_positions (list of {'account_number', 'ticker', 'value'}:
+            holdings in member accounts that no portfolio includes)
         """
         from .account_services import get_portfolio_analysis
         from .file_dates import age_days
@@ -700,6 +702,8 @@ class Portfolio(models.Model):
             'as_of_missing': analysis.get('as_of_missing', False),
             'unmapped_positions': unmapped_positions,
             'unvalued_positions': analysis.get('unvalued', []),
+            # Holdings in member accounts that no portfolio includes (#113).
+            'excluded_positions': analysis.get('excluded_holdings', []),
         }
 
     def get_current_age(self):
@@ -740,6 +744,35 @@ class PortfolioItem(models.Model):
 
     def __str__(self) -> str:
         return f"{self.portfolio.name} - {self.account_number} - {self.symbol}"
+
+
+class PortfolioAccount(models.Model):
+    """A whole account in a portfolio, including holdings it gains later (#113).
+
+    The portfolio takes every position in the account's current snapshot, so
+    a fund bought after the portfolio was set up counts without editing it.
+    PortfolioItem rows remain the symbol-level alternative. The account must
+    belong to the portfolio's owner; the views only offer the owner's
+    accounts, and ``account_services.portfolio_membership`` ignores any row
+    that crosses owners.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    portfolio = models.ForeignKey(Portfolio, on_delete=models.CASCADE,
+                                  related_name="account_members")
+    account = models.ForeignKey(Account, on_delete=models.CASCADE,
+                                related_name="portfolio_memberships")
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["portfolio", "account"],
+                                    name="unique_portfolio_account"),
+        ]
+        ordering = ["account__account_number"]
+
+    def __str__(self) -> str:
+        # pk only: account numbers and portfolio names stay out of logs.
+        return f"PortfolioAccount {self.pk}"
 
 
 class HistoricalValue(models.Model):

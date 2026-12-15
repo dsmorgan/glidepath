@@ -328,7 +328,7 @@ the old image.
 
 Release note (Django auth, ADR-0008, #103): Glidepath now signs users in with
 Django's auth framework and verifies OIDC ID tokens with Authlib. Migration
-0038 keeps every user, password hash, role, disabled flag, and provider link
+0039 keeps every user, password hash, role, disabled flag, and provider link
 in place, and deletes all sessions, so **everyone signs in once after the
 upgrade**. Before you upgrade:
 

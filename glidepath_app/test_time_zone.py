@@ -197,7 +197,7 @@ class MigrationTests(TransactionTestCase):
             ('glidepath_app_account', 'updated_at'),
             ('glidepath_app_account', 'last_as_of'),
             ('glidepath_app_accountupload', 'as_of'),
-            # 0038 (ADR-0008) and the django-axes tables.
+            # 0039 (ADR-0008) and the django-axes tables.
             ('glidepath_app_user', 'last_login'),
             ('glidepath_app_signindevicefailure', 'attempt_time'),
             ('glidepath_app_stepupfailure', 'last_attempt'),
