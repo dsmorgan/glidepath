@@ -6,7 +6,7 @@ token; a fast hash is enough because the token is random, not a password.
 The plaintext exists once, in the response that creates it.
 
 Each user has at most one token per scope: issuing a new one deletes the
-old row. A scope is one import source (ImportToken.SCOPE_*, ADR-0014): the
+old row. A scope is one import source (ImportToken.SCOPE_*, ADR-0016): the
 token runs inside that site's page, so a leak there can't import another
 source's holdings. A token authenticates only for its scope, until it
 expires or is revoked, and only while its user is active. A token an admin created while acting as

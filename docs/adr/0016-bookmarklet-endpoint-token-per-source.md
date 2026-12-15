@@ -1,4 +1,4 @@
-# ADR-0014: One bookmarklet import endpoint, with a token per source
+# ADR-0016: One bookmarklet import endpoint, with a token per source
 
 ## Status
 

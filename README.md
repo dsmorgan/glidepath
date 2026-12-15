@@ -330,7 +330,7 @@ the old image.
 
 #### Upgrade
 
-Release note (generic bookmarklet endpoint, #128, ADR-0014): run `migrate`
+Release note (generic bookmarklet endpoint, #128, ADR-0016): run `migrate`
 (migration 0041 allows one import token per source). Existing NYSaves Send
 bookmarklets and tokens keep working unchanged. Fidelity has its own token,
 created on the Fidelity import page; a NYSaves token doesn't work there.

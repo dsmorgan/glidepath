@@ -1,4 +1,4 @@
-"""Bookmarklet import sources (#128, ADR-0014).
+"""Bookmarklet import sources (#128, ADR-0016).
 
 ``/import/<source>/submit/`` takes a JSON body from a bookmarklet:
 

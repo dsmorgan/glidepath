@@ -389,7 +389,7 @@ class ImportToken(models.Model):
 
     Only a SHA-256 of the token is stored, so a copy of the database yields
     no usable token; the plaintext is shown once, when it is created. A token
-    works only for its scope, one import source's endpoint (ADR-0014), until
+    works only for its scope, one import source's endpoint (ADR-0016), until
     it expires or is revoked, and only while its user is active. Each user
     has at most one per scope; issuing a new one deletes the old. See
     import_tokens.py.
