@@ -1,8 +1,9 @@
 """Snapshot each account's year-end value into HistoricalValue.
 
-Uploads are position exports valued on the day you upload them, not
-statements. So for each account the command uses the upload closest to
-midnight on January 1: the newest one on or before December 31, or the
+Uploads are position exports valued on their file date (``as_of``: the date
+the export was generated, or the upload time when the file has none), not
+statements. So for each account the command uses the upload whose as-of date
+is closest to midnight on January 1: the newest one on or before December 31, or the
 earliest January one if it is closer (or the only one). An upload whose total
 for the account is blank, zero, negative, or unparseable is passed over for
 the next-closest one; an account with no usable upload is reported as "no
@@ -19,8 +20,8 @@ push reports it, and you can correct the value on the History page.
 Existing entries are never overwritten — manual backfills win, and so does the
 first capture.
 
-Only uploads made during the target year (through January of the next year)
-qualify: an account whose newest upload is older than that — e.g. closed or
+Only uploads whose as-of date falls in the target year (through January of
+the next year) qualify: an account whose newest upload is older than that — e.g. closed or
 transferred — is skipped with a notice instead of being snapshotted at a
 stale value that would then stick forever.
 """
@@ -46,7 +47,7 @@ WINDOW_LAST_DAY = 21
 
 
 def _year_window(year: int):
-    """(start, year_end, end) of upload datetimes considered for the year's
+    """(start, year_end, end) of upload as-of datetimes considered for the year's
     Dec-31 value: [start, end) covers the year itself plus January of the next
     year, and ``year_end`` is midnight on January 1 between them."""
     start = datetime(year, 1, 1)
@@ -61,7 +62,7 @@ def by_closeness(uploads, year_end):
     """``uploads`` sorted from closest to midnight on January 1 to furthest.
     On a tie the December upload comes first."""
     def key(upload):
-        delta = upload.upload_datetime - year_end
+        delta = upload.as_of - year_end
         return (abs(delta.total_seconds()), delta.total_seconds() >= 0)
     return sorted(uploads, key=key)
 
@@ -77,7 +78,7 @@ def _today() -> date:
 
 
 def gap_days(upload, year_end) -> float:
-    return abs((upload.upload_datetime - year_end).total_seconds()) / 86400
+    return abs((upload.as_of - year_end).total_seconds()) / 86400
 
 
 class Command(BaseCommand):
@@ -160,8 +161,8 @@ class Command(BaseCommand):
                     AccountUpload.objects.filter(
                         user=user,
                         positions__account_number=account_number,
-                        upload_datetime__gte=window_start,
-                        upload_datetime__lt=window_end,
+                        as_of__gte=window_start,
+                        as_of__lt=window_end,
                     ).distinct(),
                     year_end,
                 )
@@ -193,7 +194,7 @@ class Command(BaseCommand):
                     waiting += 1
                     self.stdout.write(
                         f"  {user.username} {_mask(account_number)}: closest upload "
-                        f"({chosen.upload_datetime:%Y-%m-%d}) is {gap:.1f} days "
+                        f"({chosen.as_of:%Y-%m-%d}) is {gap:.1f} days "
                         f"from the year end; waiting for a closer upload (the "
                         f"January {WINDOW_LAST_DAY} run records the best one)."
                     )
@@ -205,7 +206,7 @@ class Command(BaseCommand):
                 created += 1
                 self.stdout.write(
                     f"  {user.username} {year} {_mask(account_number)}: {total:.2f} "
-                    f"(upload of {chosen.upload_datetime:%Y-%m-%d}, "
+                    f"(upload of {chosen.as_of:%Y-%m-%d}, "
                     f"{gap:.1f} days from the year end)"
                 )
                 if gap > MAX_GAP_DAYS:

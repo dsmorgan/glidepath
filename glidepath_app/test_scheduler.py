@@ -301,7 +301,7 @@ class CaptureYearEndPickTests(TestCase):
                                           upload_type="fidelity", filename="f.csv",
                                           entry_count=len(symbols))
         # upload_datetime is auto_now_add, so set it with update().
-        AccountUpload.objects.filter(id=up.id).update(upload_datetime=when)
+        AccountUpload.objects.filter(id=up.id).update(upload_datetime=when, as_of=when)
         for symbol in symbols:
             AccountPosition.objects.create(upload=up, account_number=account, symbol=symbol,
                                            description="", quantity="1", current_value=value)

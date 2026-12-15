@@ -9,6 +9,7 @@ from django.db import transaction
 from django.http import HttpResponse, JsonResponse, HttpResponseForbidden
 from django.shortcuts import render, redirect
 from django.urls import reverse
+from django.utils import timezone
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.http import require_POST, require_http_methods
 from django.views.decorators.csrf import csrf_exempt
@@ -19,10 +20,10 @@ from django.contrib.auth.hashers import check_password
 from .encryption import RECOVERY_COMMAND, development_key_in_use
 from .fields import development_key_values_exist
 from .forms import GlidepathRuleUploadForm, APISettingsForm, FundForm, UserForm, IdentityProviderForm, AccountUploadForm, PortfolioForm, AssumptionUploadForm, SessionSettingsForm, FundProviderForm, VirtualFundForm, VirtualFundCompositionFormSet
-from .models import GlidepathRule, RuleSet, APISettings, Fund, AssetCategory, User, IdentityProvider, AccountUpload, AccountPosition, Portfolio, PortfolioItem, AssumptionUpload, AssumptionData, SessionSettings, FundProvider, VirtualFund
+from .models import GlidepathRule, RuleSet, APISettings, Fund, AssetCategory, User, IdentityProvider, Account, AccountUpload, AccountPosition, Portfolio, PortfolioItem, AssumptionUpload, AssumptionData, SessionSettings, FundProvider, VirtualFund
 from .services import export_glidepath_rules, import_glidepath_rules, import_blackrock_assumptions
 from .ticker_service import query_ticker as query_ticker_service
-from .account_services import import_fidelity_csv, import_etrade_csv, parse_nysaves_csv, ingest_nysaves_rows, get_portfolio_analysis, calculate_rebalance_recommendations
+from .account_services import import_fidelity_csv, import_etrade_csv, parse_nysaves_csv, ingest_nysaves_rows, get_portfolio_analysis, calculate_rebalance_recommendations, current_uploads, sync_accounts
 from .scraper_service import refresh_virtual_fund_prices
 from .decorators import admin_required
 
@@ -544,8 +545,18 @@ def accounts_view(request):
     # Get all uploads for the current user
     if current_user:
         uploads = AccountUpload.objects.filter(user=current_user).order_by('-upload_datetime')
+        accounts = Account.objects.filter(user=current_user)
     else:
         uploads = AccountUpload.objects.none()
+        accounts = Account.objects.none()
+
+    from .file_dates import STALE_AFTER_DAYS, age_days, is_stale
+    now = timezone.now()
+    account_rows = [
+        {'account': a, 'age_days': age_days(a.last_as_of, now),
+         'stale': is_stale(a.last_as_of, now)}
+        for a in accounts
+    ]
 
     context = {
         'form': form,
@@ -553,6 +564,8 @@ def accounts_view(request):
         'success': success,
         'warning': warning,
         'uploads': uploads,
+        'account_rows': account_rows,
+        'stale_after_days': STALE_AFTER_DAYS,
         'current_user': current_user,
     }
 
@@ -611,7 +624,9 @@ def delete_account_upload(request, upload_id):
     current_user, is_admin = _acting_user(request)
     upload = AccountUpload.objects.filter(id=upload_id).first()
     if upload is not None and _can_access(upload, current_user, is_admin):
+        owner = upload.user
         upload.delete()
+        sync_accounts(owner)
     return redirect('accounts')
 
 
@@ -1240,14 +1255,16 @@ def education_dashboard(request, portfolio_id):
     analysis_data = get_portfolio_analysis(portfolio)
     projection = calculate_education_projection(portfolio)
 
-    # Per-virtual-fund holdings (latest upload per account), plus price staleness.
+    # Per-virtual-fund holdings (current snapshot per account, by file date),
+    # plus price staleness.
+    from .file_dates import is_stale
     holdings = []
     provider = None
-    for item in portfolio.items.all():
-        upload = AccountUpload.objects.filter(
-            user=portfolio.user, upload_type='nysaves',
-            positions__account_number=item.account_number
-        ).order_by('-upload_datetime').first()
+    items = list(portfolio.items.all())
+    snapshots = current_uploads(
+        portfolio.user, {item.account_number for item in items}, upload_type='nysaves')
+    for item in items:
+        upload = snapshots.get(item.account_number)
         if not upload:
             continue
         position = AccountPosition.objects.filter(
@@ -1265,6 +1282,8 @@ def education_dashboard(request, portfolio_id):
             'unit_price': position.last_price,
             'value': position.current_value,
             'price_as_of': vf.price_as_of if vf else None,
+            'as_of': upload.as_of,
+            'as_of_stale': is_stale(upload.as_of),
         })
 
     price_age_days = None
@@ -1544,6 +1563,13 @@ def download_portfolio_csv(request, portfolio_id):
             writer.writerow([label, '', money(analysis_data[key]), '', '', ''])
     writer.writerow([
         'Total Portfolio Value', '', money(float(analysis_data.get('total_value', 0))), '', '', ''])
+    from .file_dates import local_date
+    for row in analysis_data.get('holdings_as_of', []):
+        as_of = row['as_of']
+        writer.writerow([
+            'Holdings As Of', row['account_number'],
+            local_date(as_of).isoformat() if as_of else 'no holdings on file',
+            'stale' if row['stale'] else '', '', ''])
 
     response = HttpResponse(output.getvalue(), content_type='text/csv')
     filename = f"{portfolio.name}_analysis.csv"
@@ -2678,7 +2704,8 @@ def _provider_for_education_portfolio(portfolio):
             upload__user=portfolio.user, upload__upload_type='nysaves',
             account_number=item.account_number, symbol=item.symbol,
             virtual_fund__isnull=False,
-        ).select_related('virtual_fund__provider').order_by('-upload__upload_datetime').first()
+        ).select_related('virtual_fund__provider').order_by(
+            '-upload__as_of', '-upload__upload_datetime').first()
         if position and position.virtual_fund and position.virtual_fund.provider:
             return position.virtual_fund.provider
     return None
