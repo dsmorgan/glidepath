@@ -367,7 +367,7 @@ class CaptureUsesFileDateTests(TestCase):
 
 class BackfillMigrationTests(TestCase):
     migration = importlib.import_module(
-        "glidepath_app.migrations.0034_backfill_upload_as_of_and_accounts")
+        "glidepath_app.migrations.0037_backfill_upload_as_of_and_accounts")
 
     def setUp(self):
         self.user = User.objects.create(username="mig", email="mig@example.com")

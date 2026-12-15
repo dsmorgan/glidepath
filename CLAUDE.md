@@ -265,6 +265,7 @@ glidepath/
 - `cost_basis_total`: Total cost basis (string)
 - `average_cost_basis`: Average cost per share (string)
 - `type`: Position type (string)
+- `quantity_decimal`, `last_price_decimal`, `current_value_decimal`: Decimal (20 digits, 6 places) parsed from the three text columns by `money.parse_amount` in `save()` (migration 0035 filled existing rows). On SQLite they are stored as REAL and keep only 15 significant digits, so `parse_amount` accepts only amounts below 10^12 (`money.AMOUNT_LIMIT`); anything larger, like NaN or infinity, is treated as unreadable. NULL means blank or unreadable text (`--`, `n/a`), never 0. Analysis reads only these; the text columns stay as the brokerage's display/audit copy. `bulk_create()`/`update()` skip `save()`, so set both there.
 - Related to: AccountUpload (many:1)
 
 **Account** - One account a user holds, keyed (user, account_number) like every other account reference (#109, ADR-0012)
@@ -319,7 +320,7 @@ time_window = current_year - year_born - age      # age = retirement_age OR enro
 - **Fund** — `preference` (display/recommendation priority; 1–10 = recommended), with `is_recommended` / `get_sort_preference` helpers.
 
 #### Services
-- **account_services.py** — `parse_nysaves_csv()` parses a NYSaves holdings export and matches portfolio names to seeded VirtualFunds by normalized name (surfacing unmatched/unvaluable rows rather than importing them as $0). `explode_virtual_fund()` / `resolve_position_asset_categories()` do the look-through: a virtual fund's value is distributed across `AssetCategory` per its composition. `get_portfolio_analysis()` handles both real tickers and virtual-fund explosion plus the unified time-window above.
+- **account_services.py** — `parse_nysaves_csv()` parses a NYSaves holdings export and matches portfolio names to seeded VirtualFunds by normalized name (surfacing unmatched/unvaluable rows rather than importing them as $0). `explode_virtual_fund()` / `resolve_position_asset_categories()` do the look-through: a virtual fund's value is distributed across `AssetCategory` per its composition. `analyze_portfolio()` handles both real tickers and virtual-fund explosion plus the unified time-window above, all money in Decimal; `get_portfolio_analysis()` is the same dict converted by `float_payload()` for the Chart.js payloads and Monte Carlo (the only float boundary). Holdings whose `current_value_decimal` is NULL are left out of every total, listed in `unvalued`, and shown as a warning on the portfolio, 529 dashboard, and modeling pages and as a rebalance note.
 - **scraper_service.py** — `refresh_virtual_fund_prices(provider_slug)` updates VirtualFund unit prices via a provider-specific scraper in the `SCRAPERS` registry (NYSaves uses the acs529 JSON API). `last_price_refresh` is stamped **only when ≥1 fund updates**, which drives a 1-hour UI refresh cooldown. `_normalize_name()` bridges feed-vs-catalog naming.
 - **education_projection.py** — `calculate_education_projection(portfolio)` produces a deterministic year-by-year accumulation→withdrawal balance trajectory, funding gap, and `calculate_required_contribution()` back-solver. The deterministic analogue of `monte_carlo.py` for retirement.
 
@@ -575,12 +576,14 @@ Multi-account-type / 529 coverage (same file):
 - **ModelingViewTests** — unmapped positions warn without blocking the simulation; retiree labels render with the `json_script` chart payload; a lifespan before retirement age is a form error
 - **RuleImportAtomicityTests** — failed rule imports leave no RuleSet; bad percent (including NaN/Infinity) or age cells give a friendly error, not a 500
 - **RebalanceRoundingTests** — rebalance totals are summed in whole cents so a netted plan reports balanced
+- **Decimal money** (`test_decimal_money.py`) — `parse_amount` formats (`$`, commas, parentheses, `--`, `n/a`, NaN, the 10^12 limit, `1e1000000` overflow), boundary values surviving a save and reload, `AccountPosition.save()` fills the Decimal columns, all three importers, unvalued holdings excluded and warned on the portfolio/529/modeling pages, in rebalance notes and in the analysis CSV, and the 0035 data migration (MigrationExecutor, synthetic rows across batches)
+- **CSV formula guard** (`test_csv_safe.py`) — `csv_safe()` (`csv_safe.py`) prefixes `'` to text starting with `=`, `+`, `-`, `@`, tab or CR and leaves numbers alone; the portfolio-analysis CSV export applies it to every user-derived text cell (category, asset class, account, symbol, upload text) but not to the amounts it formats
 - **HistoryTests** — year-end value XOR constraint and account-beats-symbol precedence, cash-flow attribution, flow-adjusted benchmark math, History page CRUD + admin-only benchmark gating, `capture_year_end_values` window/idempotency, chart-payload XSS hardening
 - **ChartPayloadXssTests** — every chart payload (portfolios, rules, assumptions, modeling, 529 dashboard) renders via `|json_script`; a `</script>` account number cannot break out
 - **InlineHandlerXssTests** — user data reaches inline `on*=` handlers only through `data-*` attributes (portfolio create/edit account numbers, fund tickers, benchmark names), and the funds sort/order query params are whitelisted
 - **HealthzTests** (`test_health.py`) — `/healthz` is public, returns only `ok`, works with DEBUG off, still enforces ALLOWED_HOSTS, and returns 503 without detail when the database is unreadable or unmigrated
 - **SessionHardeningTests** — session-key cycling on password and OIDC login, disabled/deleted users logged out, demoted admins get 403, the middleware/context-processor path adds only one user query (views that call `_acting_user` still load the user again), admin-only `select_user` with same-site Referer redirects
-- **Account as-of tests** (`test_account_as_of.py`) — file-date parsing (Fidelity, E-Trade, numeric, zones, unrecognized and future dates), storage under USE_TZ on/off, importers stamp `as_of`, ordering by file date (older export uploaded later, same-date ties, account missing from a newer export), stale flags, Account sync and the 0034 backfill, as-of display on Accounts/upload detail/portfolio/CSV/529 dashboard, year-end capture by file date
+- **Account as-of tests** (`test_account_as_of.py`) — file-date parsing (Fidelity, E-Trade, numeric, zones, unrecognized and future dates), storage under USE_TZ on/off, importers stamp `as_of`, ordering by file date (older export uploaded later, same-date ties, account missing from a newer export), stale flags, Account sync and the 0037 backfill, as-of display on Accounts/upload detail/portfolio/CSV/529 dashboard, year-end capture by file date
 - **VersionInfoTests** — `GLIDEPATH_BUILD_COMMIT` wins, `.git` HEAD parsing (loose ref, packed-refs, detached, gitdir pointer) without running git, nav title + Settings line for signed-in users only, none on the login page
 
 Run tests with: `docker-compose run --rm web python manage.py test`
@@ -709,6 +712,9 @@ After successful authentication:
 2. **Logging**: Default INFO level for all loggers
    - No debug print statements (all removed)
    - Debug logging available if log level set to DEBUG
+   - **Logging rule**: logs, job output, and push messages carry internal IDs (user id, upload id), never usernames, email addresses, names, account numbers, or filenames. Mask an account number to its last 4 characters only where you must show one. Push messages (Uptime Kuma) carry a fixed category such as `failed` or `timeout` plus at most an exception class name, never exception text or job output.
+   - **Known exceptions**: (1) OIDC sign-in logging in `views.py` still logs usernames, email, and name; it is handled under #103. (2) The scheduler copies each job's raw stdout and stderr, including tracebacks, into the container log at INFO. Tracebacks stay because you need them to debug, so never put a model instance or its `__str__` in an exception message or log call: `User`, `AccountUpload`, `AccountPosition` and other models embed usernames, filenames, and account numbers in `__str__`. Use `obj.pk`.
+   - `manage_user` is exempt: it is an interactive admin command whose output goes to the operator's terminal, not the container log.
 
 3. **CSRF Protection**: OAuth state parameter prevents CSRF attacks
    - Stored in session per request

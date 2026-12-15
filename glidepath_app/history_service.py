@@ -7,7 +7,7 @@ precedence: for each account in the portfolio, an account-level entry wins;
 symbol-level entries only cover holdings whose account has no entry (each
 distinct symbol counted once).
 """
-from datetime import datetime
+from .timeutil import current_calendar_year
 from decimal import Decimal
 
 from django.db.models import Q
@@ -118,7 +118,7 @@ def portfolio_history(portfolio: Portfolio, benchmark: Benchmark | None = None,
     ) if benchmark else set()
 
     years = sorted(set(values) | set(flows) | set(sim))
-    current_year = datetime.now().year
+    current_year = current_calendar_year()
     if current_value and current_value > 0 and current_year not in values:
         if current_year not in years:
             years.append(current_year)

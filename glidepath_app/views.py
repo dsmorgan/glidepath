@@ -2,6 +2,7 @@ import json
 import csv
 import io
 import logging
+import math
 
 import requests
 
@@ -11,6 +12,7 @@ from django.shortcuts import render, redirect
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.http import url_has_allowed_host_and_scheme
+from .timeutil import current_calendar_year
 from django.views.decorators.http import require_POST, require_http_methods
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.debug import sensitive_post_parameters
@@ -23,7 +25,7 @@ from .forms import GlidepathRuleUploadForm, APISettingsForm, FundForm, UserForm,
 from .models import GlidepathRule, RuleSet, APISettings, Fund, AssetCategory, User, IdentityProvider, Account, AccountUpload, AccountPosition, Portfolio, PortfolioItem, AssumptionUpload, AssumptionData, SessionSettings, FundProvider, VirtualFund
 from .services import export_glidepath_rules, import_glidepath_rules, import_blackrock_assumptions
 from .ticker_service import query_ticker as query_ticker_service
-from .account_services import import_fidelity_csv, import_etrade_csv, parse_nysaves_csv, ingest_nysaves_rows, get_portfolio_analysis, calculate_rebalance_recommendations, current_uploads, missing_from_newer_exports, sync_accounts
+from .account_services import import_fidelity_csv, import_etrade_csv, parse_nysaves_csv, ingest_nysaves_rows, get_portfolio_analysis, analyze_portfolio, float_payload, calculate_rebalance_recommendations, describe_unvalued, unvalued_warning, current_uploads, missing_from_newer_exports, sync_accounts
 from .scraper_service import refresh_virtual_fund_prices
 from .decorators import admin_required
 
@@ -507,12 +509,21 @@ def accounts_view(request):
                 filename = file_obj.name
 
                 # Import based on type
-                if upload_type == 'fidelity':
-                    upload = import_fidelity_csv(file_obj, current_user, filename)
+                if upload_type in ('fidelity', 'etrade'):
+                    importer = import_fidelity_csv if upload_type == 'fidelity' else import_etrade_csv
+                    upload = importer(file_obj, current_user, filename)
                     success = f"Successfully uploaded {upload.entry_count} positions from {filename}"
-                elif upload_type == 'etrade':
-                    upload = import_etrade_csv(file_obj, current_user, filename)
-                    success = f"Successfully uploaded {upload.entry_count} positions from {filename}"
+                    unvalued = [
+                        {'account_number': p.account_number, 'ticker': p.symbol,
+                         'text': p.current_value}
+                        for p in upload.positions.filter(current_value_decimal__isnull=True)
+                    ]
+                    if unvalued:
+                        warning = (
+                            f"{len(unvalued)} position(s) have a blank or unreadable value "
+                            "and will be left out of portfolio totals: "
+                            f"{describe_unvalued(unvalued)}."
+                        )
                 elif upload_type == 'nysaves':
                     result = parse_nysaves_csv(file_obj, current_user, filename)
                     success = f"Successfully uploaded {result['matched']} position(s) from {filename}"
@@ -904,6 +915,8 @@ def portfolios_view(request):
         tolerance = float(tolerance_str)
     except ValueError:
         tolerance = 2.0
+    if not math.isfinite(tolerance):
+        tolerance = 2.0
 
     # Get all portfolios for the current user
     analysis_data = None
@@ -922,14 +935,17 @@ def portfolios_view(request):
 
         # Get portfolio analysis if a portfolio is selected
         if selected_portfolio:
-            # The template serializes the chart payloads with |json_script:
-            # account numbers and tickers come from user uploads.
-            analysis_data = get_portfolio_analysis(selected_portfolio)
+            # Computed once in Decimal; the template gets the float copy and
+            # serializes the chart payloads with |json_script (account numbers
+            # and tickers come from user uploads).
+            analysis = analyze_portfolio(selected_portfolio)
+            analysis_data = float_payload(analysis)
 
             # Rebalance recommendations for every account type. For 529s these are
             # advisory: you rebalance by exchanging whole portfolios (NYSaves caps
             # exchanges), so treat the category-level trades as guidance.
-            rebalance_data = calculate_rebalance_recommendations(selected_portfolio, tolerance)
+            rebalance_data = calculate_rebalance_recommendations(
+                selected_portfolio, tolerance, analysis=analysis)
 
             # Year-end history vs a flow-adjusted benchmark (Dec-31 series).
             from django.core.exceptions import ValidationError
@@ -944,7 +960,7 @@ def portfolios_view(request):
                     benchmark = None  # malformed UUID in the query string: fall back
             history_data = portfolio_history(
                 selected_portfolio, benchmark=benchmark,
-                current_value=analysis_data.get('total_value') if analysis_data else None,
+                current_value=analysis['total_value'],
             )
             if history_data.get('available'):
                 # Rendered via |json_script (never |safe): benchmark names are
@@ -978,7 +994,6 @@ def history_view(request):
     Values/flows are owner-scoped to the acting user (admins may act as a
     selected user). Benchmarks are shared: visible to everyone, admin-edited.
     """
-    from datetime import datetime
     from decimal import Decimal, InvalidOperation
     from django.core.exceptions import ValidationError
     from .models import (Benchmark, BenchmarkValue, HistoricalCashFlow,
@@ -1072,7 +1087,7 @@ def history_view(request):
                          or result['data'].get('previous_close'))
                 if not price:
                     raise ValueError(f"No price returned for {benchmark.lookup_ticker}.")
-                current_year = datetime.now().year
+                current_year = current_calendar_year()
                 existing = BenchmarkValue.objects.filter(
                     benchmark=benchmark, year=current_year).first()
                 if existing and not existing.is_provisional:
@@ -1085,7 +1100,7 @@ def history_view(request):
                     defaults={
                         'value': Decimal(str(price)),
                         'is_provisional': True,
-                        'as_of': datetime.now().date(),
+                        'as_of': timezone.localdate(),
                     },
                 )
             elif action == 'set_benchmark_value':
@@ -1160,7 +1175,7 @@ def history_view(request):
         'known_symbols': known_symbols,
         'benchmarks': Benchmark.objects.prefetch_related('values').all(),
         'history_user': current_user,
-        'current_year': datetime.now().year,
+        'current_year': current_calendar_year(),
     }
     return render(request, 'glidepath_app/history.html', context)
 
@@ -1507,19 +1522,11 @@ def edit_portfolio(request, portfolio_id):
     return render(request, "glidepath_app/portfolio_edit.html", context)
 
 
-def _csv_safe(value):
-    """Neutralize a user-controlled CSV cell that a spreadsheet would run as a
-    formula (=, +, -, @, tab, carriage return) by prefixing a quote."""
-    text = '' if value is None else str(value)
-    if text[:1] in ('=', '+', '-', '@', '\t', '\r'):
-        return "'" + text
-    return text
-
-
 def download_portfolio_csv(request, portfolio_id):
     """Download a CSV of portfolio analysis data (category breakdown)."""
     import csv
     from io import StringIO
+    from .csv_safe import csv_safe
 
     current_user, is_admin = _acting_user(request)
     portfolio = Portfolio.objects.filter(id=portfolio_id).first()
@@ -1543,10 +1550,12 @@ def download_portfolio_csv(request, portfolio_id):
     total_target_pct = 0
     total_difference = 0
 
+    # csv_safe() on every user-derived text cell (category and asset-class
+    # names, account numbers, symbols, upload text); amounts are formatted here.
     for category_item in analysis_data.get('category_details', []):
         writer.writerow([
-            _csv_safe(category_item.get('category', '')),
-            _csv_safe(category_item.get('asset_class', '')),
+            csv_safe(category_item.get('category', '')),
+            csv_safe(category_item.get('asset_class', '')),
             f"${category_item.get('subtotal', 0):.2f}",
             f"{category_item.get('current_pct', 0):.2f}%",
             f"{category_item.get('target_pct', 0):.2f}%",
@@ -1595,10 +1604,21 @@ def download_portfolio_csv(request, portfolio_id):
         if row['unparsed']:
             status.append("file date not recognized; upload date used")
         writer.writerow([
-            _csv_safe(row['account_number']),
+            csv_safe(row['account_number']),
             local_date(as_of).isoformat() if as_of else 'no holdings on file',
             '; '.join(status),
         ])
+
+    # Holdings with a blank or unreadable value are in none of the totals above.
+    unvalued = analysis_data.get('unvalued') or []
+    if unvalued:
+        writer.writerow([])
+        writer.writerow(['Unvalued Holdings (not in any total)', 'Account', 'Symbol',
+                         'Value in Upload', '', ''])
+        for item in unvalued:
+            writer.writerow(['Unvalued', csv_safe(item['account_number']),
+                             csv_safe(item['ticker']),
+                             csv_safe((item['text'] or '').strip() or '(blank)'), '', ''])
 
     response = HttpResponse(output.getvalue(), content_type='text/csv')
     filename = f"{portfolio.name}_analysis.csv"
@@ -2439,6 +2459,11 @@ def modeling_view(request):
                 f"They count toward the balance; an administrator can assign "
                 f"categories on the Funds page."
             )
+
+        # Holdings with no readable value are left out of the starting balance.
+        unvalued_message = unvalued_warning(balance_info['unvalued_positions'])
+        if unvalued_message:
+            warnings.append(unvalued_message)
 
         # Validation checks
 

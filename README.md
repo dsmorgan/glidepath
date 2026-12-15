@@ -236,8 +236,13 @@ runs fails with a port conflict.
 > and upgrade podman-compose before you use `compose.prod.yml`.
 
 An existing deployment that runs `docker-compose.yml` keeps its database in the
-checkout (`db.sqlite3`), which `compose.prod.yml` doesn't see. Moving an
-existing deployment over needs its own steps, which aren't covered here.
+checkout (`db.sqlite3`), which `compose.prod.yml` doesn't see. Follow the
+[cut-over guide](docs/operations/cutover.md) to move it over once.
+
+For day-to-day operation, see [docs/operations/](docs/operations/): the
+[release recipe](docs/operations/release.md), the
+[cut-over guide](docs/operations/cutover.md), and
+[monitoring](docs/operations/monitoring.md).
 
 The examples use `podman compose`; `docker compose` works the same way. Always
 start with `up -d --force-recreate`: podman-compose recreates a container only
@@ -286,18 +291,24 @@ the old image.
 
 #### Upgrade
 
+Release note (time zone, ADR-0011): Glidepath now runs in `America/New_York`
+with aware datetimes stored in UTC. Migration 0033 converts every stored
+timestamp once, from the old naive Chicago time to UTC, and can't be run
+twice. Back up the database first, stop both `web` and the scheduler, then
+run `migrate`. The dev compose stack runs `migrate` on every start, so on that
+setup take the backup before `up`.
+
 If you upgrade from a release without encrypted secrets, first generate
 `GLIDEPATH_ENCRYPTION_KEY` and add it to `.env` (see
 [Encrypted secrets](#encrypted-secrets)). The `migrate` step below then
 encrypts the stored secrets in place; without the key it refuses to run.
 
 ```bash
-git pull
+git pull --ff-only
 GLIDEPATH_BUILD_COMMIT=$(git rev-parse --short HEAD) podman compose -f compose.prod.yml build
 
-# Stop the app (and the scheduler, if you run it), then back up the database
-# before migrating.
-podman compose -f compose.prod.yml stop web
+# Stop the app and the scheduler, then back up the database before migrating.
+podman compose -f compose.prod.yml stop web scheduler
 podman compose -f compose.prod.yml run --rm web python manage.py backup_db --dest /data/pre-upgrade
 podman compose -f compose.prod.yml run --rm web python manage.py migrate
 
@@ -305,6 +316,9 @@ podman compose -f compose.prod.yml run --rm web python manage.py migrate
 podman compose -f compose.prod.yml up -d --force-recreate
 curl -H 'Host: glidepath.example.com' http://127.0.0.1:8000/healthz
 ```
+
+The [release recipe](docs/operations/release.md) adds tagging, version checks,
+and what to do when `migrate` fails.
 
 `backup_db` fails with an error when `/data/db.sqlite3` doesn't exist, instead
 of backing up a new, empty database, and it checks the copy before keeping it
@@ -384,15 +398,30 @@ touches files named like its own backups.
 
 Point `GLIDEPATH_BACKUP_DIR` at a directory on another machine: mount an NFS or
 SMB share from your NAS on the host (say at `/mnt/nas/glidepath-backups`),
-then bind-mount it into the scheduler container (see the compose snippet under
-[Scheduled jobs](#scheduled-jobs)):
+then bind-mount it into the scheduler container by setting this in `.env`
+(`compose.prod.yml` mounts it at `/backups`, where the scheduler writes):
 
-```yaml
-    volumes:
-      - /mnt/nas/glidepath-backups:/backups
-    environment:
-      GLIDEPATH_BACKUP_DIR: /backups
+```bash
+GLIDEPATH_BACKUP_MOUNT=/mnt/nas/glidepath-backups
 ```
+
+Then recreate the scheduler:
+`podman compose -f compose.prod.yml up -d --force-recreate scheduler`.
+
+If the directory is local to the host (not a network share) and SELinux is
+enforcing, the compose file doesn't relabel it. Label it once, in a way that
+survives a full relabel, and hand it to the container user (UID 10001):
+
+```bash
+sudo mkdir -p /srv/glidepath-backups
+sudo chown "$USER": /srv/glidepath-backups
+sudo semanage fcontext -a -t container_file_t '/srv/glidepath-backups(/.*)?'
+sudo restorecon -R /srv/glidepath-backups
+podman unshare chown -R 10001:10001 /srv/glidepath-backups
+```
+
+With Docker or rootful Podman, use `sudo chown -R 10001:10001` on the folder
+instead of the last two `chown` lines.
 
 Keep the *database* on a local disk, not on the share: SQLite WAL locking does
 not work reliably over NFS or SMB. Backups are single, self-contained files, so
@@ -474,8 +503,8 @@ share, or run one by hand:
 
 #### Restoring a backup
 
-The steps use the production compose file, `compose.prod.yml`, with the
-scheduler sidecar from [Scheduled jobs](#scheduled-jobs) added. Run restore
+The steps use the production compose file, `compose.prod.yml`, and its
+`scheduler` service (see [Scheduled jobs](#scheduled-jobs)). Run restore
 commands through the `scheduler` service: it has the `/backups` mount, and
 `web` doesn't.
 
@@ -561,7 +590,7 @@ For the same reason, keep `GLIDEPATH_DB_PATH` on a local disk, not on NFS or SMB
 
 `python manage.py run_scheduler` runs Glidepath's recurring jobs in a
 long-running process. The container image has no cron, so run the scheduler as
-a second container (a sidecar) from the same image, sharing the database
+a second container (a sidecar, the `scheduler` service in `compose.prod.yml`) from the same image, sharing the database
 volume with the web container and adding the backup mount.
 
 | Job | Default time | Time limit | Runs |
@@ -598,10 +627,8 @@ on the History page and correct it if needed.
 and the scrape updated none of them, which usually means the price page
 changed.
 
-Job times follow Django's `TIME_ZONE` setting, not the container's clock:
-Django sets the process time zone from it at startup. Glidepath doesn't set
-`TIME_ZONE` yet, so Django's default, `America/Chicago`, applies (ADR-0011,
-still under review, proposes `America/New_York`). Defaults avoid the hour
+Job times follow Django's `TIME_ZONE` setting, which is `America/New_York`
+(ADR-0011), not the container's clock. Defaults avoid the hour
 around midnight, because `capture_year_end_values` picks the year from the
 current date. Set `GLIDEPATH_SCHEDULE_<JOB>` to `HH:MM` (24-hour) to change a
 time, or to `off` to disable a job, for example
@@ -619,37 +646,28 @@ On SIGTERM (`podman compose stop`), the scheduler lets a running job finish:
 it waits up to 45 seconds, kills the job if it is still running, and exits. It
 doesn't pass the signal on, because a management command has no SIGTERM
 handler and would stop at once (for a backup, leaving a `.partial` file and a
-`down` push). `podman stop` signals only the scheduler, not its job. Set
-`stop_grace_period` to at least `60s`, as in the snippet below, so the
-container runtime doesn't kill the scheduler first (the default is 10 seconds).
+`down` push). `podman stop` signals only the scheduler, not its job. The
+container runtime must wait longer than that before it kills the scheduler (its
+default is 10 seconds). `compose.prod.yml` sets `stop_grace_period: 60s`.
+Docker Compose applies it to the container. podman-compose applies it only to
+`podman compose stop` and `down`, not to the container itself, so a plain
+`podman stop`, a container restart, or a reboot still kills a running backup
+after 10 seconds. On Podman, stop the stack with `podman compose stop` or with
+the systemd unit in [the cut-over guide](docs/operations/cutover.md), which
+passes `-t 60`. A killed backup leaves a `.partial` file that the next run
+deletes.
 
-Compose sidecar: add it under `services:` in `compose.prod.yml`. It uses the
-image the `web` service builds and the same `glidepath-data` volume (named
-`glidepath-prod_glidepath-data` on the host), so build first.
+`compose.prod.yml` already defines the sidecar as the `scheduler` service. It
+uses the image the `web` service builds and the same `glidepath-data` volume
+(named `glidepath-prod_glidepath-data` on the host), so build first. It takes
+the settings it needs from `.env` (including `GLIDEPATH_SCHEDULE_<JOB>`,
+`GLIDEPATH_JOB_TIMEOUT_<JOB>`, and `GLIDEPATH_JOB_PUSH_URL_<JOB>` for the four
+jobs), publishes no port, and sets `stop_grace_period` to `60s`. It writes backups to `/backups`, which is the `glidepath-backups`
+volume on this host's disk unless you set `GLIDEPATH_BACKUP_MOUNT` in `.env` to
+a host directory, such as a mounted network share (see
+[Off-host storage](#off-host-storage)).
 
-```yaml
-  scheduler:
-    image: glidepath:latest              # the image the web service builds
-    command: ["python", "manage.py", "run_scheduler"]
-    restart: unless-stopped
-    stop_grace_period: 60s               # the scheduler gives a job 45 s to finish
-    volumes:
-      - glidepath-data:/data             # the web service's database volume
-      - /mnt/nas/glidepath-backups:/backups
-    environment:
-      GLIDEPATH_DEBUG: ${GLIDEPATH_DEBUG:-false}
-      GLIDEPATH_SECRET_KEY: ${GLIDEPATH_SECRET_KEY:-}
-      GLIDEPATH_ALLOWED_HOSTS: ${GLIDEPATH_ALLOWED_HOSTS:-}
-      # Fixed, like the web service. Don't read it from .env: an empty value
-      # overrides the image's setting and points at a path the container
-      # can't write, so every job would fail.
-      GLIDEPATH_DB_PATH: /data/db.sqlite3
-      GLIDEPATH_BACKUP_DIR: /backups
-      GLIDEPATH_JOB_PUSH_URL_BACKUP_DB: ${GLIDEPATH_JOB_PUSH_URL_BACKUP_DB:-}
-      GLIDEPATH_JOB_PUSH_URL_REFRESH_FUND_PRICES: ${GLIDEPATH_JOB_PUSH_URL_REFRESH_FUND_PRICES:-}
-```
-
-Then start both containers and watch the scheduler's log:
+Start both containers and watch the scheduler's log:
 
 ```bash
 podman compose -f compose.prod.yml up -d --force-recreate
@@ -659,13 +677,20 @@ podman compose -f compose.prod.yml logs scheduler
 #### Seeing failures
 
 Every run logs its start, duration, and outcome (with the job's output and
-error output) to the container's log. For alerts, create an Uptime Kuma "Push"
-monitor per job and set `GLIDEPATH_JOB_PUSH_URL_<JOB>` (for example
-`GLIDEPATH_JOB_PUSH_URL_BACKUP_DB`) to its push URL. You can paste the URL as
+error output) to the container's log. The scheduler and the jobs it runs
+write internal IDs (user id, upload id) to logs, job output, and push
+messages, never usernames, email addresses, names, account numbers, or
+filenames. Sign-in logging still records usernames and email addresses; #103
+fixes that. For alerts, create an Uptime Kuma "Push" monitor per job and set
+`GLIDEPATH_JOB_PUSH_URL_<JOB>` (for example `GLIDEPATH_JOB_PUSH_URL_BACKUP_DB`)
+to its push URL. You can paste the URL as
 Kuma shows it, with `?status=up&msg=OK&ping=`: after each run the scheduler
-sets `status` to `up` or `down` and `msg` to `OK` or a short error (the last
-line of the job's error output, never its regular output), replacing
-the values in the URL and keeping the other parameters. Each push has a
+sets `status` to `up` or `down` and `msg` to `OK` or a fixed category
+(`failed`, `timeout`, `stopped`, `signal`, or `start failed`), followed by the exception
+class name when there is one, for example `failed (CommandError)`. The message
+never includes exception text or job output; read the container log for
+those. The scheduler replaces the `status` and `msg` values in the URL and
+keeps the other parameters. Each push has a
 5-second timeout. Set the monitor's heartbeat interval to a bit over 24 hours:
 Kuma then alerts on a `down` push and also when a push doesn't arrive at all
 (for example, when the scheduler isn't running). A failed push is logged and
@@ -758,6 +783,7 @@ glidepath/
 
 - See [CLAUDE.md](CLAUDE.md) for detailed technical documentation and architecture notes
 - See [docs/adr/](docs/adr/README.md) for architecture decision records (ADRs): why Glidepath is built the way it is
+- See [docs/operations/](docs/operations/release.md) for the release recipe, the cut-over from `docker-compose.yml`, and monitoring
 - See [scripts/README.md](scripts/README.md) for user management scripts
 
 ## Troubleshooting

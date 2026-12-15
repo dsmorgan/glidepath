@@ -83,7 +83,8 @@ def _parse(text):
 # The time-zone migration (#115, ADR-0011) that converts stored naive
 # datetimes to UTC. Under USE_TZ this backfill writes aware (UTC) values, so it
 # must run after that conversion, or the conversion would shift the parsed
-# as_of values a second time (5-6 hours late).
+# as_of values a second time (5-6 hours late). The dependency chain already
+# puts 0033 first; this check guards against a hand-edited migration history.
 TZ_MIGRATION_SUFFIX = "_convert_naive_datetimes_to_utc"
 
 
@@ -173,7 +174,7 @@ def backfill(apps, schema_editor):
 class Migration(migrations.Migration):
 
     dependencies = [
-        ("glidepath_app", "0033_account_and_upload_as_of"),
+        ("glidepath_app", "0036_account_and_upload_as_of"),
     ]
 
     operations = [

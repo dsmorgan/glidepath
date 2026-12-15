@@ -114,7 +114,7 @@ class CappedSellTests(TestCase):
     def _run(self, categories):
         analysis = {"total_value": 1000.0, "target_category_breakdown": {"x": 1},
                     "category_details": categories}
-        with mock.patch("glidepath_app.account_services.get_portfolio_analysis",
+        with mock.patch("glidepath_app.account_services.analyze_portfolio",
                         return_value=analysis):
             return calculate_rebalance_recommendations(self.pf, tolerance=2.0)
 

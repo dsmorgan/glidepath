@@ -1,4 +1,4 @@
-# Account entity and parsed upload as-of dates (#109, ADR-0012). 0034 backfills.
+# Account entity and parsed upload as-of dates (#109, ADR-0012). 0037 backfills.
 
 import django.db.models.deletion
 import django.utils.timezone
@@ -9,7 +9,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('glidepath_app', '0032_encrypt_existing_secrets'),
+        ('glidepath_app', '0035_parse_accountposition_amounts'),
     ]
 
     operations = [

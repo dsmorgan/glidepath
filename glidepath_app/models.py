@@ -1,4 +1,3 @@
-from datetime import datetime
 from decimal import Decimal
 import uuid
 from django.core.validators import MaxValueValidator, MinValueValidator
@@ -7,6 +6,8 @@ from django.contrib.auth.hashers import make_password
 from django.utils import timezone
 
 from .fields import EncryptedTextField
+from .money import AMOUNT_DECIMAL_PLACES, AMOUNT_MAX_DIGITS, parse_amount
+from .timeutil import current_calendar_year
 
 
 # Account types shared across Portfolio, RuleSet, and AccountUpload. Defined once
@@ -415,11 +416,52 @@ class AccountPosition(models.Model):
     average_cost_basis = models.CharField(max_length=50, blank=True)
     type = models.CharField(max_length=50, blank=True)
 
+    # Parsed once from quantity / last_price / current_value when the row is
+    # saved (see save()). NULL means the text was blank or not a number, so
+    # analysis flags the row instead of counting it as $0. The text columns
+    # stay as the brokerage's original display/audit copy.
+    quantity_decimal = models.DecimalField(
+        max_digits=AMOUNT_MAX_DIGITS, decimal_places=AMOUNT_DECIMAL_PLACES,
+        null=True, blank=True, editable=False,
+    )
+    last_price_decimal = models.DecimalField(
+        max_digits=AMOUNT_MAX_DIGITS, decimal_places=AMOUNT_DECIMAL_PLACES,
+        null=True, blank=True, editable=False,
+    )
+    current_value_decimal = models.DecimalField(
+        max_digits=AMOUNT_MAX_DIGITS, decimal_places=AMOUNT_DECIMAL_PLACES,
+        null=True, blank=True, editable=False,
+    )
+
+    # text column -> Decimal column parsed from it
+    AMOUNT_FIELDS = {
+        "quantity": "quantity_decimal",
+        "last_price": "last_price_decimal",
+        "current_value": "current_value_decimal",
+    }
+
     class Meta:
         ordering = ["upload", "account_number", "symbol"]
 
     def __str__(self) -> str:
         return f"{self.symbol} - {self.account_number}"
+
+    def save(self, *args, **kwargs):
+        # The Decimal columns always mirror the text, so every ORM write path
+        # (importers, tests, the shell) keeps them in sync. bulk_create() and
+        # QuerySet.update() skip save(): set the Decimal columns yourself there.
+        for text_field, decimal_field in self.AMOUNT_FIELDS.items():
+            setattr(self, decimal_field, parse_amount(getattr(self, text_field)))
+        update_fields = kwargs.get("update_fields")
+        if update_fields is not None:
+            extra = [d for t, d in self.AMOUNT_FIELDS.items() if t in update_fields]
+            kwargs["update_fields"] = list(update_fields) + extra
+        super().save(*args, **kwargs)
+
+    @property
+    def is_valued(self) -> bool:
+        """False when current_value is blank or could not be read as a number."""
+        return self.current_value_decimal is not None
 
 
 class Account(models.Model):
@@ -532,7 +574,7 @@ class Portfolio(models.Model):
         """
         if self.year_born is None or self.enrollment_age is None:
             return None
-        return self.year_born + self.enrollment_age - datetime.now().year
+        return self.year_born + self.enrollment_age - current_calendar_year()
 
     def get_balance_info(self):
         """
@@ -542,7 +584,9 @@ class Portfolio(models.Model):
         Returns:
             dict with keys: total_balance, allocation, as_of (the oldest
             current snapshot's date), as_of_days, as_of_stale, as_of_missing,
-            unmapped_positions (list of {'symbol', 'account_number', 'value'})
+            unmapped_positions (list of {'symbol', 'account_number', 'value'}),
+            unvalued_positions (list of {'account_number', 'ticker', 'text'}:
+            holdings whose value is blank or unreadable, left out of the balance)
         """
         from .account_services import get_portfolio_analysis
         from .file_dates import age_days
@@ -586,6 +630,7 @@ class Portfolio(models.Model):
             'as_of_stale': analysis.get('as_of_stale', False),
             'as_of_missing': analysis.get('as_of_missing', False),
             'unmapped_positions': unmapped_positions,
+            'unvalued_positions': analysis.get('unvalued', []),
         }
 
     def get_current_age(self):
@@ -597,8 +642,7 @@ class Portfolio(models.Model):
         """
         if not self.year_born:
             return None
-        from datetime import datetime
-        return datetime.now().year - self.year_born
+        return current_calendar_year() - self.year_born
 
     def get_years_to_retirement(self):
         """

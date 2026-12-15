@@ -167,11 +167,11 @@ NYS-002,Child 2 529,Moderate Growth Portfolio,88.750,,</pre>
                     <tr>
                         <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-900">
                             <span class="upload-datetime" data-utc="{{ upload.upload_datetime.isoformat }}">
-                                {{ upload.upload_datetime|date:"Y-m-d H:i:s" }} UTC
+                                {{ upload.upload_datetime|date:"Y-m-d H:i:s" }} ET
                             </span>
                         </td>
                         <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-900">
-                            <span title="{{ upload.file_datetime }}">{{ upload.as_of|date:"Y-m-d H:i" }}</span>
+                            <span title="{{ upload.file_datetime }}">{{ upload.as_of|date:"Y-m-d H:i" }} ET</span>
                             {% if upload.as_of_source == 'unparsed' %}<span class="block text-xs text-amber-700">File date not recognized; using upload time</span>{% endif %}
                         </td>
                         <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-900">
