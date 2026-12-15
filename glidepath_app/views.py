@@ -1089,8 +1089,9 @@ def history_view(request):
             if action == 'add_value':
                 account = (request.POST.get('account_number') or '').strip()
                 symbol = (request.POST.get('symbol') or '').strip()
-                if bool(account) == bool(symbol):
-                    raise ValueError("Enter an account number OR a fund/symbol (exactly one).")
+                if not account and not symbol:
+                    raise ValueError("Enter an account number, a fund/symbol, or both "
+                                     "(both: one holding in that account).")
                 HistoricalValue.objects.update_or_create(
                     user=current_user, year=_year(),
                     account_number=account, symbol=symbol,
@@ -1189,22 +1190,32 @@ def history_view(request):
         except (ValueError, InvalidOperation) as exc:
             error = str(exc) or "Invalid input."
 
-    # Group entries per year for display; totals accumulate in the same pass
-    # so the headers always agree with the rows beneath them.
+    # Group entries per year for display. The year-end total counts each
+    # account once (account entry, else its holding entries) and flags
+    # accounts with no value (history_service.household_year_end_totals);
+    # holding entries are listed apart from the account and fund rows.
+    from .history_service import household_year_end_totals
     values = HistoricalValue.objects.filter(user=current_user)
     flows = HistoricalCashFlow.objects.filter(user=current_user)
     years = {}
 
     def _bucket(year):
         return years.setdefault(year, {
-            'year': year, 'values': [], 'value_total': Decimal('0'), 'flows': [],
+            'year': year, 'values': [], 'holdings': [], 'value_total': None,
+            'missing': [], 'flows': [],
             'contributions': Decimal('0'), 'withdrawals': Decimal('0'),
         })
 
+    for year, household in household_year_end_totals(current_user).items():
+        bucket = _bucket(year)
+        bucket['value_total'] = household['total']
+        bucket['missing'] = household['missing']
     for entry in values:
         bucket = _bucket(entry.year)
-        bucket['values'].append(entry)
-        bucket['value_total'] += entry.value
+        if entry.account_number and entry.symbol:
+            bucket['holdings'].append(entry)
+        else:
+            bucket['values'].append(entry)
     for flow in flows:
         bucket = _bucket(flow.year)
         bucket['flows'].append(flow)

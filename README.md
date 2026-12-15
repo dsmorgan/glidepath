@@ -678,8 +678,21 @@ statements, so it uses the upload closest to midnight on January 1: the
 newest one on or before December 31, or the earliest January one if that is
 closer (or the only one). If that upload has no usable value for the account
 (blank, zero, negative, or unparseable), it tries the next-closest one, and
-reports an account with none as "no usable value". It never overwrites a value
-it already recorded.
+reports an account with none as "no usable value"; each upload it passes over
+for a total of zero or less gets a log line (masked account, upload id) and a
+count in the summary. Next to each account value it records one value per
+holding from the same upload, so a portfolio that holds part of an account
+gets that part's history (ADR-0014). It never overwrites a value it already
+recorded.
+
+After upgrading to the release with ADR-0014, run
+`python manage.py capture_year_end_values --year 2025 --holdings-only` once
+(in the scheduler container) to add 2025 holding values from uploads within 7
+days of that year end. It changes no account value and records nothing for
+accounts without one. A portfolio that holds part of an account has no value
+for a year without holding values, and the year is flagged partial when
+uploads show the holding existed then; enter holding values (account number
+and symbol together) on the History page or by CSV.
 
 - **January 8 to 20:** an account whose best upload is more than 7 days from
   the year end is skipped, with a log line saying it is waiting for a closer

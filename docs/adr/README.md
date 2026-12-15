@@ -62,3 +62,4 @@ the history doesn't record why an option was rejected, the ADR says so.
 | [0011](0011-eastern-time-zone-aware-datetimes.md) | Eastern time zone, with aware datetimes stored in UTC | Accepted (2026-12-15) |
 | [0012](0012-current-holdings-by-file-date.md) | Current holdings come from the latest file date, not the latest upload | Proposed (2026-12-15) |
 | [0013](0013-whole-account-portfolio-membership.md) | Portfolios include whole accounts or single holdings | Accepted (2026-12-15) |
+| [0014](0014-history-follows-portfolio-members.md) | Year-end history follows each portfolio's members | Proposed (2026-12-15) |

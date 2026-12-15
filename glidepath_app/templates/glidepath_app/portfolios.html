@@ -719,6 +719,25 @@
             tracked value and receives the same contributions and withdrawals, growing at the
             index's return{% endif %}. Maintained on the <a href="{% url 'history' %}" class="underline">History</a> page.
         </p>
+        {% if history_data.incomplete_years %}
+        <p class="text-sm text-amber-700 mb-2">
+            Years marked <em>partial</em> are missing a value for at least one of this portfolio's
+            members, so their totals are too low.{% if history_data.benchmark_skipped_incomplete %}
+            {% if history_data.benchmark_start %}The {{ history_data.benchmark.name }} comparison starts in {{ history_data.benchmark_start }}, the first complete year.{% else %}There is no complete year to start the {{ history_data.benchmark.name }} comparison from.{% endif %}{% endif %}
+        </p>
+        <ul class="text-xs text-amber-700 mb-2 list-disc list-inside">
+            {% for row in history_data.rows %}{% if row.incomplete %}
+            <li>{{ row.year }}: no value for {{ row.missing|join:"; " }}</li>
+            {% endif %}{% endfor %}
+        </ul>
+        {% endif %}
+        {% if history_data.left_out_flows %}
+        <p class="text-sm text-amber-700 mb-2">
+            Contributions and withdrawals for {{ history_data.left_out_flows|join:", " }} are left out:
+            this portfolio holds only part of {% if history_data.left_out_flows|length > 1 %}those accounts{% else %}that account{% endif %},
+            and cash flows are recorded per account. The flow-adjusted line doesn't include them.
+        </p>
+        {% endif %}
         <canvas id="historyChart" height="90"></canvas>
 
         <div class="overflow-x-auto mt-6">
@@ -735,7 +754,7 @@
                 <tbody class="bg-white divide-y divide-gray-200">
                     {% for row in history_data.rows %}
                     <tr>
-                        <td class="px-4 py-2 text-gray-900">{{ row.year }}{% if row.is_live %} <span class="text-xs text-indigo-500">(today{% if analysis_data.as_of %}, holdings as of {{ analysis_data.as_of|date:"M j, Y" }}{% endif %})</span>{% endif %}</td>
+                        <td class="px-4 py-2 text-gray-900">{{ row.year }}{% if row.incomplete %} <span class="inline-block bg-amber-100 text-amber-700 rounded px-1 text-xs font-semibold" title="No {{ row.year }} value for {{ row.missing|join:', ' }}">partial</span>{% endif %}{% if row.is_live %} <span class="text-xs text-indigo-500">(today{% if analysis_data.as_of %}, holdings as of {{ analysis_data.as_of|date:"M j, Y" }}{% endif %})</span>{% endif %}</td>
                         <td class="px-4 py-2 text-right font-mono text-gray-900">{% if row.value is not None %}{{ row.value|dollars }}{% else %}&mdash;{% endif %}</td>
                         <td class="px-4 py-2 text-right font-mono {% if row.contributions %}text-green-700{% else %}text-gray-400{% endif %}">{% if row.contributions %}{{ row.contributions|dollars }}{% else %}&mdash;{% endif %}</td>
                         <td class="px-4 py-2 text-right font-mono {% if row.withdrawals %}text-red-700{% else %}text-gray-400{% endif %}">{% if row.withdrawals %}{{ row.withdrawals|dollars }}{% else %}&mdash;{% endif %}</td>
