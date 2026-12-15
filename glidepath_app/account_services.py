@@ -626,6 +626,8 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
             'total_value': Decimal('0.00'),
             'pending_activity': [],
             'pending_total': 0.0,
+            'unmapped_negative': [],
+            'unmapped_negative_total': 0.0,
             'invested_total': 0.0,
         }
 
@@ -698,6 +700,10 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
     category_breakdown = {}  # class_name:category_name -> total value
     ticker_breakdown = {}  # ticker -> total value
     category_details = {}  # class_name:category_name -> {'total': value, 'symbols': [...]}
+    # Negative positions with no asset category (margin debit, cash owed): like
+    # pending activity they count in the account total but not in the
+    # allocation base, so they never skew the shares or turn into a "buy".
+    unmapped_negative = []
 
     for (account_number, symbol), account_data in symbol_account_data.items():
         value = account_data['value']
@@ -746,6 +752,16 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
 
         # Look up fund to get class and category
         fund = Fund.objects.filter(ticker=symbol).first()
+
+        if value < 0 and not (fund and fund.category):
+            ticker_breakdown[symbol] -= value  # not part of the invested total
+            unmapped_negative.append({
+                'account_number': account_number,
+                'ticker': symbol,
+                'value': float(value),
+                'category': 'Other' if fund else 'Unknown',
+            })
+            continue
 
         if fund and fund.category:
             # Fund exists with a category assigned
@@ -837,12 +853,14 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
             category_breakdown['Unknown'] += value
 
     # Calculate total value
-    # `invested_total` (no pending activity) is the base for allocation
-    # percentages and rebalancing; `total_value` also includes pending activity
-    # so it matches the brokerage's account total.
+    # `invested_total` (no pending activity, no unmapped negative positions) is
+    # the base for allocation percentages and rebalancing; `total_value` also
+    # includes both so it matches the brokerage's account total.
     invested_total = sum(ticker_breakdown.values()) if ticker_breakdown else Decimal('0')
     pending_total = sum((Decimal(str(p['value'])) for p in pending_activity), Decimal('0'))
-    total_value = invested_total + pending_total
+    unmapped_negative_total = sum(
+        (Decimal(str(p['value'])) for p in unmapped_negative), Decimal('0'))
+    total_value = invested_total + pending_total + unmapped_negative_total
 
     # Calculate target allocations from glidepath rule if available
     # Do this BEFORE formatting so we can add missing categories
@@ -986,6 +1004,7 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
         'total_value': float(total_value),
         'invested_total': float(invested_total),
         'pending_total': float(pending_total),
+        'unmapped_negative_total': float(unmapped_negative_total),
         'current_year': current_year,
         'year_born': portfolio.year_born,
         'retirement_age': portfolio.retirement_age,
@@ -999,6 +1018,7 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
         'enrollment_status': enrollment_status,
         'rebalance_data': rebalance_data,
         'pending_activity': pending_activity,
+        'unmapped_negative': unmapped_negative,
     }
 
 
@@ -1134,7 +1154,8 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
             'message': 'No glidepath rule assigned or retirement age not set'
         }
 
-    # Pending activity is excluded from rebalance math.
+    # Pending activity and unmapped negative positions are excluded from
+    # rebalance math (see get_portfolio_analysis).
     total_value = analysis_data.get('invested_total', analysis_data['total_value'])
     if total_value <= 0:
         return {
@@ -1150,17 +1171,16 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
     any_category_exceeded = False
 
     notes = []
+    for label, key in (('pending activity', 'pending_total'),
+                       ('unmapped negative balance', 'unmapped_negative_total')):
+        amount = analysis_data.get(key, 0)
+        if amount:
+            sign = '-' if amount < 0 else ''
+            notes.append(f"{sign}${abs(amount):,.2f} {label} is not part of this plan.")
+
     for category_item in analysis_data['category_details']:
         category_name = category_item['category']
         asset_class = category_item['asset_class']
-        if category_name in ('Other', 'Unknown') and category_item['subtotal'] < 0:
-            # A negative unmapped bucket (e.g. margin cash) would otherwise turn
-            # into a "buy" of it. Never trade Unknown/Other upward.
-            notes.append(
-                f"{category_name} holds a negative balance "
-                f"(${category_item['subtotal']:,.2f}) and was left out of the plan."
-            )
-            continue
         actual_pct = category_item.get('current_pct', 0)
         target_pct = category_item.get('target_pct', 0)
         actual_dollar = category_item['subtotal']

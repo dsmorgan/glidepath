@@ -242,6 +242,17 @@
                 </div>
                 {% endif %}
 
+                {% if analysis_data.unmapped_negative %}
+                <div class="mt-6 bg-amber-50 border border-amber-300 rounded-lg p-4 text-sm text-amber-900">
+                    <p class="font-semibold mb-2">Includes ${{ analysis_data.unmapped_negative_total|floatformat:2 }} unmapped negative balance (not allocated or rebalanced)</p>
+                    <ul>
+                        {% for p in analysis_data.unmapped_negative %}
+                        <li class="font-mono">{{ p.account_number }} &middot; {{ p.ticker }}: {{ p.value|floatformat:2 }}</li>
+                        {% endfor %}
+                    </ul>
+                </div>
+                {% endif %}
+
                 <!-- Total Summary -->
                 <div class="mt-6 bg-indigo-50 border-2 border-indigo-200 rounded-lg p-6">
                     <div class="flex justify-between items-center">
@@ -255,7 +266,7 @@
             <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
             {# Payloads go through |json_script (never |safe): account numbers and tickers #}
             {# come from user uploads and must not be able to break out of a <script>. #}
-            {{ analysis_data.invested_total|json_script:"analysis-total-value" }}
+            {{ analysis_data.invested_total|json_script:"analysis-invested-total" }}
             {{ analysis_data.total_value|json_script:"analysis-account-total" }}
             {{ analysis_data.category_details|json_script:"analysis-category-details" }}
             {{ analysis_data.class_breakdown|json_script:"analysis-class-breakdown" }}
@@ -379,12 +390,12 @@
                 }
 
                 // Get total value
-                const totalValue = readJsonScript('analysis-total-value');
+                const investedTotal = readJsonScript('analysis-invested-total');
 
                 // Current Asset Class Chart - using percentages
                 const currentClassCtx = document.getElementById('currentClassChart').getContext('2d');
                 const currentClassData = readJsonScript('analysis-class-breakdown');
-                const currentClassPercentages = calculatePercentages(currentClassData, totalValue);
+                const currentClassPercentages = calculatePercentages(currentClassData, investedTotal);
                 new Chart(currentClassCtx, {
                     type: 'pie',
                     data: {
@@ -464,7 +475,7 @@
                 // Current Asset Categories Chart - using percentages
                 const currentCategoryCtx = document.getElementById('currentCategoryChart').getContext('2d');
                 const currentCategoryData = readJsonScript('analysis-category-breakdown');
-                const currentCategoryPercentages = calculatePercentages(currentCategoryData, totalValue);
+                const currentCategoryPercentages = calculatePercentages(currentCategoryData, investedTotal);
                 new Chart(currentCategoryCtx, {
                     type: 'pie',
                     data: {

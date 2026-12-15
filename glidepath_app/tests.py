@@ -1898,7 +1898,7 @@ class ChartPayloadXssTests(TestCase):
         details = _json_script_payload(content, "analysis-category-details")
         accounts = {s["account_number"] for d in details for s in d["symbols"]}
         self.assertIn(self.EVIL, accounts)
-        self.assertEqual(_json_script_payload(content, "analysis-total-value"), 1000.0)
+        self.assertEqual(_json_script_payload(content, "analysis-invested-total"), 1000.0)
         self.assertEqual(_json_script_payload(content, "analysis-class-breakdown"),
                          {"Stocks": 1000.0})
         self.assertEqual(_json_script_payload(content, "analysis-target-class-breakdown"),

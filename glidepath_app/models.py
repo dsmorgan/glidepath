@@ -506,12 +506,20 @@ class Portfolio(models.Model):
             if detail['asset_class'] in ('Unknown', 'Other')
             for symbol in detail['symbols']
             if not is_cash_like_symbol(symbol['ticker'] or '')
+        ] + [
+            # Negative unmapped positions are kept out of the allocation but
+            # are still unmapped.
+            {'symbol': p['ticker'], 'account_number': p['account_number'], 'value': p['value']}
+            for p in analysis.get('unmapped_negative', [])
+            if not is_cash_like_symbol(p['ticker'] or '')
         ]
 
         return {
             'total_balance': analysis.get('total_value', 0),
-            # Pending activity is part of total_balance but is not allocated.
+            # Pending activity and unmapped negative positions are part of
+            # total_balance but are not allocated.
             'pending_total': analysis.get('pending_total', 0),
+            'unmapped_negative_total': analysis.get('unmapped_negative_total', 0),
             # Current dollar value by asset class (includes "Other"/"Unknown").
             'allocation': analysis.get('class_breakdown', {}),
             'upload_date': upload_date,
