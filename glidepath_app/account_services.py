@@ -584,16 +584,43 @@ def explode_virtual_fund(virtual_fund, value: Decimal, quantity: Decimal) -> lis
     percentage, so portions sum back to the whole holding and each portion's
     value/quantity preserves the fund's unit price.
     """
+    comps = list(virtual_fund.composition.select_related('asset_category__asset_class').all())
+    # Normalize to the composition's actual total, so a composition that does not
+    # sum to 100% neither leaks nor invents value (the portions still add up to
+    # the whole holding). Callers surface a warning via composition_warning().
+    total_pct = sum((c.percentage for c in comps), Decimal('0'))
+    if total_pct <= 0:
+        # Empty or all-zero composition: nothing to look through. Callers fall
+        # back to "Unknown" so the value is not silently lost.
+        return []
+    scale = Decimal('100') / total_pct
     contributions = []
-    for comp in virtual_fund.composition.select_related('asset_category__asset_class').all():
-        fraction = comp.percentage / Decimal('100')
+    for comp in comps:
+        effective_pct = comp.percentage * scale
+        fraction = effective_pct / Decimal('100')
         contributions.append((
             comp.asset_category,
-            comp.percentage,
+            effective_pct,
             value * fraction,
             quantity * fraction,
         ))
     return contributions
+
+
+def composition_warning(virtual_fund):
+    """A warning string if the fund's composition does not sum to 100%, else None."""
+    total = virtual_fund.composition_total()
+    if total == Decimal('100'):
+        return None
+    if total <= 0:
+        return (
+            f"{virtual_fund.name}: composition is empty or sums to 0%, so its holdings "
+            "are shown as Unknown. Fix it in the fund admin."
+        )
+    return (
+        f"{virtual_fund.name}: composition percentages sum to {total}%, not 100%. "
+        "Holdings were scaled to the composition's total; fix it in the fund admin."
+    )
 
 
 def resolve_position_asset_categories(position) -> list:
@@ -644,6 +671,7 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
             'ticker_breakdown': {},
             'category_details': [],
             'total_value': Decimal('0.00'),
+            'warnings': [],
         }
 
     # Get account numbers and symbols from portfolio
@@ -699,6 +727,9 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
             if position.virtual_fund_id:
                 entry['virtual_fund'] = position.virtual_fund
 
+    warnings = []
+    warned_funds = set()
+
     # Build breakdowns by looking up fund information
     class_breakdown = {}  # class_name -> total value
     category_breakdown = {}  # class_name:category_name -> total value
@@ -717,6 +748,11 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
         # Virtual-fund (e.g. 529) positions look through to multiple categories.
         virtual_fund = account_data.get('virtual_fund')
         if virtual_fund is not None:
+            if virtual_fund.pk not in warned_funds:
+                warned_funds.add(virtual_fund.pk)
+                comp_warning = composition_warning(virtual_fund)
+                if comp_warning:
+                    warnings.append(comp_warning)
             contributions = explode_virtual_fund(virtual_fund, value, quantity)
             if contributions:
                 for category, _comp_pct, portion_value, portion_qty in contributions:
@@ -984,6 +1020,7 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
         'target_class_breakdown': target_class_breakdown,
         'target_category_breakdown': target_category_breakdown,
         'category_details': formatted_category_details,
+        'warnings': warnings,
         'total_value': float(total_value),
         'current_year': current_year,
         'year_born': portfolio.year_born,
