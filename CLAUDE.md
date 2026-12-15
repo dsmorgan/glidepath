@@ -581,6 +581,33 @@ Run tests with: `docker-compose run --rm web python manage.py test`
 - Production keeps the database at `/data/db.sqlite3` on the named volume `glidepath-prod_glidepath-data` (`GLIDEPATH_DB_PATH`, set by the image and `compose.prod.yml`)
 - For resetting: Remove `db.sqlite3` and restart container
 
+## Stored Secrets (encryption at rest)
+
+`IdentityProvider.client_secret` and the four `APISettings` API keys are
+`EncryptedTextField`s (`glidepath_app/fields.py`). The column holds
+`enc:<Fernet token>` (or `''` when empty); Python sees the plaintext as
+`encryption.Secret`, a `str` whose `repr` is redacted (`str()` and f-strings
+still give the value).
+
+- Keys: `settings.ENCRYPTION_KEYS` from `GLIDEPATH_ENCRYPTION_KEY`
+  (comma-separated; first encrypts, all decrypt). Required when
+  `GLIDEPATH_DEBUG=false`. Without a key (development), values are written as
+  `enc-dev:` under a public key, with a log warning and a Settings banner; once
+  a key is set they are unreadable until
+  `manage.py reencrypt_secrets --from-development-key`.
+- A value no key decrypts loads as `UnreadableSecret` (equals `''`). Values
+  read from the database (`Secret.stored`) are written back as the same
+  ciphertext; only newly assigned values are encrypted. `dumpdata` emits
+  ciphertext, and `loaddata` keeps `enc:`/`enc-dev:` values as-is.
+- Forms: use `SecretField` + `SecretFieldsMixin` (`forms.py`) and the
+  `_secret_input.html` partial. Never render a stored secret into HTML: empty
+  input keeps the stored value, `clear_<name>` empties it.
+- Don't filter on encrypted fields (fresh IV per write, lookups never match).
+- Migration 0032 (self-contained; doesn't import `encryption.py`) encrypts
+  existing plaintext; `manage.py reencrypt_secrets` re-encrypts after a key
+  rotation, all or nothing. Tests: `glidepath_app/test_secrets.py`.
+- `User.import_token` is not encrypted yet (issue #104, waits on the auth ADR).
+
 ## Database Schema Changes (Recent Updates)
 
 ### User Model Enhancement (Migration 0018)

@@ -33,7 +33,7 @@ jobs:
 
   image:
     # Builds the production image and smoke-tests it the way compose.prod.yml
-    # runs it: DEBUG off, a throwaway secret key, the database on a volume,
+    # runs it: DEBUG off, throwaway secret and encryption keys, the database on a volume,
     # migrations as a separate step.
     runs-on: ubuntu-latest
     defaults:
@@ -68,6 +68,7 @@ jobs:
           {
             echo GLIDEPATH_DEBUG=false
             echo "GLIDEPATH_SECRET_KEY=$(openssl rand -hex 32)"
+            echo "GLIDEPATH_ENCRYPTION_KEY=$(openssl rand -base64 32 | tr '+/' '-_')"
             echo GLIDEPATH_ALLOWED_HOSTS=localhost
           } > "$RUNNER_TEMP/smoke.env"
           run="docker run --env-file $RUNNER_TEMP/smoke.env -v glidepath-smoke:/data"
@@ -101,6 +102,7 @@ jobs:
           docker run -d --name smoke -p 127.0.0.1:8000:8000 \
             -e GLIDEPATH_DEBUG=false \
             -e "GLIDEPATH_SECRET_KEY=$(openssl rand -hex 32)" \
+            -e "GLIDEPATH_ENCRYPTION_KEY=$(openssl rand -base64 32 | tr '+/' '-_')" \
             -e GLIDEPATH_ALLOWED_HOSTS=localhost \
             glidepath-dev:ci
           ./.github/scripts/smoke-test.sh http://127.0.0.1:8000

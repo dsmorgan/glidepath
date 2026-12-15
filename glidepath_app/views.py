@@ -12,9 +12,12 @@ from django.urls import reverse
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.http import require_POST, require_http_methods
 from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.debug import sensitive_post_parameters
 from django.core.paginator import Paginator, EmptyPage, PageNotAnInteger
 from django.contrib.auth.hashers import check_password
 
+from .encryption import RECOVERY_COMMAND, development_key_in_use
+from .fields import development_key_values_exist
 from .forms import GlidepathRuleUploadForm, APISettingsForm, FundForm, UserForm, IdentityProviderForm, AccountUploadForm, PortfolioForm, AssumptionUploadForm, SessionSettingsForm, FundProviderForm, VirtualFundForm, VirtualFundCompositionFormSet
 from .models import GlidepathRule, RuleSet, APISettings, Fund, AssetCategory, User, IdentityProvider, AccountUpload, AccountPosition, Portfolio, PortfolioItem, AssumptionUpload, AssumptionData, SessionSettings, FundProvider, VirtualFund
 from .services import export_glidepath_rules, import_glidepath_rules, import_blackrock_assumptions
@@ -194,6 +197,11 @@ def home(request):
     return render(request, "glidepath_app/home.html", {'is_admin': is_admin})
 
 
+# Error reports never show these POST values.
+@sensitive_post_parameters(
+    'alpha_vantage_api_key', 'finnhub_api_key', 'polygon_api_key', 'eodhd_api_key',
+    'new_password', 'confirm_password',
+)
 def settings_view(request):
     """Settings page view - manage API keys, users, identity providers, and session settings."""
     from django.contrib.auth.hashers import make_password
@@ -221,6 +229,9 @@ def settings_view(request):
                 if api_form.is_valid():
                     api_form.save()
                     api_success_message = "API settings saved successfully!"
+                    # Fresh form: the bound one holds the submitted values and
+                    # the "set" states from before the save.
+                    api_form = APISettingsForm(instance=api_settings)
         # Handle Session Settings form
         elif 'session_settings_submit' in request.POST:
             if is_admin:
@@ -250,6 +261,14 @@ def settings_view(request):
                 except User.DoesNotExist:
                     password_error_message = "User not found."
 
+    # Warn admins while secrets sit under the public development key.
+    encryption_warning = None
+    if is_admin:
+        if development_key_in_use():
+            encryption_warning = 'no_key'
+        elif development_key_values_exist():
+            encryption_warning = 'development_values'
+
     # Get all users and identity providers (admin only)
     users = User.objects.all().order_by('username') if is_admin else []
     identity_providers = IdentityProvider.objects.all().order_by('name') if is_admin else []
@@ -271,6 +290,8 @@ def settings_view(request):
         "funds_upload_error": funds_upload_error,
         "api_settings": api_settings,
         "is_admin": is_admin,
+        "encryption_warning": encryption_warning,
+        "encryption_recovery_command": RECOVERY_COMMAND,
     }
 
     return render(request, "glidepath_app/settings.html", context)
@@ -2095,6 +2116,7 @@ def delete_user(request, user_id):
     return redirect('settings')
 
 
+@sensitive_post_parameters('client_secret')
 @admin_required
 def identity_provider_detail(request, provider_id=None):
     """Add or edit an identity provider configuration."""

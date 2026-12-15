@@ -1,7 +1,9 @@
 # Production: the Dockerfile's prod stage (gunicorn, non-root, static files
 # built in), no source mount, and the SQLite database on a named volume.
 # Reads the same .env as docker-compose.yml (see .env.example); set
-# GLIDEPATH_DEBUG=false, GLIDEPATH_SECRET_KEY, and GLIDEPATH_ALLOWED_HOSTS there.
+# GLIDEPATH_DEBUG=false, GLIDEPATH_SECRET_KEY, GLIDEPATH_ENCRYPTION_KEY, and
+# GLIDEPATH_ALLOWED_HOSTS there. Without GLIDEPATH_ENCRYPTION_KEY, migrate and
+# the app refuse to start; keep a copy of it apart from database backups.
 #
 # A project name of its own keeps this stack apart from docker-compose.yml,
 # which runs as the checkout directory's project: separate containers, and a
@@ -52,6 +54,7 @@ services:
       # running production in development mode.
       GLIDEPATH_DEBUG: ${GLIDEPATH_DEBUG:-false}
       GLIDEPATH_SECRET_KEY: ${GLIDEPATH_SECRET_KEY:-}
+      GLIDEPATH_ENCRYPTION_KEY: ${GLIDEPATH_ENCRYPTION_KEY:-}
       GLIDEPATH_ALLOWED_HOSTS: ${GLIDEPATH_ALLOWED_HOSTS:-}
       GLIDEPATH_CSRF_TRUSTED_ORIGINS: ${GLIDEPATH_CSRF_TRUSTED_ORIGINS:-}
       GLIDEPATH_HSTS_SECONDS: ${GLIDEPATH_HSTS_SECONDS:-}

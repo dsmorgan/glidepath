@@ -3,6 +3,7 @@ import re
 import warnings
 from pathlib import Path
 
+from cryptography.fernet import Fernet
 from django.core.exceptions import ImproperlyConfigured
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -49,6 +50,39 @@ if not SECRET_KEY:
     if not DEBUG:
         raise ImproperlyConfigured('GLIDEPATH_SECRET_KEY must be set when GLIDEPATH_DEBUG is false.')
     SECRET_KEY = 'django-insecure-replace-this'
+
+# Fernet keys that encrypt stored secrets (OIDC client secrets, market-data API
+# keys) at rest; see glidepath_app/encryption.py. Comma-separated: the first key
+# encrypts and every key decrypts, so you rotate by putting a new key first and
+# running `manage.py reencrypt_secrets`. Kept separate from SECRET_KEY, which
+# signs sessions and may rotate without making stored secrets unreadable.
+#
+# Production refuses to start without it. A missing key leaves two bad choices,
+# storing plaintext or encrypting under a public key, and the app can't check
+# whether secrets exist before the database is up, so the key is simply
+# required, like SECRET_KEY. Development falls back to a public, fixed key and
+# logs a warning on first use, so runserver and the tests need no setup.
+ENCRYPTION_KEYS = _env_list('GLIDEPATH_ENCRYPTION_KEY')
+if not ENCRYPTION_KEYS and not DEBUG:
+    raise ImproperlyConfigured(
+        'GLIDEPATH_ENCRYPTION_KEY must be set when GLIDEPATH_DEBUG is false. Generate one with: '
+        'python3 -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())"'
+    )
+
+
+def _check_encryption_keys(keys: list[str]) -> None:
+    for position, key in enumerate(keys, start=1):
+        try:
+            Fernet(key)
+        except ValueError:
+            # `from None` keeps the key itself out of the traceback.
+            raise ImproperlyConfigured(
+                f'GLIDEPATH_ENCRYPTION_KEY entry {position} is not a valid key: it must be '
+                '32 random bytes in URL-safe base64 (see .env.example).'
+            ) from None
+
+
+_check_encryption_keys(ENCRYPTION_KEYS)
 
 # Development defaults to loopback only. Never default to '*': the bookmarklet
 # submit URL and the OIDC redirect_uri are built from request.get_host(), so an

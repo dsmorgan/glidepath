@@ -2,6 +2,24 @@
 {% block title %}Glidepath - Settings{% endblock %}
 {% block content %}
 
+{% if encryption_warning %}
+<div class="bg-red-50 border-l-4 border-red-500 p-4 mb-6" role="alert">
+    <p class="font-semibold text-red-800">Development encryption key in use: stored secrets are not protected.</p>
+    {% if encryption_warning == 'no_key' %}
+    <p class="text-sm text-red-700 mt-1">
+        <code>GLIDEPATH_ENCRYPTION_KEY</code> is not set, so client secrets and API keys are encrypted with a public development key.
+        Anyone with a copy of the database can read them. Set the key (see <code>.env.example</code>), restart, and run
+        <code>{{ encryption_recovery_command }}</code>.
+    </p>
+    {% else %}
+    <p class="text-sm text-red-700 mt-1">
+        Some secrets are still encrypted with the public development key and can't be used with <code>GLIDEPATH_ENCRYPTION_KEY</code>.
+        Run <code>{{ encryption_recovery_command }}</code> to move them to the configured key.
+    </p>
+    {% endif %}
+</div>
+{% endif %}
+
 {% if is_admin %}
 <!-- Users Section (Admin Only) -->
 <div class="bg-white shadow rounded-lg p-6 mb-6">
@@ -285,7 +303,7 @@
     <p class="text-gray-700 mb-6">
         {% if is_admin %}
         Configure API keys for financial data sources. These keys are required to query ticker information from external services.
-        API keys are stored securely and can be left blank if you don't plan to use a particular service.
+        API keys are stored encrypted and never shown again after you save them. Leave a key blank if you don't use that service.
         {% else %}
         View configured API keys for financial data sources. Contact an administrator to update these settings.
         {% endif %}
@@ -313,14 +331,9 @@
                     {{ form.alpha_vantage_api_key.label }}
                 </label>
                 {% if is_admin %}
-                <div class="flex gap-2">
-                    <input type="password" name="alpha_vantage_api_key" id="{{ form.alpha_vantage_api_key.id_for_label }}" value="{{ api_settings.alpha_vantage_api_key }}" class="flex-1 border border-gray-300 rounded-md p-2">
-                    <button type="button" onclick="toggleApiKeyVisibility('{{ form.alpha_vantage_api_key.id_for_label }}')" class="px-4 py-2 bg-gray-200 text-gray-700 rounded-md hover:bg-gray-300">
-                        Show/Hide
-                    </button>
-                </div>
+                {% include "glidepath_app/_secret_input.html" with field=form.alpha_vantage_api_key state=form.secret_states.alpha_vantage_api_key clear=form.clear_alpha_vantage_api_key %}
                 {% else %}
-                    <input type="text" value="{% if api_settings.alpha_vantage_api_key %}***********{% endif %}" disabled class="w-full border border-gray-300 rounded-md p-2 bg-gray-100 text-gray-500" />
+                <p class="text-sm text-gray-600">{% if form.secret_states.alpha_vantage_api_key == 'unset' %}Not set{% else %}Set{% endif %}</p>
                 {% endif %}
             </div>
         </div>
@@ -337,14 +350,9 @@
                     {{ form.finnhub_api_key.label }}
                 </label>
                 {% if is_admin %}
-                <div class="flex gap-2">
-                    <input type="password" name="finnhub_api_key" id="{{ form.finnhub_api_key.id_for_label }}" value="{{ api_settings.finnhub_api_key }}" class="flex-1 border border-gray-300 rounded-md p-2">
-                    <button type="button" onclick="toggleApiKeyVisibility('{{ form.finnhub_api_key.id_for_label }}')" class="px-4 py-2 bg-gray-200 text-gray-700 rounded-md hover:bg-gray-300">
-                        Show/Hide
-                    </button>
-                </div>
+                {% include "glidepath_app/_secret_input.html" with field=form.finnhub_api_key state=form.secret_states.finnhub_api_key clear=form.clear_finnhub_api_key %}
                 {% else %}
-                    <input type="text" value="{% if api_settings.finnhub_api_key %}***********{% endif %}" disabled class="w-full border border-gray-300 rounded-md p-2 bg-gray-100 text-gray-500" />
+                <p class="text-sm text-gray-600">{% if form.secret_states.finnhub_api_key == 'unset' %}Not set{% else %}Set{% endif %}</p>
                 {% endif %}
             </div>
         </div>
@@ -361,14 +369,9 @@
                     {{ form.polygon_api_key.label }}
                 </label>
                 {% if is_admin %}
-                <div class="flex gap-2">
-                    <input type="password" name="polygon_api_key" id="{{ form.polygon_api_key.id_for_label }}" value="{{ api_settings.polygon_api_key }}" class="flex-1 border border-gray-300 rounded-md p-2">
-                    <button type="button" onclick="toggleApiKeyVisibility('{{ form.polygon_api_key.id_for_label }}')" class="px-4 py-2 bg-gray-200 text-gray-700 rounded-md hover:bg-gray-300">
-                        Show/Hide
-                    </button>
-                </div>
+                {% include "glidepath_app/_secret_input.html" with field=form.polygon_api_key state=form.secret_states.polygon_api_key clear=form.clear_polygon_api_key %}
                 {% else %}
-                    <input type="text" value="{% if api_settings.polygon_api_key %}***********{% endif %}" disabled class="w-full border border-gray-300 rounded-md p-2 bg-gray-100 text-gray-500" />
+                <p class="text-sm text-gray-600">{% if form.secret_states.polygon_api_key == 'unset' %}Not set{% else %}Set{% endif %}</p>
                 {% endif %}
             </div>
         </div>
@@ -385,14 +388,9 @@
                     {{ form.eodhd_api_key.label }}
                 </label>
                 {% if is_admin %}
-                <div class="flex gap-2">
-                    <input type="password" name="eodhd_api_key" id="{{ form.eodhd_api_key.id_for_label }}" value="{{ api_settings.eodhd_api_key }}" class="flex-1 border border-gray-300 rounded-md p-2">
-                    <button type="button" onclick="toggleApiKeyVisibility('{{ form.eodhd_api_key.id_for_label }}')" class="px-4 py-2 bg-gray-200 text-gray-700 rounded-md hover:bg-gray-300">
-                        Show/Hide
-                    </button>
-                </div>
+                {% include "glidepath_app/_secret_input.html" with field=form.eodhd_api_key state=form.secret_states.eodhd_api_key clear=form.clear_eodhd_api_key %}
                 {% else %}
-                    <input type="text" value="{% if api_settings.eodhd_api_key %}***********{% endif %}" disabled class="w-full border border-gray-300 rounded-md p-2 bg-gray-100 text-gray-500" />
+                <p class="text-sm text-gray-600">{% if form.secret_states.eodhd_api_key == 'unset' %}Not set{% else %}Set{% endif %}</p>
                 {% endif %}
             </div>
         </div>
@@ -414,15 +412,6 @@
         </p>
     </div>
 </div>
-
-<script>
-function toggleApiKeyVisibility(fieldId) {
-    const field = document.getElementById(fieldId);
-    if (field) {
-        field.type = field.type === 'password' ? 'text' : 'password';
-    }
-}
-</script>
 
 {% if glidepath_version %}<p class="mt-6 text-xs text-gray-400">Version {{ glidepath_version }}</p>{% endif %}
 {% endblock %}
