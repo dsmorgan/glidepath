@@ -119,7 +119,9 @@
         </div>
 
         {% if selected_portfolio.items.count > 0 %}
-            {% if analysis_data.total_value > 0 %}
+            {# Gate on the allocation base: excluded balances (margin debit, #}
+            {# pending activity) can push the account total to zero or below. #}
+            {% if analysis_data.invested_total > 0 %}
             <!-- Charts Section -->
             <div class="mb-8">
                 <h3 class="text-2xl font-semibold text-gray-900 mb-6">Allocation Breakdown</h3>
@@ -237,6 +239,8 @@
                     {% endfor %}
                 </div>
 
+                {% include "glidepath_app/_excluded_balances.html" %}
+
                 <!-- Total Summary -->
                 <div class="mt-6 bg-indigo-50 border-2 border-indigo-200 rounded-lg p-6">
                     <div class="flex justify-between items-center">
@@ -249,7 +253,8 @@
             <!-- Chart.js Scripts -->
             {# Payloads go through |json_script (never |safe): account numbers and tickers #}
             {# come from user uploads and must not be able to break out of a <script>. #}
-            {{ analysis_data.total_value|json_script:"analysis-total-value" }}
+            {{ analysis_data.invested_total|json_script:"analysis-invested-total" }}
+            {{ analysis_data.total_value|json_script:"analysis-account-total" }}
             {{ analysis_data.category_details|json_script:"analysis-category-details" }}
             {{ analysis_data.class_breakdown|json_script:"analysis-class-breakdown" }}
             {{ analysis_data.target_class_breakdown|json_script:"analysis-target-class-breakdown" }}
@@ -272,7 +277,10 @@
                 }
 
                 // Initialize total value display
-                document.getElementById('totalValue').textContent = '$' + formatNumber(readJsonScript('analysis-total-value'), 2);
+                // The account total can be negative (margin debit, pending activity).
+                const accountTotal = readJsonScript('analysis-account-total');
+                document.getElementById('totalValue').textContent =
+                    (accountTotal < 0 ? '-$' : '$') + formatNumber(Math.abs(accountTotal), 2);
 
                 // Initialize accordion header metrics and table values
                 document.addEventListener('DOMContentLoaded', function() {
@@ -369,12 +377,12 @@
                 }
 
                 // Get total value
-                const totalValue = readJsonScript('analysis-total-value');
+                const investedTotal = readJsonScript('analysis-invested-total');
 
                 // Current Asset Class Chart - using percentages
                 const currentClassCtx = document.getElementById('currentClassChart').getContext('2d');
                 const currentClassData = readJsonScript('analysis-class-breakdown');
-                const currentClassPercentages = calculatePercentages(currentClassData, totalValue);
+                const currentClassPercentages = calculatePercentages(currentClassData, investedTotal);
                 new Chart(currentClassCtx, {
                     type: 'pie',
                     data: {
@@ -454,7 +462,7 @@
                 // Current Asset Categories Chart - using percentages
                 const currentCategoryCtx = document.getElementById('currentCategoryChart').getContext('2d');
                 const currentCategoryData = readJsonScript('analysis-category-breakdown');
-                const currentCategoryPercentages = calculatePercentages(currentCategoryData, totalValue);
+                const currentCategoryPercentages = calculatePercentages(currentCategoryData, investedTotal);
                 new Chart(currentCategoryCtx, {
                     type: 'pie',
                     data: {
@@ -535,6 +543,7 @@
             <div class="bg-yellow-50 border-l-4 border-yellow-400 p-4">
                 <p class="text-yellow-700">Portfolio has no positions or all positions lack value information.</p>
             </div>
+            {% include "glidepath_app/_excluded_balances.html" %}
             {% endif %}
         {% else %}
         <div class="bg-blue-50 border-l-4 border-blue-400 p-4">
@@ -577,6 +586,9 @@
         </div>
 
         {% if rebalance_data %}
+            {% for note in rebalance_data.notes %}
+                <div class="bg-yellow-50 border-l-4 border-yellow-400 p-4 mb-4"><p class="text-yellow-700">{{ note }}</p></div>
+            {% endfor %}
             {% if rebalance_data.message %}
                 <!-- No rebalancing possible message -->
                 <div class="bg-yellow-50 border-l-4 border-yellow-400 p-4">

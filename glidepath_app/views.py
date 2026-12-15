@@ -1500,18 +1500,29 @@ def download_portfolio_csv(request, portfolio_id):
         total_target_pct += category_item.get('target_pct', 0)
         total_difference += category_item.get('difference', 0)
 
+    def money(amount):
+        return f"${amount:.2f}" if amount >= 0 else f"-${abs(amount):.2f}"
+
     # Write empty row before total
     writer.writerow([])
 
-    # Write total row
+    # The categories add up to the invested total (the allocation base). As on
+    # the portfolio page, pending activity and unmapped negative positions are
+    # listed separately and the account total includes them.
     writer.writerow([
-        'Total Portfolio',
+        'Invested Total',
         '',
-        f"${total_current:.2f}",
+        money(total_current),
         '100.00%',
         f"{total_target_pct:.2f}%",
-        f"${total_difference:.2f}" if total_difference >= 0 else f"-${abs(total_difference):.2f}"
+        money(total_difference),
     ])
+    for label, key in (('Pending Activity (not allocated)', 'pending_total'),
+                       ('Unmapped Negative Balance (not allocated)', 'unmapped_negative_total')):
+        if analysis_data.get(key):
+            writer.writerow([label, '', money(analysis_data[key]), '', '', ''])
+    writer.writerow([
+        'Total Portfolio Value', '', money(float(analysis_data.get('total_value', 0))), '', '', ''])
 
     response = HttpResponse(output.getvalue(), content_type='text/csv')
     filename = f"{portfolio.name}_analysis.csv"
@@ -2362,7 +2373,14 @@ def modeling_view(request):
             errors.append("Cannot run simulation: Portfolio is missing birth year or retirement age. "
                         "Please configure these on the Portfolio page.")
 
-        if balance_info['total_balance'] <= 0:
+        if balance_info['total_balance'] < 0:
+            # Margin debit or pending activity outweighs the holdings; the
+            # simulation never starts from a negative balance.
+            errors.append(
+                f"Cannot run simulation: the account total is "
+                f"-${abs(balance_info['total_balance']):,.2f} after pending activity and "
+                f"unmapped negative balances. The simulation needs a positive starting balance.")
+        elif balance_info['total_balance'] == 0:
             errors.append("Cannot run simulation: Portfolio has no balance. "
                         "Please upload account positions on the Accounts page.")
 

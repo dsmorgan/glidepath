@@ -32,6 +32,11 @@ def normalize_symbol(symbol: str) -> str:
     return normalized.strip()
 
 
+def is_pending_activity_symbol(symbol: str) -> bool:
+    """True for Fidelity's "Pending activity" pseudo-position (not a holding)."""
+    return re.sub(r'[^a-z]', '', (symbol or '').lower()) == 'pendingactivity'
+
+
 def extract_file_datetime(file_content: str) -> str:
     """
     Extract the file datetime string from the CSV content.
@@ -671,6 +676,11 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
             'ticker_breakdown': {},
             'category_details': [],
             'total_value': Decimal('0.00'),
+            'pending_activity': [],
+            'pending_total': 0.0,
+            'unmapped_negative': [],
+            'unmapped_negative_total': 0.0,
+            'invested_total': 0.0,
             'warnings': [],
         }
 
@@ -691,6 +701,9 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
     # Aggregate positions by (account_number, symbol) to track per-account holdings
     # Key: (account_number, symbol) -> Dict with value and quantity
     symbol_account_data = {}  # (account_number, symbol) -> {'value': Decimal, 'quantity': Decimal}
+    # Fidelity "Pending activity" rows are not holdings: keep them out of the
+    # allocation and rebalance math, but report them so the UI can show them.
+    pending_activity = []
     for account_number, symbol in account_symbols:
         upload = latest_uploads.get(account_number)
         if not upload:
@@ -717,6 +730,14 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
             except (InvalidOperation, AttributeError):
                 quantity = Decimal('0')
 
+            if is_pending_activity_symbol(symbol):
+                pending_activity.append({
+                    'account_number': account_number,
+                    'ticker': symbol,
+                    'value': float(current_value),
+                })
+                continue
+
             # Store per-account data
             key = (account_number, symbol)
             entry = symbol_account_data.setdefault(
@@ -735,6 +756,10 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
     category_breakdown = {}  # class_name:category_name -> total value
     ticker_breakdown = {}  # ticker -> total value
     category_details = {}  # class_name:category_name -> {'total': value, 'symbols': [...]}
+    # Negative positions with no asset category (margin debit, cash owed): like
+    # pending activity they count in the account total but not in the
+    # allocation base, so they never skew the shares or turn into a "buy".
+    unmapped_negative = []
 
     for (account_number, symbol), account_data in symbol_account_data.items():
         value = account_data['value']
@@ -788,6 +813,16 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
 
         # Look up fund to get class and category
         fund = Fund.objects.filter(ticker=symbol).first()
+
+        if value < 0 and not (fund and fund.category):
+            ticker_breakdown[symbol] -= value  # not part of the invested total
+            unmapped_negative.append({
+                'account_number': account_number,
+                'ticker': symbol,
+                'value': float(value),
+                'category': 'Other' if fund else 'Unknown',
+            })
+            continue
 
         if fund and fund.category:
             # Fund exists with a category assigned
@@ -879,7 +914,14 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
             category_breakdown['Unknown'] += value
 
     # Calculate total value
-    total_value = sum(ticker_breakdown.values()) if ticker_breakdown else Decimal('0')
+    # `invested_total` (no pending activity, no unmapped negative positions) is
+    # the base for allocation percentages and rebalancing; `total_value` also
+    # includes both so it matches the brokerage's account total.
+    invested_total = sum(ticker_breakdown.values()) if ticker_breakdown else Decimal('0')
+    pending_total = sum((Decimal(str(p['value'])) for p in pending_activity), Decimal('0'))
+    unmapped_negative_total = sum(
+        (Decimal(str(p['value'])) for p in unmapped_negative), Decimal('0'))
+    total_value = invested_total + pending_total + unmapped_negative_total
 
     # Calculate target allocations from glidepath rule if available
     # Do this BEFORE formatting so we can add missing categories
@@ -943,7 +985,7 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
         subtotal_float = float(details['total'])
 
         # Calculate current percentage (always, even without glidepath rule)
-        current_pct = (subtotal_float / float(total_value) * 100) if total_value > 0 else 0
+        current_pct = (subtotal_float / float(invested_total) * 100) if invested_total > 0 else 0
 
         formatted_category_details.append({
             'category': details.get('category_name', category_key),  # Use category_name for display
@@ -969,7 +1011,7 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
     # Add target and difference information to category details if we have a matching rule
     if matching_rule:
         # Convert total_value to float for calculations to avoid Decimal/float type issues
-        total_value_float = float(total_value)
+        total_value_float = float(invested_total)
 
         for category_item in formatted_category_details:
             category_name = category_item['category']
@@ -1022,6 +1064,9 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
         'category_details': formatted_category_details,
         'warnings': warnings,
         'total_value': float(total_value),
+        'invested_total': float(invested_total),
+        'pending_total': float(pending_total),
+        'unmapped_negative_total': float(unmapped_negative_total),
         'current_year': current_year,
         'year_born': portfolio.year_born,
         'retirement_age': portfolio.retirement_age,
@@ -1034,6 +1079,8 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
         'enrollment_age': portfolio.enrollment_age,
         'enrollment_status': enrollment_status,
         'rebalance_data': rebalance_data,
+        'pending_activity': pending_activity,
+        'unmapped_negative': unmapped_negative,
     }
 
 
@@ -1169,7 +1216,9 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
             'message': 'No glidepath rule assigned or retirement age not set'
         }
 
-    total_value = analysis_data['total_value']
+    # Pending activity and unmapped negative positions are excluded from
+    # rebalance math (see get_portfolio_analysis).
+    total_value = analysis_data.get('invested_total', analysis_data['total_value'])
     if total_value <= 0:
         return {
             'recommendations': [],
@@ -1182,6 +1231,14 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
     # Build list of all categories with their metrics
     all_categories = []
     any_category_exceeded = False
+
+    notes = []
+    for label, key in (('pending activity', 'pending_total'),
+                       ('unmapped negative balance', 'unmapped_negative_total')):
+        amount = analysis_data.get(key, 0)
+        if amount:
+            sign = '-' if amount < 0 else ''
+            notes.append(f"{sign}${abs(amount):,.2f} {label} is not part of this plan.")
 
     for category_item in analysis_data['category_details']:
         category_name = category_item['category']
@@ -1488,4 +1545,5 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
         'total_buys': _from_cents(total_buys),
         'total_sells': _from_cents(total_sells),
         'net_balanced': total_sells == total_buys,
+        'notes': notes,
     }
