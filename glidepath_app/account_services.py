@@ -491,14 +491,20 @@ def ingest_nysaves_rows(rows, user: User, filename: str,
             unit_price = fund.unit_price  # fall back to latest scraped price (may be None)
             if unit_price is not None and _parse_money(row.get('Current Value')) is None:
                 age = (today - fund.price_as_of).days if fund.price_as_of else None
-                if age is None or age > NYSAVES_STALE_PRICE_DAYS:
-                    when = (f"from {fund.price_as_of.isoformat()} ({age} days old)"
-                            if age is not None else "with no recorded date")
+                if age is None:
+                    problem = "its price has no recorded date"
+                elif age < 0:
+                    problem = f"its price is dated in the future ({fund.price_as_of.isoformat()})"
+                elif age > NYSAVES_STALE_PRICE_DAYS:
+                    problem = (f"its price is from {fund.price_as_of.isoformat()} "
+                               f"({age} days old, limit {NYSAVES_STALE_PRICE_DAYS})")
+                else:
+                    problem = None
+                if problem:
                     warnings.append(
                         f"{fund.name} (acct {account_number}) was valued at the stored "
-                        f"unit price {unit_price} {when}, older than "
-                        f"{NYSAVES_STALE_PRICE_DAYS} days. Refresh prices or supply "
-                        "Unit Price/Current Value, then re-upload."
+                        f"unit price {unit_price}, but {problem}. Refresh prices or "
+                        "supply Unit Price/Current Value, then re-upload."
                     )
 
         current_value = _parse_money(row.get('Current Value'))

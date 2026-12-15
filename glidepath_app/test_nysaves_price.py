@@ -38,11 +38,26 @@ class StaleFallbackPriceTests(TestCase):
         self.assertEqual(result["matched"], 1)  # not blocked
         self.assertEqual(len(result["warnings"]), 1)
         self.assertIn(self.fund.name, result["warnings"][0])
-        self.assertIn("older", result["warnings"][0])
+        self.assertIn("days old", result["warnings"][0])
 
     def test_unknown_price_date_warns(self):
         self._set_price(None)
+        w = self._import()["warnings"]
+        self.assertEqual(len(w), 1)
+        self.assertIn("no recorded date", w[0])
+        self.assertNotIn("days old", w[0])
+
+    def test_seven_day_boundary(self):
+        self._set_price(date.today() - timedelta(days=NYSAVES_STALE_PRICE_DAYS))
+        self.assertEqual(self._import()["warnings"], [])
+        self._set_price(date.today() - timedelta(days=NYSAVES_STALE_PRICE_DAYS + 1))
         self.assertEqual(len(self._import()["warnings"]), 1)
+
+    def test_future_price_date_warns(self):
+        self._set_price(date.today() + timedelta(days=3))
+        w = self._import()["warnings"]
+        self.assertEqual(len(w), 1)
+        self.assertIn("in the future", w[0])
 
     def test_fresh_fallback_price_does_not_warn(self):
         self._set_price(date.today() - timedelta(days=1))
