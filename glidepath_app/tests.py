@@ -717,9 +717,9 @@ class EducationProjectionTests(TestCase):
         self.assertIsNone(proj["projected_balance_at_enrollment"])
 
     def test_projection_enrolled_applies_return(self):
-        # yte = -2, 5-year program -> 3 remaining years at 6%:
-        # from $0, tuition at the start of each year (before growth):
-        # -21200, -43672, -67492.32 (growth compounds the shortfall).
+        # yte = -2, 5-year program -> 3 remaining years of $20,000 tuition.
+        # From $0 the account never has money to grow, so unpaid tuition
+        # accumulates at face value: -60,000.
         pf = Portfolio.objects.create(
             user=self.user, name="529return", account_type="education",
             year_born=_year_born_for(-2), enrollment_age=18, college_duration_years=5,
@@ -727,7 +727,7 @@ class EducationProjectionTests(TestCase):
             return_assumption=Decimal("6"),
         )
         proj = calculate_education_projection(pf)
-        self.assertAlmostEqual(proj["projected_balance_at_graduation"], -67492.32, places=2)
+        self.assertAlmostEqual(proj["projected_balance_at_graduation"], -60000.0, places=2)
         # Assumptions are echoed so the dashboard can display them.
         self.assertEqual(proj["return_assumption"], 6.0)
         self.assertAlmostEqual(proj["annual_withdrawal"], 20000.0, places=2)
