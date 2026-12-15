@@ -1,4 +1,5 @@
 {% extends 'glidepath_app/base.html' %}
+{% load money %}
 {% block title %}Glidepath - Portfolios{% endblock %}
 {% block content %}
 <div class="bg-white shadow rounded-lg p-8">
@@ -610,7 +611,7 @@
                                     <div class="flex justify-between items-start">
                                         <div>
                                             <span class="font-mono text-lg font-bold text-gray-900">
-                                                ${{ rec.amount|floatformat:2 }}
+                                                {{ rec.amount|dollars }}
                                             </span>
                                             <span class="text-gray-700 ml-2">
                                                 in funds from <span class="font-semibold">{{ rec.asset_class }}: {{ rec.category }}</span>
@@ -639,7 +640,7 @@
                                         <span class="text-gray-600">Account: </span>
                                         <span class="text-gray-900 font-mono ml-2 mr-4">{{ alloc.account_number }}</span>
                                         <span class="text-gray-900 font-mono font-semibold min-w-[80px] text-right">
-                                            ${{ alloc.amount|floatformat:2 }}
+                                            {{ alloc.amount|dollars }}
                                         </span>
                                     </div>
                                     {% endfor %}
@@ -657,11 +658,11 @@
                     <div class="grid grid-cols-3 gap-4">
                         <div class="text-center">
                             <p class="text-sm text-gray-600">Total Sells</p>
-                            <p class="text-xl font-bold text-red-600">${{ rebalance_data.total_sells|floatformat:2 }}</p>
+                            <p class="text-xl font-bold text-red-600">{{ rebalance_data.total_sells|dollars }}</p>
                         </div>
                         <div class="text-center">
                             <p class="text-sm text-gray-600">Total Buys</p>
-                            <p class="text-xl font-bold text-green-600">${{ rebalance_data.total_buys|floatformat:2 }}</p>
+                            <p class="text-xl font-bold text-green-600">{{ rebalance_data.total_buys|dollars }}</p>
                         </div>
                         <div class="text-center">
                             <p class="text-sm text-gray-600">Status</p>
@@ -717,10 +718,10 @@
                     {% for row in history_data.rows %}
                     <tr>
                         <td class="px-4 py-2 text-gray-900">{{ row.year }}{% if row.is_live %} <span class="text-xs text-indigo-500">(today)</span>{% endif %}</td>
-                        <td class="px-4 py-2 text-right font-mono text-gray-900">{% if row.value is not None %}${{ row.value|floatformat:2 }}{% else %}&mdash;{% endif %}</td>
-                        <td class="px-4 py-2 text-right font-mono {% if row.contributions %}text-green-700{% else %}text-gray-400{% endif %}">{% if row.contributions %}${{ row.contributions|floatformat:2 }}{% else %}&mdash;{% endif %}</td>
-                        <td class="px-4 py-2 text-right font-mono {% if row.withdrawals %}text-red-700{% else %}text-gray-400{% endif %}">{% if row.withdrawals %}${{ row.withdrawals|floatformat:2 }}{% else %}&mdash;{% endif %}</td>
-                        {% if history_data.benchmark %}<td class="px-4 py-2 text-right font-mono text-gray-600">{% if row.benchmark is not None %}${{ row.benchmark|floatformat:2 }}{% if row.benchmark_estimated %} <span class="text-xs text-gray-400 font-sans">(est.)</span>{% endif %}{% else %}&mdash;{% endif %}</td>{% endif %}
+                        <td class="px-4 py-2 text-right font-mono text-gray-900">{% if row.value is not None %}{{ row.value|dollars }}{% else %}&mdash;{% endif %}</td>
+                        <td class="px-4 py-2 text-right font-mono {% if row.contributions %}text-green-700{% else %}text-gray-400{% endif %}">{% if row.contributions %}{{ row.contributions|dollars }}{% else %}&mdash;{% endif %}</td>
+                        <td class="px-4 py-2 text-right font-mono {% if row.withdrawals %}text-red-700{% else %}text-gray-400{% endif %}">{% if row.withdrawals %}{{ row.withdrawals|dollars }}{% else %}&mdash;{% endif %}</td>
+                        {% if history_data.benchmark %}<td class="px-4 py-2 text-right font-mono text-gray-600">{% if row.benchmark is not None %}{{ row.benchmark|dollars }}{% if row.benchmark_estimated %} <span class="text-xs text-gray-400 font-sans">(est.)</span>{% endif %}{% else %}&mdash;{% endif %}</td>{% endif %}
                     </tr>
                     {% endfor %}
                 </tbody>

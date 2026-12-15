@@ -1,4 +1,5 @@
 {% extends 'glidepath_app/base.html' %}
+{% load money %}
 {% block title %}Glidepath - 529 Dashboard{% endblock %}
 {% block content %}
 <div class="space-y-6">
@@ -51,7 +52,7 @@
     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div class="bg-white shadow rounded-lg p-5">
             <p class="text-xs uppercase text-gray-500">Current Balance</p>
-            <p class="text-2xl font-bold text-gray-900">${{ projection.current_balance|floatformat:2 }}</p>
+            <p class="text-2xl font-bold text-gray-900">{{ projection.current_balance|dollars }}</p>
         </div>
         <div class="bg-white shadow rounded-lg p-5">
             {% if projection.graduated %}
@@ -65,19 +66,19 @@
             {% else %}
             <p class="text-xs uppercase text-gray-500">Projected at Enrollment</p>
             <p class="text-2xl font-bold text-gray-900">
-                {% if projection.projected_balance_at_enrollment is not None %}${{ projection.projected_balance_at_enrollment|floatformat:2 }}{% else %}&mdash;{% endif %}
+                {% if projection.projected_balance_at_enrollment is not None %}{{ projection.projected_balance_at_enrollment|dollars }}{% else %}&mdash;{% endif %}
             </p>
             {% endif %}
         </div>
         <div class="bg-white shadow rounded-lg p-5">
             <p class="text-xs uppercase text-gray-500">Projected at Graduation</p>
             <p class="text-2xl font-bold {% if projection.projected_balance_at_graduation < 0 %}text-red-600{% else %}text-gray-900{% endif %}">
-                ${{ projection.projected_balance_at_graduation|floatformat:2 }}
+                {{ projection.projected_balance_at_graduation|dollars }}
             </p>
         </div>
         <div class="bg-white shadow rounded-lg p-5">
             <p class="text-xs uppercase text-gray-500">Remaining Withdrawals</p>
-            <p class="text-2xl font-bold text-gray-900">${{ projection.remaining_withdrawals|floatformat:2 }}</p>
+            <p class="text-2xl font-bold text-gray-900">{{ projection.remaining_withdrawals|dollars }}</p>
             <p class="text-xs text-gray-500 mt-1">{{ projection.remaining_college_years }} year{{ projection.remaining_college_years|pluralize }} &times; ${{ projection.annual_withdrawal|floatformat:0 }}/yr</p>
         </div>
     </div>
@@ -100,10 +101,10 @@
         {% if projection.shortfall %}
         <p class="text-sm text-red-800">
             <strong>Projected shortfall.</strong> At the current plan, this 529 runs short by
-            <strong>${{ projection.funding_gap|floatformat:2 }}</strong> by graduation.
+            <strong>{{ projection.funding_gap|dollars }}</strong> by graduation.
             {% if projection.required_annual_contribution is not None %}
             To fully fund it, contribute about
-            <strong>${{ projection.required_annual_contribution|floatformat:2 }}/year</strong> during accumulation.
+            <strong>{{ projection.required_annual_contribution|dollars }}/year</strong> during accumulation.
             {% else %}
             {% if projection.years_to_enrollment == 0 %}Enrollment starts this year{% else %}The student is already enrolled{% endif %}, so additional contributions can no longer close the gap.
             {% endif %}
@@ -111,7 +112,7 @@
         {% else %}
         <p class="text-sm text-green-800">
             <strong>On track.</strong> The plan is projected to cover all withdrawals, ending at
-            <strong>${{ projection.projected_balance_at_graduation|floatformat:2 }}</strong>.
+            <strong>{{ projection.projected_balance_at_graduation|dollars }}</strong>.
         </p>
         {% endif %}
     </div>
@@ -124,11 +125,18 @@
     </div>
     {% else %}
     <div class="bg-amber-50 border-l-4 border-amber-400 p-4">
+        {% if projection.negative_balance is not None %}
+        <p class="text-sm text-amber-800">
+            Projection unavailable &mdash; the account total is {{ projection.negative_balance|dollars }} after
+            pending activity and unmapped negative balances. The projection needs a positive starting balance.
+        </p>
+        {% else %}
         <p class="text-sm text-amber-800">
             Projection unavailable &mdash; set the following on this portfolio:
             <strong>{{ projection.missing|join:", " }}</strong>.
             <a href="{% url 'edit_portfolio' portfolio.id %}" class="underline">Edit portfolio</a>.
         </p>
+        {% endif %}
     </div>
     {% endif %}
 
