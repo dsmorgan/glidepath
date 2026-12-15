@@ -4,12 +4,15 @@ The backup uses ``sqlite3.Connection.backup()``, which copies a consistent
 snapshot while the app keeps writing (safe with WAL). Management commands
 ``backup_db`` and ``restore_db`` wrap these functions.
 """
+import logging
 import os
 import re
 import sqlite3
 from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 PREFIX = "glidepath-"
 SUFFIX = ".sqlite3"
@@ -67,6 +70,19 @@ def snapshot(source, dest) -> None:
     """
     if not Path(source).is_file():
         raise BackupError(f"Database file not found: {source}")
+    # Tighten the umask so the copy and its -journal/-wal/-shm sidecars are
+    # never readable by other users, not even briefly.
+    old_umask = os.umask(0o077)
+    try:
+        _snapshot(source, dest)
+    finally:
+        os.umask(old_umask)
+    os.chmod(dest, 0o600)
+    with open(dest, "rb") as fh:
+        os.fsync(fh.fileno())
+
+
+def _snapshot(source, dest) -> None:
     src = sqlite3.connect(str(source), timeout=20)
     try:
         dst = sqlite3.connect(str(dest))
@@ -82,21 +98,35 @@ def snapshot(source, dest) -> None:
         raise BackupError(f"Backup failed: {exc}") from exc
     finally:
         src.close()
-    with open(dest, "rb") as fh:
-        os.fsync(fh.fileno())
+
+
+def ensure_private_dir(path, warn: bool = True) -> None:
+    """Create ``path`` with mode 0700 if missing; warn if an existing one is
+    group- or world-writable. An existing directory's mode is left alone (it
+    may be a NAS mount)."""
+    path = Path(path)
+    if path.exists():
+        if warn and path.stat().st_mode & 0o022:
+            logger.warning("Backup directory %s is group- or world-writable.", path)
+        return
+    old_umask = os.umask(0o077)
+    try:
+        path.mkdir(parents=True, mode=0o700)
+    finally:
+        os.umask(old_umask)
+    os.chmod(path, 0o700)
 
 
 def create_backup(source, dest_dir, now=None) -> Path:
     """Write a verified, timestamped backup of ``source`` into ``dest_dir``."""
     now = now or datetime.now(timezone.utc)
     dest_dir = Path(dest_dir)
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(dest_dir)
     final = dest_dir / backup_filename(now)
     partial = dest_dir / (final.name + ".partial")
     try:
         snapshot(source, partial)
         integrity_check(partial)
-        os.chmod(partial, 0o600)
         os.replace(partial, final)
     except BaseException:
         for leftover in (partial, *(Path(str(partial) + x) for x in ("-journal", "-wal", "-shm"))):
@@ -191,7 +221,7 @@ def restore_backup(backup_file, target, now=None, keep_current=True):
         raise BackupError(f"Backup file not found: {backup_file}")
     integrity_check(backup_file)
     now = now or datetime.now(timezone.utc)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(target.parent, warn=False)
 
     saved = None
     if keep_current and target.exists():

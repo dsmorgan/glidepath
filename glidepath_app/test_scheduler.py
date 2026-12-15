@@ -24,7 +24,7 @@ class BuildJobsTests(SimpleTestCase):
         })}
         self.assertEqual(jobs["BACKUP_DB"].at, time(1, 15))
         self.assertIsNone(jobs["CLEARSESSIONS"].at)
-        self.assertEqual(jobs["REFRESH_FUND_PRICES"].at, time(6, 0))
+        self.assertEqual(jobs["REFRESH_FUND_PRICES"].at, time(3, 0))
         self.assertEqual(len(jobs), 4)
 
     def test_bad_time_names_variable(self):

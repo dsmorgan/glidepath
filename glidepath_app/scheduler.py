@@ -1,6 +1,6 @@
 """A small in-process scheduler for Glidepath's recurring jobs.
 
-Each job runs once a day at a configured local time, optionally only inside a
+Each job runs once a day at a configured TIME_ZONE time, optionally only inside a
 window of dates. Jobs run one at a time on the loop thread, and each runs
 isolated: an exception is logged and reported, then the loop carries on.
 A job that is due while the scheduler is down is not caught up on restart.
@@ -17,7 +17,9 @@ from io import StringIO
 from typing import Callable, Optional
 
 from django.core.management import call_command
+from django.conf import settings
 from django.db import close_old_connections
+from django.utils import timezone
 
 logger = logging.getLogger("glidepath.scheduler")
 
@@ -37,6 +39,17 @@ class Job:
         return self.window is None or self.window(day)
 
 
+def local_now() -> datetime:
+    """Naive current time in Django's TIME_ZONE (works with USE_TZ on or off).
+
+    Django sets the process TZ from settings.TIME_ZONE at startup, so
+    ``datetime.now()`` is already in that zone when USE_TZ is False.
+    """
+    if settings.USE_TZ:
+        return timezone.localtime().replace(tzinfo=None)
+    return datetime.now()
+
+
 def parse_time(raw: str) -> dtime:
     try:
         return datetime.strptime(raw.strip(), "%H:%M").time()
@@ -53,16 +66,16 @@ def _january_window(day: date) -> bool:
 JOB_DEFAULTS = [
     # name, command, default time, args, window
     ("BACKUP_DB", "backup_db", "02:30", (), None),
-    ("CLEARSESSIONS", "clearsessions", "03:30", (), None),
-    ("CAPTURE_YEAR_END_VALUES", "capture_year_end_values", "04:00", (), _january_window),
-    ("REFRESH_FUND_PRICES", "refresh_fund_prices", "06:00", (), None),
+    ("CLEARSESSIONS", "clearsessions", "03:00", (), None),
+    ("CAPTURE_YEAR_END_VALUES", "capture_year_end_values", "03:00", (), _january_window),
+    ("REFRESH_FUND_PRICES", "refresh_fund_prices", "03:00", (), None),
 ]
 
 
 def build_jobs(environ=None) -> list:
     """Build the job list from ``GLIDEPATH_SCHEDULE_<NAME>`` variables.
 
-    A value is ``HH:MM`` in the container's local time, ``off`` to disable the
+    A value is ``HH:MM`` in the container's TIME_ZONE time, ``off`` to disable the
     job, or empty for the default.
     """
     environ = os.environ if environ is None else environ
@@ -145,7 +158,7 @@ def mark_missed(jobs, now: datetime) -> None:
 
 
 def run_loop(jobs, stop: threading.Event, tick: float = 15.0,
-             clock=datetime.now, runner=run_job) -> None:
+             clock=local_now, runner=run_job) -> None:
     mark_missed(jobs, clock())
     while not stop.is_set():
         now = clock()

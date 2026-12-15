@@ -1,6 +1,7 @@
 import os
 import sqlite3
 import tempfile
+import unittest
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
@@ -38,6 +39,27 @@ class BackupTests(SimpleTestCase):
         self.assertEqual(oct(written.stat().st_mode & 0o777), "0o600")
         self.assertEqual(backup.table_counts(written)["thing"], 5)
         self.assertEqual([p.name for p in self.dest.iterdir()], [written.name])  # no partial
+
+    @unittest.skipIf(os.name != "posix", "POSIX modes only")
+    def test_new_dir_is_0700_and_file_0600_under_permissive_umask(self):
+        make_db(self.db).close()
+        old = os.umask(0o022)
+        try:
+            written = backup.create_backup(self.db, self.dest / "nested")
+            saved = backup.restore_backup(written, self.db)
+        finally:
+            os.umask(old)
+        self.assertEqual((self.dest / "nested").stat().st_mode & 0o777, 0o700)
+        self.assertEqual(written.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+
+    @unittest.skipIf(os.name != "posix", "POSIX modes only")
+    def test_existing_dir_mode_unchanged_and_warns_if_writable(self):
+        self.dest.mkdir()
+        os.chmod(self.dest, 0o775)
+        with self.assertLogs("glidepath_app.backup", level="WARNING"):
+            backup.ensure_private_dir(self.dest)
+        self.assertEqual(self.dest.stat().st_mode & 0o777, 0o775)
 
     def test_missing_source_raises_and_leaves_no_file(self):
         with self.assertRaises(backup.BackupError):

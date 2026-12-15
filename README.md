@@ -173,8 +173,11 @@ GLIDEPATH_BACKUP_DIR=/backups python manage.py backup_db
 Each run writes `glidepath-YYYYMMDDTHHMMSSZ.sqlite3` (UTC) to the directory.
 The command writes to a temporary name, runs `PRAGMA integrity_check` on the
 copy, and only then renames it into place, so the directory never holds a
-half-written backup. It exits non-zero on any failure. Files are mode `0600`
-because they contain your financial data.
+half-written backup. It exits non-zero on any failure. Files are created
+private (mode `0600`, never briefly wider) because they contain your financial
+data. A backup directory the command creates gets mode `0700`; an existing
+directory keeps its mode, and the command logs a warning if it is group- or
+world-writable.
 
 Retention runs after every successful backup. It keeps the newest backup of
 each of the last 14 days and of each of the last 12 months, deletes the rest,
@@ -257,13 +260,13 @@ volume and the backup mount with the web container.
 | Job | Default time | Runs |
 |---|---|---|
 | `BACKUP_DB` | `02:30` | `backup_db` |
-| `CLEARSESSIONS` | `03:30` | `clearsessions` (removes expired sessions) |
-| `CAPTURE_YEAR_END_VALUES` | `04:00` | `capture_year_end_values`, only on January 2 to 15. The command never overwrites an existing value, so the repeat runs only retry a failed one. |
-| `REFRESH_FUND_PRICES` | `06:00` | `refresh_fund_prices` |
+| `CLEARSESSIONS` | `03:00` | `clearsessions` (removes expired sessions) |
+| `CAPTURE_YEAR_END_VALUES` | `03:00` | `capture_year_end_values`, only on January 2 to 15. The command never overwrites an existing value, so the repeat runs only retry a failed one. |
+| `REFRESH_FUND_PRICES` | `03:00` | `refresh_fund_prices` |
 
-Times use the container's local time. Glidepath doesn't set `TIME_ZONE`, so
-Django runs in UTC and the container usually does too; set the container's
-`TZ` variable if you want local clock times. Set
+Times use Django's `TIME_ZONE` setting, not the container's clock: Django sets
+the process time zone from it at startup. Defaults avoid the hour around
+midnight, because `capture_year_end_values` picks the year from the current date. Set
 `GLIDEPATH_SCHEDULE_<JOB>` to `HH:MM` (24-hour) to change a time, or to `off`
 to disable a job, for example `GLIDEPATH_SCHEDULE_BACKUP_DB=01:15`.
 
