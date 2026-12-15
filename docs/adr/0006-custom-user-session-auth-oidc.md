@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted, under review (backfilled 2026-12-09)
+Superseded by ADR-0008
 
 This ADR records what the code does today. The approach is a candidate for
 replacement; see Consequences.

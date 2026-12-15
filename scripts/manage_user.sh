@@ -147,7 +147,7 @@ if command -v docker &> /dev/null; then
     else
         echo -e "${YELLOW}Docker found but no image available. Building image...${NC}"
         if [ -f "Dockerfile" ]; then
-            docker build -t glidepath-web .
+            docker build --target dev -t glidepath-web .
             run_with_container "docker" "glidepath-web"
             exit 0
         fi
@@ -163,7 +163,7 @@ if command -v podman &> /dev/null; then
     else
         echo -e "${YELLOW}Podman found but no image available. Building image...${NC}"
         if [ -f "Dockerfile" ]; then
-            podman build -t glidepath-web .
+            podman build --target dev -t glidepath-web .
             run_with_container "podman" "glidepath-web"
             exit 0
         fi
