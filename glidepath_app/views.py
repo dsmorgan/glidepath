@@ -30,6 +30,7 @@ from .forms import ThrottledPasswordChangeForm, GlidepathRuleUploadForm, APISett
 from .models import GlidepathRule, RuleSet, APISettings, Fund, AssetCategory, User, IdentityProvider, Account, AccountUpload, AccountPosition, Portfolio, PortfolioAccount, PortfolioItem, AssumptionUpload, AssumptionData, SessionSettings, FundProvider, VirtualFund, ImportToken
 from .services import export_glidepath_rules, import_glidepath_rules, import_blackrock_assumptions
 from .ticker_service import query_ticker as query_ticker_service
+from .upload_batch import MAX_FILES as MAX_UPLOAD_FILES, import_files as import_upload_files
 from .account_services import import_fidelity_csv, NYSAVES_UNSTORABLE_SUFFIX, import_etrade_csv, parse_nysaves_csv, ingest_nysaves_rows, replaced_note, get_portfolio_analysis, analyze_portfolio, float_payload, calculate_rebalance_recommendations, describe_unvalued, unvalued_warning, current_uploads, missing_from_newer_exports, sync_accounts, member_holdings, portfolio_membership, excluded_warning, Membership
 from .scraper_service import refresh_virtual_fund_prices
 from .decorators import admin_required
@@ -483,8 +484,6 @@ def funds_view(request):
 def accounts_view(request):
     """Accounts management view - manage investment accounts."""
     error = None
-    success = None
-    warning = None
 
     # Determine which user's data to show
     # Get the logged-in user
@@ -509,69 +508,26 @@ def accounts_view(request):
         current_user = User.objects.get(id=user_id) if user_id else None
 
     if request.method == "POST":
-        form = AccountUploadForm(request.POST, request.FILES)
-        if form.is_valid():
-            try:
-                upload_type = form.cleaned_data['upload_type']
-                file_obj = form.cleaned_data['file']
-                filename = file_obj.name
+        if current_user is None:
+            return redirect('accounts')
+        files = request.FILES.getlist('files')
+        if not files:
+            request.session['accounts_error'] = "Choose at least one CSV file to upload."
+        elif len(files) > MAX_UPLOAD_FILES:
+            request.session['accounts_error'] = (
+                f"You can upload at most {MAX_UPLOAD_FILES} files at a time; "
+                f"you chose {len(files)}. Nothing was uploaded.")
+        else:
+            request.session['accounts_upload_results'] = import_upload_files(files, current_user)
+        return redirect('accounts')
+    form = AccountUploadForm()
 
-                # Import based on type
-                if upload_type in ('fidelity', 'etrade'):
-                    importer = import_fidelity_csv if upload_type == 'fidelity' else import_etrade_csv
-                    upload = importer(file_obj, current_user, filename)
-                    success = " ".join(filter(None, [
-                        f"Successfully uploaded {upload.entry_count} positions from {filename}.",
-                        replaced_note(upload.replaced_uploads)]))
-                    unvalued = [
-                        {'account_number': p.account_number, 'ticker': p.symbol,
-                         'text': p.current_value}
-                        for p in upload.positions.filter(current_value_decimal__isnull=True)
-                    ]
-                    if unvalued:
-                        warning = (
-                            f"{len(unvalued)} position(s) have a blank or unreadable value "
-                            "and will be left out of portfolio totals: "
-                            f"{describe_unvalued(unvalued)}."
-                        )
-                elif upload_type == 'nysaves':
-                    result = parse_nysaves_csv(file_obj, current_user, filename)
-                    success = " ".join(filter(None, [
-                        f"Successfully uploaded {result['matched']} position(s) from {filename}.",
-                        replaced_note(result['replaced'])]))
-                    warnings = []
-                    if result['unmatched']:
-                        unmatched = sorted(set(result['unmatched']))
-                        warnings.append(
-                            f"{len(unmatched)} portfolio name(s) did not match a known "
-                            f"NYSaves fund and were skipped: {', '.join(unmatched)}."
-                        )
-                    if result.get('errors'):
-                        too_big = [e for e in result['errors'] if e.endswith(NYSAVES_UNSTORABLE_SUFFIX)]
-                        unvalued_errs = [e for e in result['errors'] if e not in too_big]
-                        if unvalued_errs:
-                            warnings.append(
-                                f"{len(unvalued_errs)} position(s) could not be valued and were "
-                                f"skipped: {'; '.join(unvalued_errs)}. Refresh prices or supply "
-                                "Unit Price/Current Value, then re-upload."
-                            )
-                        if too_big:
-                            warnings.append(
-                                f"{len(too_big)} position(s) were skipped: {'; '.join(too_big)}. "
-                                "Correct Units or Unit Price, then re-upload."
-                            )
-                    warnings.extend(result.get('warnings') or [])
-                    if warnings:
-                        warning = " ".join(warnings)
-                else:
-                    error = f"Unsupported upload type: {upload_type}"
-
-            except ValueError as exc:
-                error = str(exc)
-            except Exception as exc:
-                error = f"Error uploading file: {str(exc)}"
-    else:
-        form = AccountUploadForm()
+    # Results of the last upload, shown once (Post/Redirect/Get)
+    upload_report = request.session.pop('accounts_upload_results', None)
+    if upload_report and current_user:
+        upload_report['portfolios'] = list(
+            Portfolio.objects.filter(user=current_user, id__in=upload_report.get('portfolio_ids', []))
+            .order_by('name'))
 
     # Get all uploads for the current user
     if current_user:
@@ -601,8 +557,8 @@ def accounts_view(request):
     context = {
         'form': form,
         'error': error,
-        'success': success,
-        'warning': warning,
+        'upload_report': upload_report,
+        'max_upload_files': MAX_UPLOAD_FILES,
         'uploads': uploads,
         'account_rows': account_rows,
         'stale_after_days': STALE_AFTER_DAYS,
