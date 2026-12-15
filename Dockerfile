@@ -56,7 +56,10 @@ COPY . .
 # settings carries into the running container.
 RUN python manage.py collectstatic --noinput
 
-ENV GLIDEPATH_DB_PATH=/data/db.sqlite3
+# GLIDEPATH_STATIC_COLLECTED tells settings.py to serve only the files collected
+# above, without the finders.
+ENV GLIDEPATH_DB_PATH=/data/db.sqlite3 \
+    GLIDEPATH_STATIC_COLLECTED=1
 
 USER glidepath
 EXPOSE 8000

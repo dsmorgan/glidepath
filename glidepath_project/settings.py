@@ -139,12 +139,13 @@ STORAGES = {
     'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
     'staticfiles': {'BACKEND': 'whitenoise.storage.CompressedStaticFilesStorage'},
 }
-# The production image runs collectstatic at build time, so it serves only the
-# collected (and compressed) files. Everywhere else, including a source checkout
-# bind-mounted with DEBUG off, there is no STATIC_ROOT, so WhiteNoise serves
-# straight from the apps' static/ directories. DEBUG always uses the finders, so
-# a stale staticfiles/ in a checkout never hides your edits.
-WHITENOISE_USE_FINDERS = DEBUG or not STATIC_ROOT.is_dir()
+# The production image runs collectstatic at build time and sets
+# GLIDEPATH_STATIC_COLLECTED=1, so it serves only the collected (and compressed)
+# files. Everywhere else, including a source checkout bind-mounted with DEBUG
+# off, WhiteNoise serves straight from the apps' static/ directories, so an
+# empty or stale staticfiles/ in a checkout never hides a file. The marker is
+# set by the image, not by .env.
+WHITENOISE_USE_FINDERS = DEBUG or not _env_bool('GLIDEPATH_STATIC_COLLECTED', False)
 # WhiteNoise warns on every start while STATIC_ROOT doesn't exist, which is the
 # normal state outside the production image.
 warnings.filterwarnings(
