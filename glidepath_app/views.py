@@ -1500,6 +1500,7 @@ def download_portfolio_csv(request, portfolio_id):
     """Download a CSV of portfolio analysis data (category breakdown)."""
     import csv
     from io import StringIO
+    from .csv_safe import csv_safe
 
     current_user, is_admin = _acting_user(request)
     portfolio = Portfolio.objects.filter(id=portfolio_id).first()
@@ -1523,10 +1524,12 @@ def download_portfolio_csv(request, portfolio_id):
     total_target_pct = 0
     total_difference = 0
 
+    # csv_safe() on every user-derived text cell (category and asset-class
+    # names, account numbers, symbols, upload text); amounts are formatted here.
     for category_item in analysis_data.get('category_details', []):
         writer.writerow([
-            category_item.get('category', ''),
-            category_item.get('asset_class', ''),
+            csv_safe(category_item.get('category', '')),
+            csv_safe(category_item.get('asset_class', '')),
             f"${category_item.get('subtotal', 0):.2f}",
             f"{category_item.get('current_pct', 0):.2f}%",
             f"{category_item.get('target_pct', 0):.2f}%",
@@ -1567,8 +1570,9 @@ def download_portfolio_csv(request, portfolio_id):
         writer.writerow(['Unvalued Holdings (not in any total)', 'Account', 'Symbol',
                          'Value in Upload', '', ''])
         for item in unvalued:
-            writer.writerow(['Unvalued', item['account_number'], item['ticker'],
-                             (item['text'] or '').strip() or '(blank)', '', ''])
+            writer.writerow(['Unvalued', csv_safe(item['account_number']),
+                             csv_safe(item['ticker']),
+                             csv_safe((item['text'] or '').strip() or '(blank)'), '', ''])
 
     response = HttpResponse(output.getvalue(), content_type='text/csv')
     filename = f"{portfolio.name}_analysis.csv"
