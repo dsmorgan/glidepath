@@ -778,6 +778,10 @@ class Valuation:
 # the imported value looks wrong (a feed swap, a name collision, a typo such
 # as 2345 for 23.45), so the holding keeps its imported value (ADR-0014).
 PRICE_CHANGE_LIMIT = Decimal('0.25')
+# When the imported value is more than this many days older than the newer
+# price, a move past the limit is more likely real, so the note asks for a
+# re-import instead of saying the price looks wrong.
+PRICE_GAP_REIMPORT_DAYS = 90
 
 
 def _day_text(day) -> str:
@@ -836,11 +840,17 @@ def value_position(position) -> Valuation:
     if reference is not None and reference > 0:
         change = abs(price / reference - 1)
         if change > PRICE_CHANGE_LIMIT:
+            percent = f"{change * 100:.0f}%"
+            if (price_day - imported_day).days > PRICE_GAP_REIMPORT_DAYS:
+                # Over a long gap a large move can be real: the holdings are
+                # simply old, so ask for a fresh import rather than blame the price.
+                return keep(
+                    f"the newer {_day_text(price_day)} price {price} is {percent} from "
+                    f"the imported one ({reference:.4f} of {_day_text(imported_day)}); "
+                    "re-import to use it. It keeps its imported value until then.")
             return keep(
                 f"price looks wrong: the {_day_text(price_day)} unit price {price} is "
-                f"{(change * 100).quantize(Decimal('1'), rounding=ROUND_HALF_UP)}% away "
-                f"from the imported price "
-                f"{reference.quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP)} of "
+                f"{percent} away from the imported price {reference:.4f} of "
                 f"{_day_text(imported_day)} (limit {PRICE_CHANGE_LIMIT * 100:.0f}%), so it "
                 "keeps its imported value. Check the price on the Virtual Funds page, "
                 "or re-import the holdings if the price is right.")
@@ -1316,6 +1326,7 @@ def analyze_portfolio(portfolio: Portfolio) -> dict:
             'invested_total': Decimal('0'),
             'unvalued': [],
             'excluded_holdings': [],
+            'price_notes': [],
             'warnings': [],
             **_as_of_summary([]),
         }
@@ -1742,6 +1753,8 @@ def analyze_portfolio(portfolio: Portfolio) -> dict:
             missing_from_newer_exports(portfolio.user, latest_uploads)), priced_by_account)),
         'unvalued': unvalued,
         'excluded_holdings': excluded,
+        # Newer prices not used, and why (also in warnings), ADR-0014.
+        'price_notes': price_notes,
     }
 
 

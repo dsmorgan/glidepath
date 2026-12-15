@@ -696,6 +696,7 @@ class Portfolio(models.Model):
             current snapshot's date), as_of_days, as_of_stale, as_of_missing,
             priced_as_of (the oldest refreshed 529 price date used, or None),
             priced_partly (other holdings kept imported values),
+            price_notes (newer 529 prices not used, and why),
             unmapped_positions (list of {'symbol', 'account_number', 'value'}),
             unvalued_positions (list of {'account_number', 'ticker', 'text'}:
             holdings whose value is blank or unreadable, left out of the balance),
@@ -749,6 +750,8 @@ class Portfolio(models.Model):
             'unvalued_positions': analysis.get('unvalued', []),
             # Holdings in member accounts that no portfolio includes (#113).
             'excluded_positions': analysis.get('excluded_holdings', []),
+            # Newer 529 prices not used, and why (ADR-0014).
+            'price_notes': analysis.get('price_notes', []),
         }
 
     def get_current_age(self):

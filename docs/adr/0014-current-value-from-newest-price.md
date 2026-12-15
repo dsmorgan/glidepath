@@ -43,8 +43,9 @@ looks plausible. Otherwise it is the imported value.**
     feed swap, a name collision, or a typo such as 2345 for 23.45 would
     otherwise rewrite drift, totals, projections and rebalancing for
     everyone holding the fund. The warning says "price looks wrong" and
-    gives both prices and dates. A genuine move that large is rare between
-    imports; re-importing the holdings clears it.
+    gives both prices and dates. When the import is more than 90 days
+    older than the price (`PRICE_GAP_REIMPORT_DAYS`), a move that large may
+    be real, so the warning asks for a re-import instead.
 - A feed row without a price date stores no date (it never becomes
   today's), so it can't revalue anything.
 - Real tickers keep their imported value. Revaluing them needs a stored

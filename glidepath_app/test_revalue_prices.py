@@ -14,7 +14,8 @@ from django.utils import timezone
 
 from . import scraper_service
 from .account_services import (
-    PRICE_CHANGE_LIMIT, PRICE_IMPORTED, PRICE_REFRESHED, analyze_portfolio,
+    PRICE_CHANGE_LIMIT, PRICE_GAP_REIMPORT_DAYS, PRICE_IMPORTED, PRICE_REFRESHED,
+    analyze_portfolio,
     calculate_rebalance_recommendations, parse_nysaves_csv, value_position,
 )
 from .scraper_service import refresh_virtual_fund_prices
@@ -164,6 +165,43 @@ class ValuePositionTests(RevalueTestCase):
         self.assertIn(
             f"price looks wrong: the {_day_text(priced)} unit price 200.0000 is 900% away "
             f"from the imported price 20.0000 of {_day_text(held)} (limit 25%)", v.note)
+
+    def test_reference_is_value_over_units(self):
+        """Value 205 for 10 units is a 20.50 price, though the file says 20.00:
+        25.60 is within 25% of 20.50 (not of 20.00), so it revalues."""
+        self._import([("NYS-1", GROWTH, "10", "20.00", "205")])
+        self._price(self.growth, "25.60", days_ago=1)
+        v = value_position(self._position())
+        self.assertEqual((v.source, v.value), (PRICE_REFRESHED, Decimal("256.00")))
+
+    def test_long_gap_asks_for_reimport_instead(self):
+        """Holdings more than 90 days older than the price: a big move may be
+        real, so the note asks for a re-import."""
+        self.assertEqual(PRICE_GAP_REIMPORT_DAYS, 90)
+        self._import([("NYS-1", GROWTH, "10", "20.00", "")],
+                     held_days_ago=PRICE_GAP_REIMPORT_DAYS + 2)
+        self._price(self.growth, "26.00", days_ago=1)  # 91 days later, 30% up
+        v = value_position(self._position())
+        self.assertEqual((v.source, v.value), (PRICE_IMPORTED, Decimal("200")))
+        priced = _day_text(timezone.localdate() - timedelta(days=1))
+        self.assertIn(f"the newer {priced} price 26.0000 is 30% from the imported one", v.note)
+        self.assertIn("re-import to use it", v.note)
+        self.assertNotIn("looks wrong", v.note)
+
+    def test_gap_of_90_days_still_looks_wrong(self):
+        self._import([("NYS-1", GROWTH, "10", "20.00", "")],
+                     held_days_ago=PRICE_GAP_REIMPORT_DAYS + 1)
+        self._price(self.growth, "26.00", days_ago=1)  # exactly 90 days later
+        self.assertIn("price looks wrong", value_position(self._position()).note)
+
+    def test_absurd_ratio_formats_without_error(self):
+        # The most extreme ratio the columns allow: a reference price of
+        # 1e-18 against a unit price near 1e8 (a 28-digit percentage).
+        self._import([("NYS-1", GROWTH, "999999999999", "", "0.000001")])
+        self._price(self.growth, "99999999.9999", days_ago=1)
+        v = value_position(self._position())
+        self.assertEqual(v.source, PRICE_IMPORTED)
+        self.assertIn("price looks wrong", v.note)
 
     def test_price_change_limit_boundary(self):
         self.assertEqual(PRICE_CHANGE_LIMIT, Decimal("0.25"))
@@ -417,6 +455,14 @@ class RevalueDisplayTests(RevalueTestCase):
         self._price(self.growth, "22.00", days_ago=1)
         day = _day_text(timezone.localdate() - timedelta(days=1))
         self.assertContains(self._dashboard(), f"some holdings priced as of {day}")
+
+    def test_modeling_page_shows_price_notes(self):
+        self._price(self.growth, "200.00", days_ago=1)
+        page = self.client.get(reverse("modeling"), {"portfolio": str(self.pf.id)})
+        self.assertContains(page, "price looks wrong")
+        self._price(self.growth, "21.00", days_ago=-1)
+        page = self.client.get(reverse("modeling"), {"portfolio": str(self.pf.id)})
+        self.assertContains(page, "after today")
 
     def test_imported_value_shows_holdings_date_as_price_date(self):
         held = timezone.localdate() - timedelta(days=10)

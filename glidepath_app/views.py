@@ -2299,6 +2299,8 @@ def modeling_view(request):
         excluded_message = excluded_warning(balance_info['excluded_positions'])
         if excluded_message:
             warnings.append(excluded_message)
+        # Newer 529 prices the balance doesn't use (ADR-0014).
+        warnings.extend(balance_info['price_notes'])
 
         # Validation checks
 
