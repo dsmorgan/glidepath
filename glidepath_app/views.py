@@ -2288,7 +2288,9 @@ def upload_funds_csv(request):
         for row_num, row in enumerate(csv_reader, start=2):  # Start at 2 (after header)
             ticker = csv_unsafe(row.get('ticker', '').strip())
             name = csv_unsafe(row.get('name', '').strip())
-            category_str = row.get('category', '').strip()
+            # The export guards the whole Class:Category cell, so unguard it
+            # whole, before splitting.
+            category_str = csv_unsafe(row.get('category', '').strip())
             preference_str = row.get('preference', '99').strip()
 
             if not ticker:
@@ -2311,8 +2313,8 @@ def upload_funds_csv(request):
             if category_str:
                 parts = category_str.split(':', 1)
                 if len(parts) == 2:
-                    class_name = csv_unsafe(parts[0].strip())
-                    category_name = csv_unsafe(parts[1].strip())
+                    class_name = parts[0].strip()
+                    category_name = parts[1].strip()
 
                     # Find or create asset class
                     from .models import AssetClass

@@ -196,9 +196,9 @@ def export_glidepath_rules(ruleset: RuleSet) -> str:
         .order_by("asset_class__name", "name")
     )
 
-    # Class and category names are user-derived header cells, so guard them
-    # (a no-op for the four real class names; it matters for custom ones)
-    # (the row keys below use the same guarded names).
+    # Guard class and category names in the headers as defense in depth. The
+    # rules importer accepts only the four standard class names, so today the
+    # guard never fires. The row keys below use the same guarded names.
     headers = ["gt-retire-age", "lt-retire-age"]
     headers += [csv_safe(ac.name) for ac in asset_classes]
     headers += [csv_safe(f"{c.asset_class.name}:{c.name}") for c in categories]
