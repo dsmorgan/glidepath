@@ -141,7 +141,8 @@ class AffectedPortfoliosTests(UploadTestBase):
 
 
 HISTORY = ("Run Date,Account,Account Number,Action,Symbol,Description,Type,Quantity,"
-           "Price ($),Amount ($)\n01/02/2025,Acct,F1,YOU BOUGHT,VTI,VTI FUND,Cash,1,1,-1\n"
+           "Current Value,Price ($),Amount ($)\n"
+           "01/02/2025,Acct,F1,YOU BOUGHT,VTI,VTI FUND,Cash,1,10,1,-1\n"
            '\n"Date downloaded Nov-08-2025 7:54 p.m ET"\n')
 
 
@@ -204,9 +205,20 @@ class ReportHandlingTests(UploadTestBase):
         self.assertContains(resp, "nothing was stored")
 
     def test_results_for_another_user_dropped(self):
+        """One admin session acts as user A, then as user B (no re-login, so
+        the session and its stored report survive the switch)."""
+        admin = User.objects.create(username="adm", email="adm@example.com",
+                                    role=User.ROLE_ADMIN)
+        user_b = User.objects.create(username="ub", email="ub@example.com")
+        self.client.force_login(admin)
+
+        def act_as(user):
+            session = self.client.session
+            session["selected_user_id"] = str(user.pk)
+            session.save()
+        act_as(self.user)
         self.post(f("a.csv", FIDELITY))
-        other = User.objects.create(username="o2", email="o2@example.com")
-        self.client.force_login(other)
+        act_as(user_b)
         self.assertNotContains(self.client.get(reverse("accounts")), "upload-report")
 
     def test_stale_results_dropped(self):
