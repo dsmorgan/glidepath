@@ -242,28 +242,28 @@
             </div>
             <div class="bg-indigo-50 p-4 rounded-lg">
                 <p class="text-sm text-gray-600">Additional Contribution</p>
-                <p class="text-2xl font-bold text-indigo-600 font-mono">${{ simulation_results.total_additional_contributions|floatformat:2|intcomma }}</p>
+                <p class="text-2xl font-bold text-indigo-600 font-mono">{{ simulation_results.total_additional_contributions|dollars }}</p>
                 <p class="text-xs text-gray-500 mt-1">Total contributions until retirement</p>
             </div>
             <div class="bg-blue-50 p-4 rounded-lg">
                 {% if simulation_results.already_retired %}
                 <p class="text-sm text-gray-600">Balance Today</p>
-                <p class="text-2xl font-bold text-blue-600 font-mono">${{ simulation_results.expected_balance_at_retirement|floatformat:2|intcomma }}</p>
+                <p class="text-2xl font-bold text-blue-600 font-mono">{{ simulation_results.expected_balance_at_retirement|dollars }}</p>
                 <p class="text-xs text-gray-500 mt-1">Already retired: drawdown starts now</p>
                 {% else %}
                 <p class="text-sm text-gray-600">Expected Balance at Retirement</p>
-                <p class="text-2xl font-bold text-blue-600 font-mono">${{ simulation_results.expected_balance_at_retirement|floatformat:2|intcomma }}</p>
+                <p class="text-2xl font-bold text-blue-600 font-mono">{{ simulation_results.expected_balance_at_retirement|dollars }}</p>
                 <p class="text-xs text-gray-500 mt-1">Median across all simulations; start of first withdrawal year (age {{ simulation_results.expected_balance_at_retirement_age }})</p>
                 {% endif %}
             </div>
             <div class="bg-orange-50 p-4 rounded-lg">
                 <p class="text-sm text-gray-600">Annual Withdrawal</p>
-                <p class="text-2xl font-bold text-orange-600 font-mono">${{ simulation_results.annual_withdrawal_at_retirement|floatformat:2|intcomma }}</p>
+                <p class="text-2xl font-bold text-orange-600 font-mono">{{ simulation_results.annual_withdrawal_at_retirement|dollars }}</p>
                 <p class="text-xs text-gray-500 mt-1">{% if simulation_results.already_retired %}First year (inflation-adjusted after){% else %}At retirement (inflation-adjusted){% endif %}</p>
             </div>
             <div class="bg-purple-50 p-4 rounded-lg">
                 <p class="text-sm text-gray-600">Expected Balance at Age {{ simulation_params.expected_lifespan|default:'95' }}</p>
-                <p class="text-2xl font-bold text-purple-600 font-mono">${{ simulation_results.expected_balance_at_end|floatformat:2|intcomma }}</p>
+                <p class="text-2xl font-bold text-purple-600 font-mono">{{ simulation_results.expected_balance_at_end|dollars }}</p>
                 <p class="text-xs text-gray-500 mt-1">Median across all simulations</p>
             </div>
         </div>
