@@ -22,7 +22,9 @@
 # compose file changes, so without it `up -d` restarts the old image.
 #
 # Migrations never run on start: back up the database, then run the migrate
-# command above as a release step. README.md has the full upgrade steps.
+# command above as a release step. docs/operations/release.md has the full
+# release steps, and docs/operations/cutover.md moves a deployment over from
+# docker-compose.yml.
 name: glidepath-prod
 
 services:
@@ -61,5 +63,37 @@ services:
       # Fixed, not read from .env: the database always lives on the volume.
       GLIDEPATH_DB_PATH: /data/db.sqlite3
 
+  # Runs the recurring jobs (backup, session cleanup, year-end values, fund
+  # prices) from the same image. See README.md, "Scheduled jobs".
+  scheduler:
+    image: glidepath:latest
+    command: ["python", "manage.py", "run_scheduler"]
+    restart: unless-stopped
+    # On SIGTERM the scheduler gives a running job up to 45 s to finish
+    # (STOP_GRACE_SECONDS in scheduler.py). The runtime's default of 10 s would
+    # kill it first, so keep this above 45 s.
+    stop_grace_period: 60s
+    # No published ports: nothing connects to the scheduler.
+    # Reads .env for everything else, including GLIDEPATH_SCHEDULE_<JOB>,
+    # GLIDEPATH_JOB_TIMEOUT_<JOB>, and GLIDEPATH_JOB_PUSH_URL_<JOB>. Values in
+    # `environment` below win over it.
+    env_file: .env
+    volumes:
+      - glidepath-data:/data
+      # Backups. By default they go to the glidepath-backups volume, which is
+      # on this host's disk: fine for a first copy, no protection against
+      # losing the host. For off-host backups, set GLIDEPATH_BACKUP_MOUNT in
+      # .env to the host directory of a network share (for example
+      # /mnt/nas/glidepath-backups). README.md, "Off-host storage", covers the
+      # ownership and SELinux settings the share needs.
+      - ${GLIDEPATH_BACKUP_MOUNT:-glidepath-backups}:/backups
+    environment:
+      GLIDEPATH_DEBUG: ${GLIDEPATH_DEBUG:-false}
+      # Fixed, not read from .env: an empty value would override the image's
+      # setting and point at a path the container can't write.
+      GLIDEPATH_DB_PATH: /data/db.sqlite3
+      GLIDEPATH_BACKUP_DIR: /backups
+
 volumes:
   glidepath-data:
+  glidepath-backups:

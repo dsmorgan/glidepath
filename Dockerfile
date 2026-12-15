@@ -39,13 +39,14 @@ CMD ["sh", "-c", "python manage.py migrate && python manage.py runserver 0.0.0.0
 FROM base AS prod
 
 # A fixed UID/GID, so volume ownership stays the same across rebuilds. /data
-# holds the SQLite database (GLIDEPATH_DB_PATH below); a new named volume
-# mounted there takes this ownership. The home directory gives libraries such as
+# holds the SQLite database (GLIDEPATH_DB_PATH below) and /backups is the
+# scheduler's backup directory; a new named volume mounted at either takes this
+# ownership. The home directory gives libraries such as
 # yfinance somewhere writable for their caches.
 RUN groupadd --system --gid 10001 glidepath \
     && useradd --system --uid 10001 --gid glidepath --create-home \
         --home-dir /home/glidepath --shell /usr/sbin/nologin glidepath \
-    && install -d -o glidepath -g glidepath -m 0750 /data
+    && install -d -o glidepath -g glidepath -m 0750 /data /backups
 
 COPY --from=build /opt/venv /opt/venv
 # The code stays owned by root, so the app can't modify itself.
