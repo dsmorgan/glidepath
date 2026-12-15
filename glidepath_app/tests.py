@@ -2047,7 +2047,10 @@ class SessionHardeningTests(TestCase):
                                  "price_scraper": "", "notes": ""})
         self.assertEqual(resp.status_code, 403)
 
-    def test_one_user_query_per_request(self):
+    def test_auth_path_adds_one_user_query(self):
+        # The middleware loads the user once and the context processor reuses it.
+        # The home view doesn't load the user itself; views that call
+        # _acting_user still do, so this doesn't hold for every page.
         from django.db import connection
         from django.test.utils import CaptureQueriesContext
         self._login(self.member)
@@ -2076,3 +2079,78 @@ class SessionHardeningTests(TestCase):
                                 HTTP_REFERER="http://testserver/portfolios/")
         self.assertRedirects(resp, "http://testserver/portfolios/",
                              fetch_redirect_response=False)
+
+
+class InlineHandlerXssTests(TestCase):
+    """User data reaches inline on*= handlers only through data-* attributes.
+
+    Autoescaping does not protect a value inside a JS string in an event
+    handler: the browser decodes &#x27; back to ' before running the JS.
+    """
+
+    EVIL = "');alert(1)//"
+    ESCAPED = "&#x27;);alert(1)//"  # how autoescape renders EVIL in HTML
+
+    def setUp(self):
+        self.user = User.objects.create(username="inl", email="inl@example.com", role=0)
+        session = self.client.session
+        session["user_id"] = str(self.user.id)
+        session["is_admin"] = True
+        session.save()
+
+    def _assert_only_in_data_attributes(self, content, escaped_value):
+        # Every occurrence of the value must be outside any on*= handler.
+        for handler in re.findall(r'\son[a-z]+="([^"]*)"', content):
+            self.assertNotIn(escaped_value, handler)
+
+    def _upload_position(self):
+        upload = AccountUpload.objects.create(user=self.user, file_datetime="x",
+                                              upload_type="fidelity", filename="f.csv",
+                                              entry_count=1)
+        AccountPosition.objects.create(upload=upload, account_number=self.EVIL,
+                                       symbol="VTI", description="", quantity="1",
+                                       current_value="10")
+
+    def test_account_number_not_interpolated_on_portfolio_create(self):
+        self._upload_position()
+        content = self.client.get(reverse("portfolio_create")).content.decode()
+        self.assertIn(f'data-account="{self.ESCAPED}"', content)
+        self.assertNotIn(f"toggleSymbols('{self.ESCAPED}", content)
+        self.assertNotIn(f"updateAccountCheckbox('{self.ESCAPED}", content)
+        self.assertIn('onclick="toggleSymbols(this.dataset.account)"', content)
+        self.assertIn('onchange="updateAccountCheckbox(this.dataset.account)"', content)
+        self._assert_only_in_data_attributes(content, self.ESCAPED)
+
+    def test_account_number_not_interpolated_on_portfolio_edit(self):
+        self._upload_position()
+        pf = Portfolio.objects.create(user=self.user, name="inl")
+        PortfolioItem.objects.create(portfolio=pf, account_number=self.EVIL, symbol="VTI")
+        resp = self.client.get(reverse("edit_portfolio", args=[pf.id]))
+        self.assertEqual(resp.status_code, 200)
+        content = resp.content.decode()
+        self.assertIn(f'data-account="{self.ESCAPED}"', content)
+        self.assertNotIn(f"toggleSymbols('{self.ESCAPED}", content)
+        self.assertNotIn(f"updateAccountCheckbox('{self.ESCAPED}", content)
+        self._assert_only_in_data_attributes(content, self.ESCAPED)
+
+    def test_fund_ticker_not_interpolated_on_funds_page(self):
+        Fund.objects.create(ticker=self.EVIL, name="Evil")
+        content = self.client.get(reverse("funds")).content.decode()
+        self.assertIn(f'data-ticker="{self.ESCAPED}"', content)
+        self.assertNotIn(f"confirmDelete('{self.ESCAPED}", content)
+        self._assert_only_in_data_attributes(content, self.ESCAPED)
+
+    def test_funds_sort_params_are_whitelisted(self):
+        content = self.client.get(reverse("funds"),
+                                  {"sort": self.EVIL, "order": self.EVIL}).content.decode()
+        self.assertNotIn("alert(1)", content)
+        self.assertIn('data-sort="ticker" data-order="asc"', content)
+
+    def test_benchmark_name_not_interpolated_in_delete_confirm(self):
+        from .models import Benchmark, BenchmarkValue
+        bench = Benchmark.objects.create(name=self.EVIL)
+        BenchmarkValue.objects.create(benchmark=bench, year=2020, value=Decimal("100"))
+        content = self.client.get(reverse("history")).content.decode()
+        self.assertIn(f'data-confirm="Delete {self.ESCAPED} 2020?"', content)
+        self.assertNotIn(f"confirm('Delete {self.ESCAPED}", content)
+        self._assert_only_in_data_attributes(content, self.ESCAPED)

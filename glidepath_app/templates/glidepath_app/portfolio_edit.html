@@ -181,7 +181,8 @@
                             <span class="text-sm text-gray-500 ml-2">(Account #{{ account_number }})</span>
                         </label>
                         <button type="button"
-                                onclick="toggleSymbols('{{ account_number }}')"
+                                data-account="{{ account_number }}"
+                                onclick="toggleSymbols(this.dataset.account)"
                                 class="text-indigo-600 hover:text-indigo-900 text-sm font-medium">
                             <span id="toggle-text-{{ account_number }}">Show Symbols</span>
                         </button>
@@ -200,7 +201,7 @@
                                    value="{{ account_number }}|{{ symbol_info.symbol }}"
                                    class="symbol-checkbox h-4 w-4 text-indigo-600 focus:ring-indigo-500 border-gray-300 rounded mt-1"
                                    data-account="{{ account_number }}"
-                                   onchange="updateAccountCheckbox('{{ account_number }}')"
+                                   onchange="updateAccountCheckbox(this.dataset.account)"
                                    {% if item_value in selected_items %}checked{% endif %}>
                             {% endwith %}
                             <label for="symbol_{{ account_number }}_{{ symbol_info.symbol }}" class="ml-3 flex-1 cursor-pointer">
@@ -259,7 +260,7 @@ function toggleSymbols(accountNumber) {
 // Toggle all symbols in an account
 function toggleAccount(checkbox) {
     const accountNumber = checkbox.dataset.account;
-    const symbolCheckboxes = document.querySelectorAll(`input.symbol-checkbox[data-account="${accountNumber}"]`);
+    const symbolCheckboxes = document.querySelectorAll(`input.symbol-checkbox[data-account="${CSS.escape(accountNumber)}"]`);
 
     symbolCheckboxes.forEach(cb => {
         cb.checked = checkbox.checked;
@@ -269,7 +270,7 @@ function toggleAccount(checkbox) {
 // Update account checkbox based on symbol selections
 function updateAccountCheckbox(accountNumber) {
     const accountCheckbox = document.getElementById('account_' + accountNumber);
-    const symbolCheckboxes = document.querySelectorAll(`input.symbol-checkbox[data-account="${accountNumber}"]`);
+    const symbolCheckboxes = document.querySelectorAll(`input.symbol-checkbox[data-account="${CSS.escape(accountNumber)}"]`);
 
     const total = symbolCheckboxes.length;
     const checked = Array.from(symbolCheckboxes).filter(cb => cb.checked).length;

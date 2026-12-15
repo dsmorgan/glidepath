@@ -100,7 +100,8 @@
                 <label for="per-page-select" class="text-sm text-gray-600">Show:</label>
                 <select id="per-page-select"
                         class="px-3 py-1 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500"
-                        onchange="window.location.href='?sort={{ sort_by }}&order={{ order }}&per_page=' + this.value">
+                        data-sort="{{ sort_by }}" data-order="{{ order }}"
+                        onchange="window.location.href='?' + new URLSearchParams({sort: this.dataset.sort, order: this.dataset.order, per_page: this.value})">
                     <option value="10" {% if per_page == 10 %}selected{% endif %}>10</option>
                     <option value="100" {% if per_page == 100 %}selected{% endif %}>100</option>
                 </select>
@@ -195,7 +196,7 @@
                                 <a href="{% url 'fund_detail' %}?ticker={{ fund.ticker }}" class="inline-flex items-center px-3 py-1 border border-transparent text-sm font-medium rounded-md text-white bg-blue-600 hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500">
                                     Edit
                                 </a>
-                                <button onclick="confirmDelete('{{ fund.ticker }}', {{ fund.id }})" class="inline-flex items-center px-3 py-1 border border-transparent text-sm font-medium rounded-md text-white bg-red-600 hover:bg-red-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-red-500">
+                                <button data-ticker="{{ fund.ticker }}" data-fund-id="{{ fund.id }}" onclick="confirmDelete(this.dataset.ticker, this.dataset.fundId)" class="inline-flex items-center px-3 py-1 border border-transparent text-sm font-medium rounded-md text-white bg-red-600 hover:bg-red-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-red-500">
                                     Delete
                                 </button>
                                 {% else %}
@@ -327,13 +328,13 @@ function queryTicker() {
     queryBtn.disabled = true;
     queryBtn.textContent = 'Querying...';
 
-    // Show loading state
-    outputArea.innerHTML = `
-        <div class="text-center py-12">
-            <div class="inline-block animate-spin rounded-full h-12 w-12 border-b-2 border-indigo-600"></div>
-            <p class="mt-4 text-gray-600">Querying ${source} for ${ticker}...</p>
-        </div>
-    `;
+    // Show loading state (user input goes in via textContent, never markup)
+    const loading = el('div', 'text-center py-12');
+    loading.append(
+        el('div', 'inline-block animate-spin rounded-full h-12 w-12 border-b-2 border-indigo-600'),
+        el('p', 'mt-4 text-gray-600', `Querying ${source} for ${ticker}...`),
+    );
+    outputArea.replaceChildren(loading);
 
     // Cancel previous request if exists
     if (currentRequest) {
@@ -354,11 +355,12 @@ function queryTicker() {
         if (this.status === 200) {
             const response = JSON.parse(this.responseText);
             if (response.error) {
-                outputArea.innerHTML = `
-                    <div class="bg-red-50 border-l-4 border-red-400 p-4">
-                        <p class="text-red-700"><strong>Error:</strong> ${response.error}</p>
-                    </div>
-                `;
+                // response.error can carry third-party API text: textContent only.
+                const box = el('div', 'bg-red-50 border-l-4 border-red-400 p-4');
+                const msg = el('p', 'text-red-700');
+                msg.append(el('strong', '', 'Error:'), ' ' + String(response.error));
+                box.append(msg);
+                outputArea.replaceChildren(box);
             } else {
                 displayResults(response);
             }
@@ -391,6 +393,15 @@ function queryTicker() {
     currentRequest.send(`ticker=${encodeURIComponent(ticker)}&source=${encodeURIComponent(source)}`);
 }
 
+// Create an element with an optional class and text. Text is set via
+// textContent, so price-API values can never be parsed as markup.
+function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = String(text);
+    return node;
+}
+
 function displayResults(data) {
     const outputArea = document.getElementById('outputArea');
 
@@ -401,56 +412,54 @@ function displayResults(data) {
     // Build the Add button URL with query parameters
     const addUrl = `{% url 'fund_detail' %}?ticker=${encodeURIComponent(ticker)}&name=${encodeURIComponent(name)}`;
 
-    let html = `
-        <div class="space-y-4">
-            <div class="border-b border-gray-200 pb-4 flex justify-between items-start">
-                <div>
-                    <h2 class="text-2xl font-bold text-gray-900">${ticker || 'N/A'}</h2>
-                    <p class="text-sm text-gray-500">Source: ${data.source}</p>
-                </div>
-                <a href="${addUrl}" class="px-4 py-2 bg-green-600 text-white rounded-md hover:bg-green-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-green-500">
-                    Add
-                </a>
-            </div>
-    `;
+    // Everything below comes from a third-party price API: build the DOM and
+    // set values with textContent, never innerHTML.
+    const root = el('div', 'space-y-4');
+
+    const header = el('div', 'border-b border-gray-200 pb-4 flex justify-between items-start');
+    const titleBox = el('div');
+    titleBox.append(
+        el('h2', 'text-2xl font-bold text-gray-900', ticker || 'N/A'),
+        el('p', 'text-sm text-gray-500', `Source: ${data.source}`),
+    );
+    const addLink = el('a', 'px-4 py-2 bg-green-600 text-white rounded-md hover:bg-green-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-green-500', 'Add');
+    addLink.href = addUrl;
+    header.append(titleBox, addLink);
+    root.append(header);
 
     if (data.data && Object.keys(data.data).length > 0) {
-        html += '<div class="grid grid-cols-1 md:grid-cols-2 gap-4">';
+        const grid = el('div', 'grid grid-cols-1 md:grid-cols-2 gap-4');
 
         for (const [key, value] of Object.entries(data.data)) {
             const displayKey = key.replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
             const displayValue = value !== null && value !== undefined ? value : 'N/A';
 
-            html += `
-                <div class="bg-gray-50 p-3 rounded border border-gray-200">
-                    <dt class="text-sm font-medium text-gray-500">${displayKey}</dt>
-                    <dd class="mt-1 text-sm text-gray-900">${displayValue}</dd>
-                </div>
-            `;
+            const cell = el('div', 'bg-gray-50 p-3 rounded border border-gray-200');
+            cell.append(
+                el('dt', 'text-sm font-medium text-gray-500', displayKey),
+                el('dd', 'mt-1 text-sm text-gray-900', displayValue),
+            );
+            grid.append(cell);
         }
 
-        html += '</div>';
+        root.append(grid);
     } else {
-        html += `
-            <div class="bg-yellow-50 border-l-4 border-yellow-400 p-4">
-                <p class="text-yellow-700">No data available for this ticker from the selected source.</p>
-            </div>
-        `;
+        const empty = el('div', 'bg-yellow-50 border-l-4 border-yellow-400 p-4');
+        empty.append(el('p', 'text-yellow-700', 'No data available for this ticker from the selected source.'));
+        root.append(empty);
     }
 
     if (data.warnings && data.warnings.length > 0) {
-        html += `
-            <div class="bg-yellow-50 border-l-4 border-yellow-400 p-4 mt-4">
-                <p class="text-yellow-700"><strong>Warnings:</strong></p>
-                <ul class="list-disc list-inside mt-2">
-                    ${data.warnings.map(w => `<li>${w}</li>`).join('')}
-                </ul>
-            </div>
-        `;
+        const warn = el('div', 'bg-yellow-50 border-l-4 border-yellow-400 p-4 mt-4');
+        const label = el('p', 'text-yellow-700');
+        label.append(el('strong', '', 'Warnings:'));
+        const list = el('ul', 'list-disc list-inside mt-2');
+        data.warnings.forEach(w => list.append(el('li', '', w)));
+        warn.append(label, list);
+        root.append(warn);
     }
 
-    html += '</div>';
-    outputArea.innerHTML = html;
+    outputArea.replaceChildren(root);
 }
 
 function resetQuery() {
@@ -494,7 +503,7 @@ function confirmDelete(ticker, fundId) {
         // Create a form and submit it
         const form = document.createElement('form');
         form.method = 'POST';
-        form.action = `/funds/delete/${fundId}/`;
+        form.action = `/funds/delete/${encodeURIComponent(fundId)}/`;
 
         // Add CSRF token
         const csrfInput = document.createElement('input');

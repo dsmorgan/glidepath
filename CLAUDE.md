@@ -536,7 +536,8 @@ Multi-account-type / 529 coverage (same file):
 - **AccessControlTests** — owner-only scoping (IDOR hardening) on portfolio/upload routes
 - **HistoryTests** — year-end value XOR constraint and account-beats-symbol precedence, cash-flow attribution, flow-adjusted benchmark math, History page CRUD + admin-only benchmark gating, `capture_year_end_values` window/idempotency, chart-payload XSS hardening
 - **ChartPayloadXssTests** — every chart payload (portfolios, rules, assumptions, modeling, 529 dashboard) renders via `|json_script`; a `</script>` account number cannot break out
-- **SessionHardeningTests** — session-key cycling on password and OIDC login, disabled/deleted users logged out, demoted admins get 403, one user query per request, admin-only `select_user` with same-site Referer redirects
+- **InlineHandlerXssTests** — user data reaches inline `on*=` handlers only through `data-*` attributes (portfolio create/edit account numbers, fund tickers, benchmark names), and the funds sort/order query params are whitelisted
+- **SessionHardeningTests** — session-key cycling on password and OIDC login, disabled/deleted users logged out, demoted admins get 403, the middleware/context-processor path adds only one user query (views that call `_acting_user` still load the user again), admin-only `select_user` with same-site Referer redirects
 
 Run tests with: `docker-compose run --rm web python manage.py test`
 
@@ -672,7 +673,8 @@ After successful authentication:
   - `/auth/idp/*/oidc/login/` - OAuth login initiation
   - `/auth/idp/*/oidc/callback/` - OAuth callback handler
   - `/import/nysaves/submit/` - token-authenticated bookmarklet import (auths via `User.import_token`, not the session)
-- Checks for `user_id` in session, then loads that `User` on every request (one query):
+- Checks for `user_id` in session, then loads that `User` on every request (one query in
+  the middleware; views that call `_acting_user` or `User.objects.get` still load it again):
   a missing or disabled user has the session flushed and is redirected to login, and
   `session['is_admin']` is refreshed from `User.role`, so role changes apply immediately
 - Exposes the loaded user as `request.logged_in_user`; `@admin_required` and the

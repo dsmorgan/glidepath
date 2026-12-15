@@ -14,7 +14,7 @@ window.chartDataStaged = {
 // anchor (Year Born + age) differ.
 window.glidepathConfig = {
     isEducation: {{ is_education|yesno:"true,false" }},
-    markerLabel: "{{ marker_label }}",
+    markerLabel: "{{ marker_label|escapejs }}",
     defaultYearBorn: {{ default_year_born }},
     defaultAge: {{ default_age }}
 };

@@ -399,8 +399,12 @@ def funds_view(request):
         'preference': 'preference',
     }
 
-    # Get the sort field, default to ticker if invalid
-    sort_field = sort_fields.get(sort_by, 'ticker')
+    # Only known values are echoed back into the page (no reflected input).
+    if sort_by not in sort_fields:
+        sort_by = 'ticker'
+    if order not in ('asc', 'desc'):
+        order = 'asc'
+    sort_field = sort_fields[sort_by]
 
     # Apply ordering (prefix with - for descending)
     if order == 'desc':

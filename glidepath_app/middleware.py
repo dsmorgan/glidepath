@@ -53,8 +53,9 @@ class AuthenticationMiddleware:
             is_admin = user.is_admin()
             if request.session.get('is_admin') != is_admin:
                 request.session['is_admin'] = is_admin
-            # Reused by admin_required and the users_context processor so the
-            # account is loaded once per request.
+            # Reused by admin_required and the users_context processor so they
+            # add no user queries of their own. (Views that call _acting_user
+            # still load the user themselves.)
             request.logged_in_user = user
 
         response = self.get_response(request)
