@@ -5,7 +5,7 @@ gunicorn>=27.0.1,<28
 cryptography>=51.0.1,<52
 
 # Financial data libraries
-yfinance>=0.2.40,<0.3
+yfinance>=0.2.66,<0.3
 pandas>=2.3.3,<3
 numpy<3
 lxml[html_clean]>=6.2.1,<7
