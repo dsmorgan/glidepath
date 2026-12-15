@@ -182,7 +182,12 @@ browser that made the change gets a new one). A cookie that carries 10 failed
 sign-ins within the hour stops counting. Signing out keeps the cookie: it
 grants nothing without the password. A new browser can still be locked out
 for the hour, and someone who keeps guessing can keep renewing that, so keep
-a linked identity provider or shell access to run the reset command. Behind a
+a linked identity provider or shell access to run the reset command. The
+username and address limits are checked before each guess and recorded after
+it, so a burst of simultaneous guesses can pass a limit by up to the number
+of requests the server handles at once (8 with the shipped gunicorn settings:
+2 workers × 4 threads). The per-session and device-cookie caps reserve each
+attempt first and hold exactly. Behind a
 proxy, every request arrives from the proxy's address, so set
 `GLIDEPATH_TRUSTED_PROXY_COUNT` to the number of proxies that append to
 `X-Forwarded-For` (`1` for a single HTTPS proxy). Left at `0`, a lockout

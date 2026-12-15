@@ -590,6 +590,7 @@ Multi-account-type / 529 coverage (same file):
 - **InlineHandlerXssTests** — user data reaches inline `on*=` handlers only through `data-*` attributes (portfolio create/edit account numbers, fund tickers, benchmark names), and the funds sort/order query params are whitelisted
 - **HealthzTests** (`test_health.py`) — `/healthz` is public, returns only `ok`, works with DEBUG off, still enforces ALLOWED_HOSTS, and returns 503 without detail when the database is unreadable or unmigrated
 - **test_auth.py** (ADR-0008) — `OIDCSignInTests`/`OIDCLinkTests` run Authlib against a fake provider at the HTTP adapter (forged signature, wrong `iss`/`aud`/`nonce`, expired, missing ID token, state mismatch, no email linking for users or admins, verified-email provisioning, linking and unlinking from Settings with step-up, expired link flows); `SessionHardeningTests` (session-key cycling, disabled/deleted users signed out, demoted admins get 403, one user query, act-as and `select_user`); `LoginFailureTests` (one message, axes lockouts per username + IP, proxy count); `PasswordChangeTests` (current password, other sessions end)
+- **test_concurrency.py** — a child process migrates a temporary WAL file database and fires 20 bad logins and 16 wrong step-ups from parallel threads (one connection each): every failure is recorded, exactly 5 step-ups reach the password check, and no request errors (fails with deferred transactions)
 - **test_auth_hardening.py** — password fields masked in axes' stored POST data, IPv6 /64 folding, the per-username limit (lock, attempts during it don't extend it, window expiry, reset, ids-only log), device cookie (attributes; a known browser signs in through a spray, still per-pair locked; another user's, tampered, or stale cookies (password change, admin reset, unlink) don't exempt; the per-cookie failure cap; signed-in step-up and password change aren't blocked), five wrong current passwords sign a session out, parallel attempts can't exceed either cap (interleaved requests with separate session copies), an old count for a live session still blocks and ends with its session, password change counted by axes, replayed link callbacks, link data for another state, `?error=` codes in logs, admins can't set a link in the user form, and 0038 reversing with a provider row
 - **Account as-of tests** (`test_account_as_of.py`) — file-date parsing (Fidelity, E-Trade, numeric, zones, unrecognized and future dates), storage under USE_TZ on/off, importers stamp `as_of`, ordering by file date (older export uploaded later, same-date ties, account missing from a newer export), stale flags, Account sync and the 0037 backfill, as-of display on Accounts/upload detail/portfolio/CSV/529 dashboard, year-end capture by file date
 - **VersionInfoTests** — `GLIDEPATH_BUILD_COMMIT` wins, `.git` HEAD parsing (loose ref, packed-refs, detached, gitdir pointer) without running git, nav title + Settings line for signed-in users only, none on the login page
@@ -600,6 +601,17 @@ Run tests with: `docker-compose run --rm web python manage.py test`
 
 - Uses SQLite for development (configured in `settings.py`)
 - Database file: `db.sqlite3` (created automatically)
+- `OPTIONS`: WAL (`init_command`), `timeout` 20 seconds, and
+  `transaction_mode: 'IMMEDIATE'`: every `transaction.atomic()` block starts
+  with `BEGIN IMMEDIATE` and waits up to the timeout for the write lock. With
+  SQLite's default deferred `BEGIN`, a transaction that reads and then writes
+  fails at once with "database is locked" when another writer holds the lock
+  (the busy timeout doesn't apply to a lock upgrade), which dropped login
+  failures and step-up counts under parallel requests
+  (`test_concurrency.py`). It applies only to Django's connections; the raw
+  `sqlite3` connections in `backup.py` (backup, restore, the busy check) keep
+  their own explicit transactions. Keep `atomic()` blocks short: each one
+  holds the write lock for its whole duration.
 - Migrations apply automatically on container startup in development (`docker-compose.yml`) only. The production image never migrates on start: back up, then run `podman compose -f compose.prod.yml run --rm web python manage.py migrate`
 - Production keeps the database at `/data/db.sqlite3` on the named volume `glidepath-prod_glidepath-data` (`GLIDEPATH_DB_PATH`, set by the image and `compose.prod.yml`)
 - For resetting: Remove `db.sqlite3` and restart container

@@ -246,6 +246,15 @@ DATABASES = {
             # The mode is stored in the database file; back it up with
             # `sqlite3 <db> ".backup <dest>"`, not cp (see README).
             'init_command': 'PRAGMA journal_mode=WAL;',
+            # Start every transaction.atomic() block with BEGIN IMMEDIATE, so
+            # it takes the write lock up front and waits up to `timeout` for
+            # it. With the default deferred BEGIN, a transaction that reads
+            # and then writes fails at once with "database is locked" when
+            # another writer got there first (SQLite skips the busy timeout
+            # on a lock upgrade), which dropped parallel login-failure and
+            # step-up counts. Raw sqlite3 connections (backup.py) aren't
+            # affected.
+            'transaction_mode': 'IMMEDIATE',
         },
     }
 }
