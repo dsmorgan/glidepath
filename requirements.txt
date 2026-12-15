@@ -1,4 +1,4 @@
-Django>=5.2,<5.3
+Django>=6.1.4,<6.2
 whitenoise>=6,<7
 
 # Financial data libraries
