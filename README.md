@@ -659,13 +659,18 @@ podman compose -f compose.prod.yml logs scheduler
 #### Seeing failures
 
 Every run logs its start, duration, and outcome (with the job's output and
-error output) to the container's log. For alerts, create an Uptime Kuma "Push"
+error output) to the container's log. Logs, job output, and push messages
+carry internal IDs (user id, upload id), never usernames, email addresses,
+names, account numbers, or filenames. For alerts, create an Uptime Kuma "Push"
 monitor per job and set `GLIDEPATH_JOB_PUSH_URL_<JOB>` (for example
 `GLIDEPATH_JOB_PUSH_URL_BACKUP_DB`) to its push URL. You can paste the URL as
 Kuma shows it, with `?status=up&msg=OK&ping=`: after each run the scheduler
-sets `status` to `up` or `down` and `msg` to `OK` or a short error (the last
-line of the job's error output, never its regular output), replacing
-the values in the URL and keeping the other parameters. Each push has a
+sets `status` to `up` or `down` and `msg` to `OK` or a fixed category
+(`failed`, `timeout`, `signal`, or `start failed`), followed by the exception
+class name when there is one, for example `failed (CommandError)`. The message
+never includes exception text or job output; read the container log for
+those. The scheduler replaces the `status` and `msg` values in the URL and
+keeps the other parameters. Each push has a
 5-second timeout. Set the monitor's heartbeat interval to a bit over 24 hours:
 Kuma then alerts on a `down` push and also when a push doesn't arrive at all
 (for example, when the scheduler isn't running). A failed push is logged and

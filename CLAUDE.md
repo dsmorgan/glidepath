@@ -699,6 +699,8 @@ After successful authentication:
 2. **Logging**: Default INFO level for all loggers
    - No debug print statements (all removed)
    - Debug logging available if log level set to DEBUG
+   - **Logging rule**: logs, job output, and push messages carry internal IDs (user id, upload id), never usernames, email addresses, names, account numbers, or filenames. Mask an account number to its last 4 characters only where you must show one. Push messages (Uptime Kuma) carry a fixed category such as `failed` or `timeout` plus at most an exception class name, never exception text or job output.
+   - `manage_user` is exempt: it is an interactive admin command whose output goes to the operator's terminal, not the container log.
 
 3. **CSRF Protection**: OAuth state parameter prevents CSRF attacks
    - Stored in session per request

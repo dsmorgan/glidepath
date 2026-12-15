@@ -9,6 +9,7 @@ A job that is due while the scheduler is down is not caught up on restart.
 """
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -174,9 +175,18 @@ def push_status(job_name: str, ok: bool, message: str, environ=None, opener=None
         logger.warning("Push for job %s failed: %s", job_name, type(exc).__name__)
 
 
-def _last_line(output: str) -> str:
+_EXCEPTION_LINE = re.compile(r"^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Exit|Interrupt)):")
+
+
+def _exception_class(output: str) -> str:
+    """The exception class name on the last line of ``output``, or "".
+
+    Only the class name is returned: exception text can carry user data, and
+    the result goes to the push monitor.
+    """
     lines = [line.strip() for line in output.splitlines() if line.strip()]
-    return lines[-1] if lines else ""
+    match = _EXCEPTION_LINE.match(lines[-1]) if lines else None
+    return match.group(1).rsplit(".", 1)[-1] if match else ""
 
 
 def _kill(proc) -> bool:
@@ -204,14 +214,18 @@ def run_job(job: Job, environ=None, push=push_status, stop: threading.Event = No
     logger.info("Job %s started", job.name)
     started = time.monotonic()
     outs, errs = [], []
-    ok, message = False, ""
+    # ``message`` goes to the push monitor: a fixed category plus at most an
+    # exception class name, never exception text or job output. ``detail``
+    # adds numbers (seconds, exit codes) for the container log only.
+    ok, message, detail = False, "", ""
     try:
         proc = subprocess.Popen(
             job.argv(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL, cwd=str(settings.BASE_DIR), text=True,
             errors="replace")
     except OSError as exc:
-        message = f"could not start: {type(exc).__name__}: {exc}"
+        message = f"start failed ({type(exc).__name__})"
+        detail = message
     else:
         deadline = started + job.timeout
         stop_seen_at = None
@@ -234,9 +248,10 @@ def run_job(job: Job, environ=None, push=push_status, stop: threading.Event = No
             elif stop_seen_at is not None and now - stop_seen_at >= grace:
                 reason = f"still running {grace:.0f}s after the stop request"
             if reason:
-                message = f"{reason}; killed"
+                message = "timeout"
+                detail = f"{reason}; killed"
                 if not _kill(proc):
-                    message += " (did not exit; abandoned)"
+                    detail += " (did not exit; abandoned)"
                     logger.error("Job %s did not exit after SIGKILL; moving on.", job.name)
                 else:
                     try:
@@ -250,13 +265,15 @@ def run_job(job: Job, environ=None, push=push_status, stop: threading.Event = No
             if proc.returncode == 0:
                 ok, message = True, "OK"
             elif proc.returncode < 0:
-                message = f"ended by signal {-proc.returncode}"
+                message = "signal"
+                detail = f"ended by signal {-proc.returncode}"
             else:
-                # A CommandError ends up as the last line on stderr. Never
-                # take stdout: it can hold user data (names, account numbers)
+                # Take only the exception class name from the last line of
+                # stderr, never its text or stdout: they can hold user data
                 # that must not reach the push monitor.
-                detail = _last_line("".join(errs))
-                message = f"exit code {proc.returncode}" + (f": {detail}" if detail else "")
+                name = _exception_class("".join(errs))
+                message = "failed" + (f" ({name})" if name else "")
+                detail = f"exit code {proc.returncode}"
     elapsed = time.monotonic() - started
     for label, parts in (("output", outs), ("error output", errs)):
         text = "".join(parts).strip()
@@ -265,7 +282,8 @@ def run_job(job: Job, environ=None, push=push_status, stop: threading.Event = No
     if ok:
         logger.info("Job %s succeeded in %.1fs", job.name, elapsed)
     else:
-        logger.error("Job %s failed after %.1fs: %s", job.name, elapsed, message)
+        logger.error("Job %s failed after %.1fs: %s", job.name, elapsed,
+                     detail or message)
     push(job.name, ok, message, environ)
     return ok
 

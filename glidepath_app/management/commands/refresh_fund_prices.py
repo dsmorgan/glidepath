@@ -35,7 +35,7 @@ class Command(BaseCommand):
             try:
                 result = refresh_virtual_fund_prices(slug)
             except Exception as exc:  # surface, don't crash the whole run
-                self.stderr.write(self.style.ERROR(f"{slug}: refresh failed: {exc}"))
+                self.stderr.write(self.style.ERROR(f"{slug}: refresh failed ({type(exc).__name__})"))
                 failed.append(slug)
                 continue
 
