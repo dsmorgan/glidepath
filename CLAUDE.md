@@ -882,9 +882,21 @@ the views, not by hiding the page.
 
 - **Nav (`base.html`)** keeps the restricted pages visible to everyone for
   read-only review.
-- **Home dashboard (`home.html`)** is curated: a non-admin sees only the areas
-  they act in — **Accounts, Portfolios, History, Modeling**. The admin-oriented tiles
-  (Rules, Funds, Virtual Funds, Assumptions, Settings) are gated with `{% if is_admin %}`.
+- **Home = sync status board (`home.html`, `sync_board.py`, #127)**, scoped to
+  the acting user (`_acting_user`). One row per `Account`, using
+  `current_uploads` + `missing_from_newer_exports` once per user: owner, masked
+  number, source, as-of, age, and a text-plus-aria-hidden-icon state (Current,
+  Stale, No uploads, Not in newest export, Date unrecognized) with a fixed
+  public sign-in link from `INSTITUTION_LOGIN_URLS`. Only Stale accounts are
+  "due"; accounts that will never update are not. One row per portfolio (one
+  `analyze_portfolio` call each): value, data age, worst category drift, status.
+  Needs data (with a reason shown) for no/unvalued holdings, stale or missing
+  snapshot, account missing from a newer export, unmapped funds (`analysis["unmapped"]`: holdings in the no-category fallback buckets, not the real Other asset class), no rule set or
+  band, or missing birth year/age; else Rebalance when worst drift exceeds
+  `REBALANCE_DRIFT_POINTS` (5; the Rebalance page has its own tolerance), else
+  On plan. 529 funding % and retirement success % are not shown (#141). In
+  January (Eastern) a prompt links to History when an account with an upload
+  dated before Jan 1 lacks last year's account-level `HistoricalValue`.
 - **Edit-gating** lives in the views: the `@admin_required` decorator (see
   `decorators.py`), explicit `is_admin` checks, and `@require_POST` on mutating
   routes. A non-admin POST to an admin route returns 403. Examples:
