@@ -16,7 +16,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from . import bookmarklet_testing, bookmarklets, import_tokens
-from .account_services import import_etrade_csv, import_fidelity_csv
+from .account_services import import_etrade_csv, import_fidelity_csv, sync_accounts
 from .bookmarklet_testing import code_string, page_code
 from .import_sources import FIDELITY_FIELDS, NO_ACCOUNT_NUMBER
 from .models import Account, AccountPosition, AccountUpload, ImportToken, User
@@ -242,7 +242,13 @@ class EndpointTests(TestCase):
         self.assertEqual(AccountPosition.objects.get().account_number, "X00000002")
 
     def test_preview_stores_nothing(self):
-        body = self.fidelity(preview=True).json()
+        with self.assertLogs("glidepath_app.views", "INFO") as logs:
+            body = self.fidelity(preview=True).json()
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn(f"Bookmarklet preview (fidelity): user {self.user.pk}, 2 account(s), 3 position(s), 0 omitted",
+                      logs.output[0])
+        for private in ("X0000", "FXAIX", "Individual"):
+            self.assertNotIn(private, logs.output[0])
         self.assertEqual(body, {"ok": True, "preview": True, "accounts": 2, "positions": 3,
                                 "omitted": [], "omitted_note": ""})
         self.assertFalse(AccountUpload.objects.exists())
@@ -385,6 +391,18 @@ class InstitutionTests(TestCase):
         resp = post(self.client, "nysaves", {"token": self.nysaves_token, "accounts": [
             {"account_number": "X00000001", "positions": NYSAVES_POSITIONS}]})
         self.assertRefused(resp, "0001", before)
+
+    def test_an_account_whose_uploads_were_deleted_is_free(self):
+        post(self.client, "nysaves", {"token": self.nysaves_token, "account_number": "N-0001",
+                                      "positions": NYSAVES_POSITIONS})
+        # What the Accounts page's delete does: the row stays with last_as_of cleared.
+        AccountUpload.objects.get().delete()
+        sync_accounts(self.user)
+        self.assertIsNone(Account.objects.get(account_number="N-0001").last_as_of)
+        resp = post(self.client, "fidelity", {"token": self.fidelity_token, "accounts": [
+            {"account_number": "N-0001", "positions": [{"symbol": "VTI", "current_value": "1"}]}]})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(Account.objects.get(account_number="N-0001").institution, "fidelity")
 
     def test_another_users_accounts_dont_count(self):
         other = User.objects.create(username="other", email="other@example.com")

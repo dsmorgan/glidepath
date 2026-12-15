@@ -42,9 +42,10 @@ holdings for whatever the token's scope allows.
   on that source's import page; a password change revokes all of them.
 - **A source can't take another institution's accounts.** Each source has an
   upload type. When any submitted account number already belongs to the
-  token's user under another institution (an `Account` row, or positions
-  from another upload type), the endpoint refuses the whole post and stores
-  nothing. Without this, a token for one site could rewrite another
+  token's user under another institution (an `Account` row that an upload
+  still holds, or positions from another upload type), the endpoint refuses
+  the whole post and stores nothing. The check and the import run in one
+  transaction. Without this, a token for one site could rewrite another
   institution's accounts by sending their numbers, which defeats the
   per-source scope. CSV uploads don't have this check yet (#198).
 - **Versioned sources, committed builds.** Each bookmarklet is readable
@@ -74,7 +75,7 @@ holdings for whatever the token's scope allows.
   Fidelity export that the send leaves out (they keep their earlier
   holdings).
 - An account that really moves between institutions with the same number
-  can't be imported by bookmarklet until its old positions are deleted.
+  can't be imported by bookmarklet until its old uploads are deleted.
 
 Revisit if a source needs a body over 64 KB, or if token management per site
 becomes the reason family members stop updating.

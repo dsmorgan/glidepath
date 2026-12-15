@@ -2774,23 +2774,29 @@ def bookmarklet_import_submit(request, source):
     except import_sources.PayloadError as exc:
         return _refuse(str(exc), 400)
     numbers = [a.number for a in accounts]
-    conflicts = import_sources.institution_conflicts(user, spec.upload_type, numbers)
-    if conflicts:
-        logger.warning('Bookmarklet import (%s): user %s: %d account(s) belong to another institution',
-                       spec.slug, user.pk, len(conflicts))
-        return _refuse(import_sources.conflict_error(conflicts), 400)
-    omitted, export = import_sources.omitted_from_latest_export(user, spec.upload_type, numbers)
-    note = import_sources.omitted_note(spec.label, omitted, export)
-    if payload.get('preview') is True:
-        return _cors(JsonResponse({
-            'ok': True, 'preview': True, 'accounts': len(accounts),
-            'positions': sum(len(a.positions) for a in accounts),
-            'omitted': omitted, 'omitted_note': note,
-        }))
-    try:
-        result = spec.ingest(accounts, user)
-    except ValueError as exc:
-        return _refuse(str(exc), 422)
+    positions = sum(len(a.positions) for a in accounts)
+    # One transaction (IMMEDIATE on SQLite, so it holds the write lock from
+    # the start): no other import can claim a number between the check and
+    # the write.
+    with transaction.atomic():
+        conflicts = import_sources.institution_conflicts(user, spec.upload_type, numbers)
+        if conflicts:
+            logger.warning('Bookmarklet import (%s): user %s: %d account(s) belong to another institution',
+                           spec.slug, user.pk, len(conflicts))
+            return _refuse(import_sources.conflict_error(conflicts), 400)
+        omitted, export = import_sources.omitted_from_latest_export(user, spec.upload_type, numbers)
+        note = import_sources.omitted_note(spec.label, omitted, export)
+        if payload.get('preview') is True:
+            logger.info('Bookmarklet preview (%s): user %s, %d account(s), %d position(s), %d omitted',
+                        spec.slug, user.pk, len(accounts), positions, len(omitted))
+            return _cors(JsonResponse({
+                'ok': True, 'preview': True, 'accounts': len(accounts),
+                'positions': positions, 'omitted': omitted, 'omitted_note': note,
+            }))
+        try:
+            result = spec.ingest(accounts, user)
+        except ValueError as exc:
+            return _refuse(str(exc), 422)
 
     logger.info('Bookmarklet import (%s): user %s, upload %s', spec.slug, user.pk, result['upload'].pk)
     return _cors(JsonResponse({

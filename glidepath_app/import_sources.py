@@ -111,13 +111,15 @@ def last4(number: str) -> str:
 def institution_conflicts(user, upload_type: str, numbers) -> list:
     """The submitted numbers this user already holds under another institution.
 
-    An Account row with a different ``institution``, or a position in an
-    upload of another type, makes a number another source's; importing it
-    here would make this source's upload the account's current snapshot
-    (ADR-0012) and flip ``Account.institution``.
+    An Account row of a different ``institution`` that some upload still
+    holds, or a position in an upload of another type, makes a number another
+    source's; importing it here would make this source's upload the account's
+    current snapshot (ADR-0012) and flip ``Account.institution``. A row whose
+    uploads were all deleted (``last_as_of`` cleared by ``sync_accounts``)
+    doesn't count, so deleting the old uploads frees the number.
     """
     numbers = set(numbers)
-    taken = set(Account.objects.filter(user=user, account_number__in=numbers)
+    taken = set(Account.objects.filter(user=user, account_number__in=numbers, last_as_of__isnull=False)
                 .exclude(institution=upload_type).values_list('account_number', flat=True))
     taken |= set(AccountPosition.objects.filter(upload__user=user, account_number__in=numbers)
                  .exclude(upload__upload_type=upload_type)

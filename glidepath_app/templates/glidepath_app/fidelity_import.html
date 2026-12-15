@@ -12,8 +12,9 @@
 
     <div id="fidelity-unverified" class="mb-6 bg-amber-50 border-l-4 border-amber-400 p-4 text-sm text-amber-800">
         <strong>Not yet tested on Fidelity's real page.</strong> It looks for a table with Symbol,
-        Quantity and Current Value columns and rows that name each account number, and it shows what it
-        found before it sends anything. If it can't read the page, it sends nothing and offers to copy a
+        Quantity and Current Value columns and rows that name each account number. It sends what it found
+        to your Glidepath for a preview that stores nothing, shows you the result, and asks before
+        importing. If it can't read the page, it sends nothing and offers to copy a
         page outline (column names and the shape of the first rows, with every letter and digit replaced)
         to help fix it. Until then, download Fidelity's positions CSV and upload it on the
         <a href="{% url 'accounts' %}" class="underline font-medium">Accounts</a> page.
