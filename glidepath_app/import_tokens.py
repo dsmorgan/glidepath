@@ -7,7 +7,9 @@ The plaintext exists once, in the response that creates it.
 
 Each user has at most one token: issuing a new one deletes the old row.
 A token authenticates only for its scope, until it expires or is revoked,
-and only while its user is active.
+and only while its user is active. A token an admin created while acting as
+another user also needs that admin to still exist, be active, and be an
+admin.
 
 Logs carry token and user ids and a fixed reason, never token text.
 """
@@ -72,6 +74,16 @@ def current(user):
     return ImportToken.objects.filter(user=user).first()
 
 
+def _creator_still_allowed(row):
+    """A token an admin created for another user (acting as them) works only
+    while that admin exists, is active, and is still an admin. A deleted
+    creator leaves ``created_by`` null."""
+    if row.created_by_id == row.user_id:
+        return True
+    creator = row.created_by
+    return creator is not None and creator.is_active and creator.is_admin()
+
+
 def authenticate(token, scope):
     """Return the active user a token authenticates for ``scope``, else None.
 
@@ -82,7 +94,8 @@ def authenticate(token, scope):
             or len(token) > _MAX_TOKEN_LENGTH:
         logger.info('Import token rejected: malformed')
         return None
-    row = ImportToken.objects.select_related('user').filter(token_hash=hash_token(token)).first()
+    row = ImportToken.objects.select_related('user', 'created_by') \
+        .filter(token_hash=hash_token(token)).first()
     if row is None:
         logger.info('Import token rejected: unknown')
         return None
@@ -95,6 +108,8 @@ def authenticate(token, scope):
         reason = 'expired'
     elif not row.user.is_active:
         reason = 'user inactive'
+    elif not _creator_still_allowed(row):
+        reason = 'creator no longer an active admin'
     else:
         reason = None
     if reason:

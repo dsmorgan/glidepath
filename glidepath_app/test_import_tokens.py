@@ -329,6 +329,66 @@ class ImportPageTests(TestCase):
         self.assertIn("Last used", self.client.get(self.url).content.decode())
 
 
+class DelegatedTokenTests(TestCase):
+    """A token an admin created while acting as another user works only while
+    that admin exists, is active, and is still an admin."""
+
+    def setUp(self):
+        self.admin = User.objects.create(username="adm", email="adm@example.com",
+                                         role=User.ROLE_ADMIN)
+        self.target = User.objects.create(username="kid", email="kid@example.com")
+        _row, self.delegated = import_tokens.issue(self.target, created_by=self.admin)
+
+    def assertRefused(self, token, reason):
+        with self.assertLogs("glidepath_app.import_tokens", "WARNING") as logs:
+            self.assertEqual(submit(self.client, token).status_code, 401)
+        self.assertIn(reason, logs.output[0])
+        self.assertNotIn("adm@example.com", logs.output[0])
+
+    def test_works_while_the_creator_is_an_active_admin(self):
+        self.assertEqual(submit(self.client, self.delegated).status_code, 200)
+
+    def test_demoted_creator(self):
+        self.admin.role = User.ROLE_USER
+        self.admin.save()
+        self.assertIsNotNone(ImportToken.objects.get(user=self.target).revoked_at)
+        self.assertRefused(self.delegated, "revoked")
+
+    def test_deactivated_creator(self):
+        self.admin.disabled = True
+        self.admin.save(update_fields=["disabled"])
+        self.assertIsNotNone(ImportToken.objects.get(user=self.target).revoked_at)
+        self.assertRefused(self.delegated, "revoked")
+
+    def test_creator_changed_without_save_is_still_refused(self):
+        # Queryset updates skip User.save(); authenticate() checks anyway.
+        User.objects.filter(pk=self.admin.pk).update(role=User.ROLE_USER)
+        self.assertRefused(self.delegated, "creator no longer an active admin")
+        User.objects.filter(pk=self.admin.pk).update(role=User.ROLE_ADMIN, disabled=True)
+        self.assertRefused(self.delegated, "creator no longer an active admin")
+
+    def test_deleted_creator(self):
+        self.admin.delete()
+        self.assertIsNone(ImportToken.objects.get(user=self.target).created_by)
+        self.assertRefused(self.delegated, "creator no longer an active admin")
+
+    def test_own_tokens_are_unaffected(self):
+        other = User.objects.create(username="other", email="other@example.com")
+        _row, own = import_tokens.issue(other, created_by=other)
+        _row, admins_own = import_tokens.issue(self.admin, created_by=self.admin)
+        self.admin.role = User.ROLE_USER
+        self.admin.save()
+        self.assertEqual(submit(self.client, own).status_code, 200)
+        self.assertEqual(submit(self.client, admins_own).status_code, 200)
+        self.assertIsNone(ImportToken.objects.get(user=self.admin).revoked_at)
+
+    def test_unrelated_saves_leave_tokens_alone(self):
+        self.admin.name = "Renamed"
+        self.admin.save()
+        self.target.save()
+        self.assertEqual(submit(self.client, self.delegated).status_code, 200)
+
+
 class LegacyTokenMigrationTests(TransactionTestCase):
     """0039 drops the plaintext User.import_token: old tokens stop working."""
 

@@ -834,7 +834,8 @@ and do nothing else:
   **Revoke token** stops it at once, without a password.
 - An admin working as another user (the user selector) creates that user's
   token with the admin's own password, and imports land in that user's
-  account.
+  account. That token stops working if the admin is demoted, disabled, or
+  deleted.
 - A disabled user's token stops working. Logs record token and user ids,
   never the token.
 

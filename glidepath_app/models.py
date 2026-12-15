@@ -348,6 +348,18 @@ class User(AbstractBaseUser):
     def __str__(self) -> str:
         return self.username
 
+    def save(self, *args, **kwargs):
+        super().save(*args, **kwargs)
+        # An admin's import tokens for other users (created while acting as
+        # them) end when the admin is demoted or disabled (#104).
+        # import_tokens.authenticate also refuses them, which covers
+        # queryset updates and deleted admins.
+        update_fields = kwargs.get('update_fields')
+        if (not self.is_admin() or self.disabled) and (
+                update_fields is None or {'role', 'disabled'} & set(update_fields)):
+            ImportToken.objects.filter(created_by=self, revoked_at__isnull=True) \
+                .exclude(user=self).update(revoked_at=timezone.now())
+
     @property
     def is_active(self) -> bool:
         """Django's auth backends refuse inactive users, and
