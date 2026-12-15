@@ -2,9 +2,9 @@
 
 ## Status
 
-Proposed (2026-12-15)
+Accepted (2026-12-15)
 
-On acceptance, ADR-0004 becomes "Partly superseded by ADR-0012": its
+Partly supersedes [ADR-0004](0004-holdings-as-full-snapshots.md): its
 full-snapshot model stays, and only its ordering rule changes.
 
 Partly superseded by [ADR-0013](0013-whole-account-portfolio-membership.md)
