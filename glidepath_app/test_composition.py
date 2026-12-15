@@ -4,6 +4,7 @@ from decimal import Decimal
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
+from django.urls import reverse
 
 from .account_services import explode_virtual_fund, get_portfolio_analysis
 from .forms import VirtualFundCompositionFormSet
@@ -76,3 +77,28 @@ class CompositionNormalizeTests(TestCase):
         }
         fs = VirtualFundCompositionFormSet(data, instance=vf)
         self.assertFalse(fs.is_valid())
+
+    def test_all_zero_composition_falls_to_unknown_with_warning(self):
+        vf = self._fund("zero", [("Large Cap", "0"), ("Govt", "0")])
+        a = get_portfolio_analysis(self._portfolio(vf))
+        self.assertEqual(a["total_value"], 1000.0)
+        self.assertEqual(a["category_breakdown"], {"Unknown": 1000.0})
+        self.assertEqual(len(a["warnings"]), 1)
+        self.assertIn("0%", a["warnings"][0])
+
+    def test_empty_portfolio_has_warnings_key(self):
+        pf = Portfolio.objects.create(user=self.user, name="e", account_type="retirement")
+        self.assertEqual(get_portfolio_analysis(pf)["warnings"], [])
+
+    def test_education_dashboard_shows_warning(self):
+        vf = self._fund("short", [("Large Cap", "58"), ("Govt", "40")])
+        pf = self._portfolio(vf)
+        pf.account_type = "education"
+        pf.enrollment_age = 18
+        pf.save()
+        session = self.client.session
+        session["user_id"] = str(self.user.id)
+        session.save()
+        resp = self.client.get(reverse("education_dashboard", args=[pf.id]))
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, "sum to 98")

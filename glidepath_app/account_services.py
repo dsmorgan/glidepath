@@ -564,7 +564,11 @@ def explode_virtual_fund(virtual_fund, value: Decimal, quantity: Decimal) -> lis
     # sum to 100% neither leaks nor invents value (the portions still add up to
     # the whole holding). Callers surface a warning via composition_warning().
     total_pct = sum((c.percentage for c in comps), Decimal('0'))
-    scale = Decimal('100') / total_pct if total_pct > 0 else Decimal('1')
+    if total_pct <= 0:
+        # Empty or all-zero composition: nothing to look through. Callers fall
+        # back to "Unknown" so the value is not silently lost.
+        return []
+    scale = Decimal('100') / total_pct
     contributions = []
     for comp in comps:
         effective_pct = comp.percentage * scale
@@ -581,8 +585,13 @@ def explode_virtual_fund(virtual_fund, value: Decimal, quantity: Decimal) -> lis
 def composition_warning(virtual_fund):
     """A warning string if the fund's composition does not sum to 100%, else None."""
     total = virtual_fund.composition_total()
-    if total == Decimal('0') or total == Decimal('100'):
-        return None  # empty compositions fall through to "Unknown" instead
+    if total == Decimal('100'):
+        return None
+    if total <= 0:
+        return (
+            f"{virtual_fund.name}: composition is empty or sums to 0%, so its holdings "
+            "are shown as Unknown. Fix it in the fund admin."
+        )
     return (
         f"{virtual_fund.name}: composition percentages sum to {total}%, not 100%. "
         "Holdings were scaled to the composition's total; fix it in the fund admin."
@@ -637,6 +646,7 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
             'ticker_breakdown': {},
             'category_details': [],
             'total_value': Decimal('0.00'),
+            'warnings': [],
         }
 
     # Get account numbers and symbols from portfolio
