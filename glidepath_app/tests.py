@@ -1299,7 +1299,7 @@ class HistoryTests(TestCase):
         from .models import HistoricalValue
         with self.assertRaises(IntegrityError), transaction.atomic():
             HistoricalValue.objects.create(user=self.user, year=2024, value=Decimal("1"))
-        # Both set: a holding entry (#114, ADR-0014).
+        # Both set: a holding entry (#114, ADR-0015).
         HistoricalValue.objects.create(user=self.user, year=2024, value=Decimal("1"),
                                        account_number="A1", symbol="VTI")
         with self.assertRaises(IntegrityError), transaction.atomic():

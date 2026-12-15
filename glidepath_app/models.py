@@ -818,7 +818,7 @@ class HistoricalValue(models.Model):
     At least one of account_number/symbol is set; one value per (user, year,
     account_number, symbol). capture_year_end_values records an account entry
     and one holding entry per holding. history_service sums a portfolio-year
-    by its members (ADR-0014): an account entry for an account held whole,
+    by its members (ADR-0015): an account entry for an account held whole,
     holding entries for one held in part.
     """
 

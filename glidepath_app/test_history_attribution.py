@@ -1,4 +1,4 @@
-"""Year-end history follows portfolio membership (#114, ADR-0014).
+"""Year-end history follows portfolio membership (#114, ADR-0015).
 
 Covers the issue's three bullets: values and cash flows attributed by member
 (whole account or single holding), incomplete years flagged (and kept out of

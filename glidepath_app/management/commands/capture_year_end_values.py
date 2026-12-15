@@ -18,7 +18,7 @@ later, or whenever you pass --final or --year. Any value recorded more than
 push reports it, and you can correct the value on the History page.
 
 Next to each account entry the command records one holding entry per symbol
-in the same upload (account number and symbol, ADR-0014), so a portfolio that
+in the same upload (account number and symbol, ADR-0015), so a portfolio that
 holds part of an account gets that part's year-end value. Symbols whose total
 is zero or less get no holding entry. An account that already has its account
 entry but no holding entries gets its holding entries only, and only from an

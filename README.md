@@ -682,10 +682,10 @@ reports an account with none as "no usable value"; each upload it passes over
 for a total of zero or less gets a log line (masked account, upload id) and a
 count in the summary. Next to each account value it records one value per
 holding from the same upload, so a portfolio that holds part of an account
-gets that part's history (ADR-0014). It never overwrites a value it already
+gets that part's history (ADR-0015). It never overwrites a value it already
 recorded.
 
-After upgrading to the release with ADR-0014, run
+After upgrading to the release with ADR-0015, run
 `python manage.py capture_year_end_values --year 2025 --holdings-only` once
 (in the scheduler container) to add 2025 holding values from uploads within 7
 days of that year end. It changes no account value and records nothing for

@@ -6,7 +6,7 @@ BenchmarkValue semantics). A HistoricalValue is one of three kinds: an
 *account entry* (account number only), a *holding entry* (account number and
 symbol; ``capture_year_end_values`` records one per holding next to the
 account entry) or a *fund entry* (symbol only: a user-wide total, kept for
-backfills). A portfolio-year follows the portfolio's members (ADR-0014):
+backfills). A portfolio-year follows the portfolio's members (ADR-0015):
 
 - A whole-account member (``PortfolioAccount``) counts its account entry, or
   failing that the sum of its holding entries. Fund entries never stand in
