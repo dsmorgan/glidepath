@@ -114,20 +114,20 @@ class GlidepathRuleUploadForm(forms.Form):
     file = forms.FileField(label="Glidepath CSV")
 
 
+class MultipleFileInput(forms.FileInput):
+    allow_multiple_selected = True
+
+
 class AccountUploadForm(forms.Form):
-    """Form for uploading account position CSV files."""
-    file = forms.FileField(
-        label="CSV File",
-        widget=forms.FileInput(attrs={
+    """Renders the account upload field (#130). The source (Fidelity, E-Trade
+    or NYSaves) is detected from each file's headers, so there is no type
+    choice; the view reads request.FILES.getlist('files')."""
+    files = forms.FileField(
+        label="CSV files",
+        widget=MultipleFileInput(attrs={
             'class': 'border border-gray-300 rounded-md p-2 text-sm',
-            'accept': '.csv'
-        })
-    )
-    upload_type = forms.ChoiceField(
-        label="Type",
-        choices=AccountUpload.UPLOAD_TYPE_CHOICES,
-        widget=forms.Select(attrs={
-            'class': 'w-full border border-gray-300 rounded-md p-2'
+            'accept': '.csv',
+            'multiple': True,
         })
     )
 
