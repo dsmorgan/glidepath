@@ -19,10 +19,12 @@ never usernames, email addresses, names, claims, or provider URLs (CLAUDE.md,
 import logging
 import re
 import time
+from urllib.parse import urljoin
 
 import requests
 from authlib.integrations.base_client.errors import OAuthError
 from authlib.integrations.django_client import DjangoOAuth2App, DjangoIntegration
+from authlib.integrations.requests_client import OAuth2Session
 from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.http import HttpResponseRedirect
@@ -63,6 +65,30 @@ def _require_https(url, what):
     raise SignInError(f'{what} is not https')
 
 
+def _refuse_insecure_redirect(response, *args, **kwargs):
+    """requests response hook: stop before following a redirect to a
+    non-https URL (allowed with DEBUG on). requests runs it on every
+    response, before it follows the redirect, so an https discovery, JWKS,
+    token, or userinfo URL that redirects to http never reaches http: no
+    attacker-served keys, and a 307/308 can't resend a client_secret_post
+    body (or the Authorization header) in cleartext."""
+    if not response.is_redirect or settings.DEBUG:
+        return response
+    target = urljoin(response.url, response.headers.get('location', ''))
+    if not target.startswith('https://'):
+        response.close()
+        raise SignInError('provider redirected to a non-https URL')
+    return response
+
+
+class _HttpsOnlySession(OAuth2Session):
+    """The session class for every request Authlib makes for a provider."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.hooks['response'].append(_refuse_insecure_redirect)
+
+
 def _client(provider):
     if not provider.issuer:
         raise SignInError('provider has no issuer URL')
@@ -88,6 +114,7 @@ def _client(provider):
             'default_timeout': HTTP_TIMEOUT,
         },
     )
+    client.client_cls = _HttpsOnlySession
     metadata = client.load_server_metadata()
     # The discovery document must name the issuer the admin configured, or a
     # different provider could answer for it.

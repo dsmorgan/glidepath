@@ -22,6 +22,7 @@
             The Send bookmarklet carries a token that lets it import holdings, and nothing else, as
             <strong>{{ import_account.username }}</strong>. A token lasts {{ token_days }} days. Glidepath
             shows it once, inside the bookmarklet, right after you create it; it stores only a fingerprint.
+            Changing your password revokes it.
         </p>
 
         {% if message %}

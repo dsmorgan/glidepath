@@ -4,18 +4,21 @@ scoped to the NYSaves import, created with step-up, shown once.
 Every value here is a made-up placeholder.
 """
 import hashlib
+import io
 import json
 import re
 import time
 from datetime import timedelta
+from unittest import mock
 
 from django.conf import settings
 from django.contrib.auth import SESSION_KEY
 from django.contrib.sessions.models import Session
 from django.core.exceptions import ImproperlyConfigured
+from django.core.management import call_command
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
-from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
+from django.test import Client, SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
@@ -156,9 +159,18 @@ class SubmitEndpointTests(TestCase):
             with self.subTest(token=token):
                 self.assertRejected(token)
 
+    def test_unknown_and_malformed_tokens_log_only_at_debug(self):
+        # Anyone can send these; at INFO they could flood the container log.
+        with self.assertNoLogs("glidepath_app.import_tokens", "INFO"):
+            submit(self.client, import_tokens.TOKEN_PREFIX + "x" * 43)
+            submit(self.client, "not-a-token")
+        with self.assertLogs("glidepath_app.import_tokens", "DEBUG") as logs:
+            submit(self.client, import_tokens.TOKEN_PREFIX + "x" * 43)
+        self.assertIn("unknown", logs.output[0])
+
     def test_logs_carry_ids_never_token_text(self):
         ImportToken.objects.filter(pk=self.row.pk).update(expires_at=timezone.now() - timedelta(days=1))
-        with self.assertLogs("glidepath_app", "INFO") as logs:
+        with self.assertLogs("glidepath_app", "DEBUG") as logs:
             submit(self.client, self.token)
             submit(self.client, import_tokens.TOKEN_PREFIX + "x" * 43)
             import_tokens.issue(self.user, created_by=self.user)
@@ -387,6 +399,72 @@ class DelegatedTokenTests(TestCase):
         self.admin.save()
         self.target.save()
         self.assertEqual(submit(self.client, self.delegated).status_code, 200)
+
+
+class PasswordChangeRevokesTests(TestCase):
+    """A password change or reset ends the user's own token and the tokens
+    the user created for others as an admin; nobody else's."""
+
+    NEW_PASSWORD = "Another-placeholder-pw-5531"
+
+    def setUp(self):
+        self.admin = local_user(username="adm", email="adm@example.com", role=User.ROLE_ADMIN)
+        self.target = User.objects.create(username="kid", email="kid@example.com")
+        self.bystander = User.objects.create(username="other", email="other@example.com")
+        _row, self.admins_own = import_tokens.issue(self.admin, created_by=self.admin)
+        _row, self.delegated = import_tokens.issue(self.target, created_by=self.admin)
+        _row, self.unrelated = import_tokens.issue(self.bystander, created_by=self.bystander)
+
+    def assertStatuses(self, own, delegated):
+        self.assertEqual(submit(self.client, self.admins_own).status_code, own)
+        self.assertEqual(submit(self.client, self.delegated).status_code, delegated)
+        self.assertEqual(submit(Client(), self.unrelated).status_code, 200)
+
+    def test_password_change_in_settings(self):
+        self.client.force_login(self.admin)
+        with self.assertLogs("glidepath_app.import_tokens", "INFO") as logs:
+            resp = self.client.post(reverse("settings"), {
+                "password_change_submit": "1", "old_password": PASSWORD,
+                "new_password1": self.NEW_PASSWORD, "new_password2": self.NEW_PASSWORD})
+        self.assertContains(resp, "Password changed")
+        self.assertIn(f"password change of user {self.admin.pk}", logs.output[0])
+        self.assertStatuses(401, 401)
+
+    def test_failed_password_change_revokes_nothing(self):
+        self.client.force_login(self.admin)
+        self.client.post(reverse("settings"), {
+            "password_change_submit": "1", "old_password": "wrong-placeholder",
+            "new_password1": self.NEW_PASSWORD, "new_password2": self.NEW_PASSWORD})
+        self.assertStatuses(200, 200)
+
+    def test_admin_reset_in_the_user_form(self):
+        other_admin = local_user(username="adm2", email="adm2@example.com", role=User.ROLE_ADMIN)
+        self.client.force_login(other_admin)
+        self.client.post(reverse("user_edit", args=[self.admin.id]), {
+            "username": self.admin.username, "email": self.admin.email, "name": "",
+            "role": str(User.ROLE_ADMIN), "password": self.NEW_PASSWORD})
+        self.admin.refresh_from_db()
+        self.assertTrue(self.admin.check_password(self.NEW_PASSWORD))
+        self.assertStatuses(401, 401)
+
+    def test_user_form_without_a_new_password_revokes_nothing(self):
+        other_admin = local_user(username="adm2", email="adm2@example.com", role=User.ROLE_ADMIN)
+        self.client.force_login(other_admin)
+        self.client.post(reverse("user_edit", args=[self.admin.id]), {
+            "username": self.admin.username, "email": self.admin.email, "name": "Renamed",
+            "role": str(User.ROLE_ADMIN), "password": ""})
+        self.assertStatuses(200, 200)
+
+    def test_manage_user_reset(self):
+        with mock.patch("getpass.getpass", return_value=self.NEW_PASSWORD):
+            call_command("manage_user", "--username", self.admin.username, "--email",
+                         self.admin.email, "--role", "admin", stdout=io.StringIO())
+        self.assertStatuses(401, 401)
+
+    def test_page_says_a_password_change_revokes_the_token(self):
+        self.client.force_login(self.admin)
+        self.assertContains(self.client.get(reverse("nysaves_import")),
+                            "Changing your password revokes")
 
 
 class LegacyTokenMigrationTests(TransactionTestCase):

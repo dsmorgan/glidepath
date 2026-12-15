@@ -338,7 +338,8 @@ accepted". On the NYSaves import page (Accounts → **Use the NYSaves
 bookmarklet**), enter your current password, choose
 **Create token**, and drag the new **Send 529 → Glidepath** button to your
 bookmarks bar. New tokens last 90 days (`GLIDEPATH_IMPORT_TOKEN_DAYS`). The
-Copy as CSV bookmarklet needs no token and keeps working. OIDC sign-in now
+Copy as CSV bookmarklet needs no token and keeps working. From now on,
+changing your password also revokes your import token. OIDC sign-in now
 also refuses a provider whose client secret can't be decrypted or whose
 discovery document lists a non-https endpoint.
 
@@ -803,7 +804,8 @@ reason with user and provider ids only.
 
 Glidepath sends the client secret only over https: sign-in fails if the
 issuer or the discovery document's authorization, token, JWKS, or userinfo
-endpoint is plain http (allowed with `GLIDEPATH_DEBUG=true`, for a local test
+endpoint is plain http, or if any request to the provider redirects to an
+http URL (both allowed with `GLIDEPATH_DEBUG=true`, for a local test
 provider). It also fails, instead of sending an empty secret, when the stored
 client secret can't be decrypted with `GLIDEPATH_ENCRYPTION_KEY`.
 
@@ -836,6 +838,9 @@ and do nothing else:
   token with the admin's own password, and imports land in that user's
   account. That token stops working if the admin is demoted, disabled, or
   deleted.
+- Changing your password revokes your token, and so does an admin resetting
+  it (in the user form or with `manage_user`). For an admin, it also revokes
+  the tokens they created for other users.
 - A disabled user's token stops working. Logs record token and user ids,
   never the token.
 

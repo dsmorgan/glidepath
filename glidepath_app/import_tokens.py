@@ -11,7 +11,11 @@ and only while its user is active. A token an admin created while acting as
 another user also needs that admin to still exist, be active, and be an
 admin.
 
+A password change or reset revokes the user's tokens and the ones they
+created for others (revoke_for_password_change).
+
 Logs carry token and user ids and a fixed reason, never token text.
+Rejections anyone can cause (unknown or malformed tokens) log at DEBUG.
 """
 
 import hashlib
@@ -21,6 +25,7 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from .models import ImportToken
@@ -69,6 +74,23 @@ def revoke(user, revoked_by):
     return count
 
 
+def revoke_for_password_change(user, changed_by):
+    """A password change or admin reset ends the user's own token and any
+    token the user created for someone else while acting as them (#104).
+
+    Called from every place a password is changed on purpose: Settings, the
+    admin user form, and manage_user. Not hooked into set_password(), which
+    also runs when Django upgrades a hash at sign-in.
+    """
+    count = ImportToken.objects.filter(
+        Q(user=user) | Q(created_by=user), revoked_at__isnull=True,
+    ).update(revoked_at=timezone.now())
+    if count:
+        logger.info('Import tokens revoked for password change of user %s by user %s (%d)',
+                    user.pk, getattr(changed_by, 'pk', None), count)
+    return count
+
+
 def current(user):
     """The user's token row (usable or not), or None."""
     return ImportToken.objects.filter(user=user).first()
@@ -92,12 +114,13 @@ def authenticate(token, scope):
     """
     if not isinstance(token, str) or not token.startswith(TOKEN_PREFIX) \
             or len(token) > _MAX_TOKEN_LENGTH:
-        logger.info('Import token rejected: malformed')
+        # DEBUG: anyone can send these, so they mustn't flood the log.
+        logger.debug('Import token rejected: malformed')
         return None
     row = ImportToken.objects.select_related('user', 'created_by') \
         .filter(token_hash=hash_token(token)).first()
     if row is None:
-        logger.info('Import token rejected: unknown')
+        logger.debug('Import token rejected: unknown')
         return None
     now = timezone.now()
     if row.scope != scope:
