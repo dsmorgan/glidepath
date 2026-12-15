@@ -1,5 +1,4 @@
 """ADR-0011: Eastern time zone, aware datetimes stored in UTC (issue #115)."""
-import warnings
 from datetime import datetime, timezone as dt_timezone
 from unittest import mock
 from zoneinfo import ZoneInfo
@@ -9,12 +8,6 @@ from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 from django.test import TestCase, TransactionTestCase, override_settings
 from glidepath_app import timeutil
-
-# ADR-0011: Django's "naive datetime while time zone support is active"
-# RuntimeWarning is an error for the whole test run (this module loads first
-# enough that the filter applies to every test that runs after import).
-warnings.filterwarnings('error', category=RuntimeWarning,
-                        message='.*received a naive datetime')
 
 EASTERN = ZoneInfo('America/New_York')
 
@@ -197,6 +190,30 @@ class MigrationTests(TransactionTestCase):
         self.assertTrue(columns <= old, columns - old)
         self.assertIn(('django_session', 'expire_date'), old)
 
+    def test_empty_and_unparseable_values_are_left_and_counted(self):
+        self.make_rows()
+        with connection.cursor() as c:
+            c.execute("UPDATE glidepath_app_user SET created_at=''")
+            c.execute("INSERT INTO django_session (session_key, session_data, expire_date)"
+                      " VALUES ('bad', 'd', 'not a date')")
+        from io import StringIO
+        out = StringIO()
+        with mock.patch('sys.stdout', out):
+            self.migrate(self.after)
+        self.assertIn('left 2 empty or unparseable', out.getvalue())
+        self.assertEqual(self.raw('glidepath_app_user', 'created_at'), [''])
+        self.assertEqual(self.raw('django_session', 'expire_date',
+                                  "session_key='bad'"), ['not a date'])
+        self.assertEqual(self.raw('django_session', 'expire_date',
+                                  "session_key='k'"), ['2026-12-25 18:00:00'])
+
+    def test_time_zone_setting_does_not_block_migration(self):
+        self.make_rows()
+        with override_settings(TIME_ZONE='America/Chicago'):
+            self.migrate(self.after)
+        self.assertEqual(self.raw('glidepath_app_user', 'created_at'),
+                         ['2026-01-15 16:00:00'])
+
     def test_reverse_restores_the_original_text(self):
         self.make_rows()
         self.migrate(self.after)
@@ -208,10 +225,40 @@ class MigrationTests(TransactionTestCase):
         self.assertEqual(self.raw('django_session', 'expire_date'),
                          ['2026-12-25 12:00:00'])
 
-    def test_refuses_wrong_settings(self):
+    def test_refuses_use_tz_false(self):
         self.make_rows()
-        with override_settings(TIME_ZONE='America/Chicago'):
+        with override_settings(USE_TZ=False):
             with self.assertRaises(RuntimeError):
                 self.migrate(self.after)
         self.assertEqual(self.raw('glidepath_app_user', 'created_at'),
                          ['2026-01-15 10:00:00'])
+
+
+class NaiveDatetimeWarningTests(TestCase):
+    def test_naive_datetime_save_is_an_error(self):
+        from glidepath_app.models import FundProvider
+        provider = FundProvider.objects.create(name='Synthetic', slug='synthetic')
+        provider.last_price_refresh = datetime(2026, 1, 1)
+        with self.assertRaises(RuntimeWarning):
+            provider.save()
+
+
+class CaptureLogDateTests(TestCase):
+    def test_eight_pm_eastern_on_dec_31_logs_dec_31(self):
+        from io import StringIO
+        from glidepath_app.models import AccountPosition, AccountUpload, User
+        user = User.objects.create(username='logger', email='l@example.com')
+        up = AccountUpload.objects.create(
+            user=user, file_datetime='x', upload_type='fidelity',
+            filename='f.csv', entry_count=1)
+        # 8 PM Eastern on Dec 31 is 01:00 UTC on Jan 1.
+        AccountUpload.objects.filter(id=up.id).update(
+            upload_datetime=eastern(2025, 12, 31, 20, 0))
+        AccountPosition.objects.create(
+            upload=up, account_number='A1', symbol='VTI', description='',
+            quantity='1', current_value='100')
+        out = StringIO()
+        with mock.patch('glidepath_app.management.commands.capture_year_end_values._today',
+                        return_value=datetime(2026, 3, 1).date()):
+            call_command('capture_year_end_values', '--year', '2025', stdout=out)
+        self.assertIn('upload of 2025-12-31', out.getvalue())

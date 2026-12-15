@@ -191,7 +191,7 @@ class Command(BaseCommand):
                     waiting += 1
                     self.stdout.write(
                         f"  {user.username} {_mask(account_number)}: closest upload "
-                        f"({chosen.upload_datetime:%Y-%m-%d}) is {gap:.1f} days "
+                        f"({timezone.localtime(chosen.upload_datetime):%Y-%m-%d}) is {gap:.1f} days "
                         f"from the year end; waiting for a closer upload (the "
                         f"January {WINDOW_LAST_DAY} run records the best one)."
                     )
@@ -203,7 +203,7 @@ class Command(BaseCommand):
                 created += 1
                 self.stdout.write(
                     f"  {user.username} {year} {_mask(account_number)}: {total:.2f} "
-                    f"(upload of {chosen.upload_datetime:%Y-%m-%d}, "
+                    f"(upload of {timezone.localtime(chosen.upload_datetime):%Y-%m-%d}, "
                     f"{gap:.1f} days from the year end)"
                 )
                 if gap > MAX_GAP_DAYS:

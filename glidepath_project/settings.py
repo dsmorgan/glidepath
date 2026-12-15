@@ -208,6 +208,9 @@ if not DEBUG:
 TIME_ZONE = 'America/New_York'
 USE_TZ = True
 
+# Tests treat Django's naive-datetime RuntimeWarning as an error on every run.
+TEST_RUNNER = 'glidepath_project.test_runner.GlidepathTestRunner'
+
 # Logging configuration for debugging
 LOGGING = {
     'version': 1,

@@ -18,9 +18,11 @@ the offset before the change (CST), so 2:30 AM becomes 8:30 UTC.
 
 One run only: ``django_migrations`` records this migration, so it can't run
 twice on one database. A value that already carries a UTC offset is left alone
-as a second guard. The migration refuses to run unless USE_TZ is True and
-TIME_ZONE is America/New_York, so data and code move together, and it supports
-SQLite only (the only database Glidepath uses).
+as a second guard, and empty or unparseable values are left unchanged and
+counted in the output instead of failing the deploy. The migration refuses to
+run unless USE_TZ is True, so data and code move together, and it supports
+SQLite only (the only database Glidepath uses). The source zone is fixed at
+America/Chicago, so a later TIME_ZONE change doesn't affect it.
 
 Reverse: converts UTC back to naive Chicago time. It exists for rehearsals on a
 database copy; production recovery uses the backup taken before the deploy.
@@ -38,11 +40,9 @@ def _convert_all(apps, schema_editor, convert):
     connection = schema_editor.connection
     if connection.vendor != 'sqlite':
         raise RuntimeError('Migration 0033 supports SQLite only.')
-    if not settings.USE_TZ or settings.TIME_ZONE != 'America/New_York':
-        raise RuntimeError(
-            'Migration 0033 requires USE_TZ = True and TIME_ZONE = '
-            "'America/New_York' (ADR-0011)."
-        )
+    if not settings.USE_TZ:
+        raise RuntimeError('Migration 0033 requires USE_TZ = True (ADR-0011).')
+    unparseable = 0
     quote = connection.ops.quote_name
     with connection.cursor() as cursor:
         for model in apps.get_models():
@@ -61,12 +61,19 @@ def _convert_all(apps, schema_editor, convert):
                 )
                 updates = []
                 for rowid, raw in cursor.fetchall():
-                    new = convert(raw)
+                    try:
+                        new = convert(raw)
+                    except ValueError:
+                        unparseable += 1
+                        continue
                     if new is not None:
                         updates.append((new, rowid))
                 cursor.executemany(
                     f'UPDATE {table} SET {column} = %s WHERE rowid = %s', updates
                 )
+    if unparseable:
+        print(f'Migration 0033: left {unparseable} empty or unparseable '
+              'datetime value(s) unchanged.')
 
 
 def chicago_to_utc(raw):

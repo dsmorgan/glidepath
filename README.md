@@ -286,6 +286,13 @@ the old image.
 
 #### Upgrade
 
+Release note (time zone, ADR-0011): Glidepath now runs in `America/New_York`
+with aware datetimes stored in UTC. Migration 0033 converts every stored
+timestamp once, from the old naive Chicago time to UTC, and can't be run
+twice. Back up the database first, stop both `web` and the scheduler, then
+run `migrate`. The dev compose stack runs `migrate` on every start, so on that
+setup take the backup before `up`.
+
 If you upgrade from a release without encrypted secrets, first generate
 `GLIDEPATH_ENCRYPTION_KEY` and add it to `.env` (see
 [Encrypted secrets](#encrypted-secrets)). The `migrate` step below then
