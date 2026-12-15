@@ -8,6 +8,7 @@ from typing import Dict, Optional
 import openpyxl
 from django.db import transaction
 
+from .csv_safe import csv_safe
 from .models import (
     AssetCategory,
     AssetClass,
@@ -195,9 +196,12 @@ def export_glidepath_rules(ruleset: RuleSet) -> str:
         .order_by("asset_class__name", "name")
     )
 
+    # Guard class and category names in the headers as defense in depth. The
+    # rules importer accepts only the four standard class names, so today the
+    # guard never fires. The row keys below use the same guarded names.
     headers = ["gt-retire-age", "lt-retire-age"]
-    headers += [ac.name for ac in asset_classes]
-    headers += [f"{c.asset_class.name}:{c.name}" for c in categories]
+    headers += [csv_safe(ac.name) for ac in asset_classes]
+    headers += [csv_safe(f"{c.asset_class.name}:{c.name}") for c in categories]
 
     output = io.StringIO()
     writer = csv.DictWriter(output, fieldnames=headers)
@@ -217,10 +221,10 @@ def export_glidepath_rules(ruleset: RuleSet) -> str:
             for ca in rule.category_allocations.all()
         }
         for ac in asset_classes:
-            row[ac.name] = f"{class_map.get(ac.name, Decimal('0'))}%"
+            row[csv_safe(ac.name)] = f"{class_map.get(ac.name, Decimal('0'))}%"
         for cat in categories:
             key = f"{cat.asset_class.name}:{cat.name}"
-            row[key] = f"{category_map.get(key, Decimal('0'))}%"
+            row[csv_safe(key)] = f"{category_map.get(key, Decimal('0'))}%"
         writer.writerow(row)
     return output.getvalue()
 
