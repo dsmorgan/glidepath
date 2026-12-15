@@ -883,18 +883,20 @@ the views, not by hiding the page.
 - **Nav (`base.html`)** keeps the restricted pages visible to everyone for
   read-only review.
 - **Home = sync status board (`home.html`, `sync_board.py`, #127)**, scoped to
-  the acting user (`_acting_user`). One row per `Account` (owner, masked number,
-  source, as-of from `Account.last_as_of`, age, Current/Stale/No data as text plus
-  an aria-hidden icon, fixed public login link from `INSTITUTION_LOGIN_URLS`), an
-  "accounts due for update" list (stale or no data), and one row per portfolio
-  (one `analyze_portfolio` call each: value, data age, worst category drift in
-  points, status). Status: Needs data (no valued holdings, any snapshot over
-  `STALE_AFTER_DAYS` or missing, no rule band/target), else Rebalance when the
-  worst drift exceeds `REBALANCE_DRIFT_POINTS` (5), else On plan. 529 funding %
-  and retirement success % are not shown (funding % would need a second
-  analysis per portfolio; success % is #141). In January a prompt links to
-  History when any account lacks last year's account-level `HistoricalValue`.
-  The nav lists every page; admin-only nav links stay gated by `is_admin`.
+  the acting user (`_acting_user`). One row per `Account`, using
+  `current_uploads` + `missing_from_newer_exports` once per user: owner, masked
+  number, source, as-of, age, and a text-plus-aria-hidden-icon state (Current,
+  Stale, No uploads, Not in newest export, Date unrecognized) with a fixed
+  public sign-in link from `INSTITUTION_LOGIN_URLS`. Only Stale accounts are
+  "due"; accounts that will never update are not. One row per portfolio (one
+  `analyze_portfolio` call each): value, data age, worst category drift, status.
+  Needs data (with a reason shown) for no/unvalued holdings, stale or missing
+  snapshot, account missing from a newer export, unmapped funds, no rule set or
+  band, or missing birth year/age; else Rebalance when worst drift exceeds
+  `REBALANCE_DRIFT_POINTS` (5; the Rebalance page has its own tolerance), else
+  On plan. 529 funding % and retirement success % are not shown (#141). In
+  January (Eastern) a prompt links to History when an account whose snapshot is
+  dated before Jan 1 lacks last year's account-level `HistoricalValue`.
 - **Edit-gating** lives in the views: the `@admin_required` decorator (see
   `decorators.py`), explicit `is_admin` checks, and `@require_POST` on mutating
   routes. A non-admin POST to an admin route returns 403. Examples:

@@ -1178,6 +1178,18 @@ def analyze_portfolio(portfolio: Portfolio) -> dict:
             'unvalued': [],
             'excluded_holdings': [],
             'warnings': [],
+            # Keys the full return has, so callers can read them either way.
+            'target_class_breakdown': {},
+            'target_category_breakdown': {},
+            'current_year': current_calendar_year(),
+            'year_born': portfolio.year_born,
+            'retirement_age': portfolio.retirement_age,
+            'years_to_retirement': None,
+            'retirement_status': None,
+            'account_type': portfolio.account_type,
+            'years_to_enrollment': portfolio.years_to_enrollment,
+            'enrollment_age': portfolio.enrollment_age,
+            'enrollment_status': None,
             **_as_of_summary([]),
         }
 

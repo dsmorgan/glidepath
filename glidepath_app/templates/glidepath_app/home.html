@@ -12,7 +12,7 @@
     <div class="p-4 bg-amber-50 border border-amber-300 rounded-lg text-amber-900" id="year-end-prompt">
         <span aria-hidden="true">&#9888;</span>
         <strong>Year-end values for {{ year_end_year }} are missing.</strong>
-        Record each account's December 31 value on the <a href="{% url 'history' %}" class="underline font-medium">History</a> page.
+        Upload an export dated near Dec 31 (captured automatically Jan 8&ndash;21), or enter the values on the <a href="{% url 'history' %}" class="underline font-medium">History</a> page.
     </div>
     {% endif %}
 
@@ -35,8 +35,8 @@
             {% for row in due %}
             <li>
                 {{ row.institution }} {{ row.masked_number }}{% if row.account.name %} ({{ row.account.name }}){% endif %}:
-                {% if row.no_data %}no current data{% else %}{{ row.age_days }} days old{% endif %}
-                {% if row.login_url %}&middot; <a href="{{ row.login_url }}" target="_blank" rel="noopener noreferrer" class="underline text-indigo-700">Open {{ row.institution }}</a>{% endif %}
+                {{ row.age_days }} days old
+                {% if row.login_url %}&middot; <a href="{{ row.login_url }}" target="_blank" rel="noopener noreferrer" class="underline text-indigo-700">Sign in to {{ row.institution }}<span class="sr-only"> (opens in a new tab)</span></a>{% endif %}
             </li>
             {% endfor %}
         </ul>
@@ -60,7 +60,7 @@
             <tbody class="divide-y divide-gray-200">
             {% for row in portfolios %}
             <tr>
-                <td class="px-4 py-2 text-sm"><a href="{% url 'portfolios' %}" class="text-indigo-700 underline">{{ row.portfolio.name }}</a></td>
+                <td class="px-4 py-2 text-sm"><a href="{% url 'portfolios' %}?portfolio={{ row.portfolio.id }}" class="text-indigo-700 underline">{{ row.portfolio.name }}</a></td>
                 <td class="px-4 py-2 text-sm text-right">{{ row.value|dollars }}</td>
                 <td class="px-4 py-2 text-sm">{% if row.as_of %}{{ row.as_of|date:"M j, Y" }} ({{ row.age_days }} days){% else %}no data{% endif %}</td>
                 <td class="px-4 py-2 text-sm text-right">{% if row.worst_drift is not None %}{{ row.worst_drift }} points{% else %}&mdash;{% endif %}</td>
@@ -68,14 +68,14 @@
                     {% if row.status == 'on_plan' %}<span aria-hidden="true">&#10003;</span>
                     {% elif row.status == 'rebalance' %}<span aria-hidden="true">&#8644;</span>
                     {% else %}<span aria-hidden="true">?</span>{% endif %}
-                    {{ row.status_label }}
+                    {{ row.status_label }}{% if row.reasons %}<span class="block text-xs font-normal text-gray-600">{{ row.reasons }}</span>{% endif %}
                 </td>
             </tr>
             {% endfor %}
             </tbody>
         </table>
         </div>
-        <p class="text-xs text-gray-500 mt-2">Rebalance means a category is more than {{ drift_points }} points from its target. Needs data means no valued holdings, data older than {{ stale_after_days }} days, or no rule set.</p>
+        <p class="text-xs text-gray-500 mt-2">Rebalance: a category is more than {{ drift_points }} points off target; the Rebalance page uses its own tolerance. Needs data: the reason is shown under the status (for example data older than {{ stale_after_days }} days).</p>
         {% else %}
         <p class="text-gray-700">No portfolios yet. <a href="{% url 'portfolios' %}" class="underline text-indigo-700">Create one</a>.</p>
         {% endif %}
@@ -104,11 +104,12 @@
                 <td class="px-4 py-2 text-sm">{% if row.as_of %}{{ row.as_of|date:"M j, Y" }}{% else %}&mdash;{% endif %}</td>
                 <td class="px-4 py-2 text-sm">{% if row.age_days is not None %}{{ row.age_days }} days{% else %}&mdash;{% endif %}</td>
                 <td class="px-4 py-2 text-sm font-medium">
-                    {% if row.no_data %}<span aria-hidden="true">?</span> No data
-                    {% elif row.stale %}<span aria-hidden="true">&#9888;</span> Stale
-                    {% else %}<span aria-hidden="true">&#10003;</span> Current{% endif %}
+                    {% if row.state == 'current' %}<span aria-hidden="true">&#10003;</span>
+                    {% elif row.state == 'stale' %}<span aria-hidden="true">&#9888;</span>
+                    {% else %}<span aria-hidden="true">?</span>{% endif %}
+                    {{ row.state_label }}
                 </td>
-                <td class="px-4 py-2 text-sm">{% if row.login_url %}<a href="{{ row.login_url }}" target="_blank" rel="noopener noreferrer" class="underline text-indigo-700">{{ row.institution }}</a>{% endif %}</td>
+                <td class="px-4 py-2 text-sm">{% if row.login_url %}<a href="{{ row.login_url }}" target="_blank" rel="noopener noreferrer" class="underline text-indigo-700">Sign in to {{ row.institution }}<span class="sr-only"> (opens in a new tab)</span></a>{% endif %}</td>
             </tr>
             {% endfor %}
             </tbody>

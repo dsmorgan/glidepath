@@ -8,7 +8,11 @@ from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
 
-from .models import Account, HistoricalValue, Portfolio, User
+from .account_services import sync_accounts
+from .models import (
+    Account, AccountPosition, AccountUpload, HistoricalValue, Portfolio, PortfolioAccount,
+    User,
+)
 from .sync_board import (
     INSTITUTION_LOGIN_URLS, STATUS_NEEDS_DATA, STATUS_ON_PLAN, STATUS_REBALANCE,
     portfolio_status,
@@ -19,9 +23,26 @@ ET = ZoneInfo("America/New_York")
 NOW = datetime(2026, 6, 15, 12, 0, tzinfo=ET)
 
 
-def make_account(user, number, as_of, institution="fidelity"):
-    return Account.objects.create(user=user, account_number=number, name="Acct",
-                                  institution=institution, last_as_of=as_of)
+def make_upload(user, numbers, as_of, institution="fidelity", source="file"):
+    upload = AccountUpload.objects.create(
+        user=user, file_datetime="x", upload_type=institution, filename="f.csv",
+        entry_count=len(numbers), as_of=as_of, as_of_source=source)
+    for number in numbers:
+        AccountPosition.objects.create(
+            upload=upload, account_number=number, account_name="Acct", symbol="VTI",
+            description="", quantity="1", current_value="100")
+    sync_accounts(user)
+    return upload
+
+
+def make_account(user, number, as_of, institution="fidelity", source="file"):
+    """An account with a current snapshot dated ``as_of``; None = no upload
+    holds it (the Account row is all there is)."""
+    if as_of is None:
+        return Account.objects.create(user=user, account_number=number,
+                                      institution=institution, last_as_of=None)
+    make_upload(user, [number], as_of, institution, source)
+    return Account.objects.get(user=user, account_number=number)
 
 
 def analysis(drifts, targets=True, invested=100, stale=False, as_of_rows=None):
@@ -37,13 +58,21 @@ def analysis(drifts, targets=True, invested=100, stale=False, as_of_rows=None):
 
 class StatusRuleTests(TestCase):
     def test_on_plan_within_threshold(self):
-        status, worst = portfolio_status(analysis([("55", "60"), ("45", "40")]))
+        status, worst, _ = portfolio_status(analysis([("55", "60"), ("45", "40")]))
         self.assertEqual(status, STATUS_ON_PLAN)
         self.assertEqual(worst, Decimal(5))  # exactly 5 is not "more than 5"
 
     def test_rebalance_over_threshold(self):
-        status, worst = portfolio_status(analysis([("54", "60"), ("46", "40")]))
+        status, worst, _ = portfolio_status(analysis([("54", "60"), ("46", "40")]))
         self.assertEqual((status, worst), (STATUS_REBALANCE, Decimal(6)))
+
+    def test_defensive_with_missing_keys(self):
+        self.assertEqual(portfolio_status({})[0], STATUS_NEEDS_DATA)
+
+    def test_missing_from_newer_export_needs_data(self):
+        a = analysis([("60", "60")])
+        a["as_of_missing"] = True
+        self.assertEqual(portfolio_status(a)[0], STATUS_NEEDS_DATA)
 
     def test_needs_data_cases(self):
         for a in (analysis([("60", "60")], invested=0),
@@ -94,15 +123,31 @@ class BoardViewTests(TestCase):
         r = self.get()
         self.assertContains(r, "10 days")
         self.assertContains(r, "Stale")
-        self.assertContains(r, "No data")
+        self.assertContains(r, "No uploads")
         due = [row["account"].account_number for row in r.context["due"]]
-        self.assertEqual(sorted(due), ["X2222", "X3333"])
+        self.assertEqual(due, ["X2222"])
         self.assertContains(r, 'rel="noopener noreferrer"')
         self.assertContains(r, INSTITUTION_LOGIN_URLS["etrade"])
 
     def test_nothing_due_when_current(self):
         make_account(self.user, "X1111", NOW - timedelta(days=3))
         self.assertContains(self.get(), "Every account is within 30 days")
+
+    def test_account_missing_from_newest_export_is_not_due(self):
+        make_upload(self.user, ["A1", "B2"], NOW - timedelta(days=60))
+        make_upload(self.user, ["A1"], NOW - timedelta(days=5))
+        r = self.get()
+        states = {x["account"].account_number: x["state"] for x in r.context["accounts"]}
+        self.assertEqual(states, {"A1": "current", "B2": "missing"})
+        self.assertEqual(r.context["due"], [])
+        self.assertContains(r, "Not in newest export")
+
+    def test_unparsed_date_is_flagged_not_current(self):
+        make_account(self.user, "X1111", NOW, source="unparsed")
+        r = self.get()
+        self.assertEqual(r.context["accounts"][0]["state"], "unparsed")
+        self.assertContains(r, "Date unrecognized")
+        self.assertNotContains(r, "Current\n")
 
     def test_portfolio_rows_on_plan_and_rebalance(self):
         build_portfolio(self.user, [("LC", "Large Cap", 6000, True),
@@ -118,21 +163,75 @@ class BoardViewTests(TestCase):
         self.assertContains(r, "Rebalance")
 
     def test_january_prompt_on_off(self):
-        make_account(self.user, "X1111", NOW)
+        make_account(self.user, "X1111", datetime(2026, 12, 20, 12, tzinfo=ET))
         jan = datetime(2027, 1, 5, 12, 0, tzinfo=ET)
-        self.assertContains(self.get(jan), "Year-end values for 2026 are missing")
-        self.assertContains(self.get(jan), reverse("history"))
+        r = self.get(jan)
+        self.assertContains(r, "Year-end values for 2026 are missing")
+        self.assertContains(r, "captured automatically Jan 8")
+        self.assertContains(r, reverse("history"))
         self.assertNotContains(self.get(NOW), 'id="year-end-prompt"')
         HistoricalValue.objects.create(user=self.user, year=2026, account_number="X1111",
                                        value=Decimal("1.00"))
         self.assertNotContains(self.get(jan), 'id="year-end-prompt"')
 
     def test_january_prompt_ignores_other_users_values(self):
-        make_account(self.user, "X1111", NOW)
+        make_account(self.user, "X1111", datetime(2026, 12, 20, 12, tzinfo=ET))
         HistoricalValue.objects.create(user=self.other, year=2026, account_number="X1111",
                                        value=Decimal("1.00"))
-        jan = datetime(2027, 1, 5, 12, 0, tzinfo=ET)
-        self.assertContains(self.get(jan), 'id="year-end-prompt"')
+        self.assertContains(self.get(datetime(2027, 1, 5, 12, tzinfo=ET)), 'id="year-end-prompt"')
+
+    def test_january_prompt_skips_accounts_that_never_update(self):
+        make_account(self.user, "X1111", None)  # no upload holds it
+        make_upload(self.user, ["A1", "B2"], datetime(2026, 9, 1, 12, tzinfo=ET))
+        make_upload(self.user, ["A1"], datetime(2026, 12, 20, 12, tzinfo=ET))  # B2 left out
+        HistoricalValue.objects.create(user=self.user, year=2026, account_number="A1",
+                                       value=Decimal("1.00"))
+        self.assertNotContains(self.get(datetime(2027, 1, 5, 12, tzinfo=ET)),
+                               'id="year-end-prompt"')
+
+    def test_january_prompt_only_for_accounts_older_than_new_year(self):
+        make_account(self.user, "X1111", datetime(2027, 1, 3, 12, tzinfo=ET))  # new this year
+        self.assertNotContains(self.get(datetime(2027, 1, 5, 12, tzinfo=ET)),
+                               'id="year-end-prompt"')
+
+    def test_january_time_zone_boundaries(self):
+        # Dec 31 20:00 ET is Jan 1 01:00 UTC: still last year's snapshot.
+        make_account(self.user, "X1111", datetime(2026, 12, 31, 20, 0, tzinfo=ET))
+        # Jan 31 22:00 ET is Feb 1 03:00 UTC: still January locally.
+        self.assertContains(self.get(datetime(2027, 1, 31, 22, 0, tzinfo=ET)),
+                            'id="year-end-prompt"')
+        # Feb 1 00:30 ET is February: no prompt.
+        self.assertNotContains(self.get(datetime(2027, 2, 1, 0, 30, tzinfo=ET)),
+                               'id="year-end-prompt"')
+
+    def test_memberless_portfolio_is_needs_data(self):
+        Portfolio.objects.create(user=self.user, name="empty")
+        r = self.get()
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.context["portfolios"][0]["status"], STATUS_NEEDS_DATA)
+        self.assertContains(r, "Needs data")
+        self.assertContains(r, "no valued holdings")
+
+    def test_unvalued_holdings_need_data(self):
+        pf = build_portfolio(self.user, [("LC", "Large Cap", 6000, True),
+                                         ("GV", "Govt", 4000, True)])
+        AccountPosition.objects.filter(symbol="GV").update(
+            current_value="--", current_value_decimal=None)
+        row = self.get().context["portfolios"][0]
+        self.assertEqual(row["status"], STATUS_NEEDS_DATA)
+        self.assertIn("unvalued holdings", row["reasons"])
+
+    def test_unmapped_funds_need_data_not_rebalance(self):
+        build_portfolio(self.user, [("LC", "Large Cap", 6000, True),
+                                    ("GV", "Govt", 3000, True),
+                                    ("ZZZ", None, 1000, False)])
+        row = self.get().context["portfolios"][0]
+        self.assertEqual(row["status"], STATUS_NEEDS_DATA)
+        self.assertIn("unmapped funds", row["reasons"])
+
+    def test_portfolio_links_to_its_page(self):
+        pf = build_portfolio(self.user, [("LC", "Large Cap", 6000, True)])
+        self.assertContains(self.get(), f"/portfolios/?portfolio={pf.id}")
 
     def test_no_inline_handlers(self):
         make_account(self.user, "X1111", NOW)
