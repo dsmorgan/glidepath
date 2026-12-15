@@ -226,6 +226,7 @@
                                             <th class="px-6 py-3 text-right font-medium text-gray-700">Quantity</th>
                                             <th class="px-6 py-3 text-right font-medium text-gray-700">Price</th>
                                             <th class="px-6 py-3 text-right font-medium text-gray-700">Current Value</th>
+                                            <th class="px-6 py-3 text-left font-medium text-gray-700">Priced As Of</th>
                                         </tr>
                                     </thead>
                                     <tbody>
@@ -238,6 +239,7 @@
                                             <td class="px-6 py-3 text-right text-gray-700 font-mono" data-quantity="{{ symbol_item.quantity }}"></td>
                                             <td class="px-6 py-3 text-right text-gray-700 font-mono" data-price="{{ symbol_item.price }}"></td>
                                             <td class="px-6 py-3 text-right text-gray-700 font-mono" data-value="{{ symbol_item.value }}"></td>
+                                            <td class="px-6 py-3 text-gray-700">{{ symbol_item.priced_as_of|date:"M j, Y" }}{% if symbol_item.price_source == 'refreshed' %} <span class="text-xs text-indigo-500">(refreshed price)</span>{% endif %}</td>
                                         </tr>
                                         {% endfor %}
                                     </tbody>
@@ -735,7 +737,7 @@
                 <tbody class="bg-white divide-y divide-gray-200">
                     {% for row in history_data.rows %}
                     <tr>
-                        <td class="px-4 py-2 text-gray-900">{{ row.year }}{% if row.is_live %} <span class="text-xs text-indigo-500">(today{% if analysis_data.as_of %}, holdings as of {{ analysis_data.as_of|date:"M j, Y" }}{% endif %})</span>{% endif %}</td>
+                        <td class="px-4 py-2 text-gray-900">{{ row.year }}{% if row.is_live %} <span class="text-xs text-indigo-500">(today{% if analysis_data.as_of %}, holdings as of {{ analysis_data.as_of|date:"M j, Y" }}{% endif %}{% if analysis_data.priced_as_of %}, priced as of {{ analysis_data.priced_as_of|date:"M j, Y" }}{% endif %})</span>{% endif %}</td>
                         <td class="px-4 py-2 text-right font-mono text-gray-900">{% if row.value is not None %}{{ row.value|dollars }}{% else %}&mdash;{% endif %}</td>
                         <td class="px-4 py-2 text-right font-mono {% if row.contributions %}text-green-700{% else %}text-gray-400{% endif %}">{% if row.contributions %}{{ row.contributions|dollars }}{% else %}&mdash;{% endif %}</td>
                         <td class="px-4 py-2 text-right font-mono {% if row.withdrawals %}text-red-700{% else %}text-gray-400{% endif %}">{% if row.withdrawals %}{{ row.withdrawals|dollars }}{% else %}&mdash;{% endif %}</td>

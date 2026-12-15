@@ -1338,7 +1338,9 @@ def education_dashboard(request, portfolio_id):
     projection = calculate_education_projection(portfolio)
 
     # Per-virtual-fund holdings (current snapshot per account, by file date),
-    # plus price staleness.
+    # valued like the analysis: units x a refreshed unit price newer than the
+    # holdings date, else the imported value (ADR-0014).
+    from .account_services import value_position
     from .file_dates import is_stale
     holdings = []
     provider = None
@@ -1348,13 +1350,17 @@ def education_dashboard(request, portfolio_id):
         vf = position.virtual_fund
         if vf and vf.provider:
             provider = vf.provider
+        valuation = value_position(position)
         holdings.append({
             'account_number': position.account_number,
             'fund_name': vf.name if vf else position.symbol,
             'units': position.quantity,
-            'unit_price': position.last_price,
-            'value': position.current_value,
-            'price_as_of': vf.price_as_of if vf else None,
+            'unit_price': (str(valuation.price) if valuation.refreshed
+                           else position.last_price),
+            'value': valuation.value,
+            'value_text': position.current_value,
+            'price_as_of': valuation.priced_as_of,
+            'price_refreshed': valuation.refreshed,
             'as_of': upload.as_of,
             'as_of_stale': is_stale(upload.as_of),
         })
@@ -1661,6 +1667,10 @@ def download_portfolio_csv(request, portfolio_id):
             status.append(f"stale ({row['age_days']} days old)")
         if row['unparsed']:
             status.append("file date not recognized; upload date used")
+        if row.get('priced_as_of'):
+            status.append(
+                f"{'some holdings ' if row['priced_partly'] else ''}priced as of "
+                f"{row['priced_as_of'].isoformat()} (refreshed unit prices)")
         writer.writerow([
             csv_safe(row['account_number']),
             local_date(as_of).isoformat() if as_of else 'no holdings on file',

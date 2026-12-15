@@ -688,6 +688,7 @@ class Portfolio(models.Model):
         Returns:
             dict with keys: total_balance, allocation, as_of (the oldest
             current snapshot's date), as_of_days, as_of_stale, as_of_missing,
+            priced_as_of (the oldest refreshed 529 price date used, or None),
             unmapped_positions (list of {'symbol', 'account_number', 'value'}),
             unvalued_positions (list of {'account_number', 'ticker', 'text'}:
             holdings whose value is blank or unreadable, left out of the balance),
@@ -735,6 +736,7 @@ class Portfolio(models.Model):
             'as_of_days': age_days(as_of),
             'as_of_stale': analysis.get('as_of_stale', False),
             'as_of_missing': analysis.get('as_of_missing', False),
+            'priced_as_of': analysis.get('priced_as_of'),
             'unmapped_positions': unmapped_positions,
             'unvalued_positions': analysis.get('unvalued', []),
             # Holdings in member accounts that no portfolio includes (#113).

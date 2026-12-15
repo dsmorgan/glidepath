@@ -738,6 +738,64 @@ def composition_warning(virtual_fund):
     )
 
 
+PRICE_IMPORTED = 'imported'
+PRICE_REFRESHED = 'refreshed'
+
+
+class Valuation:
+    """What one holding is worth now, and the price behind it (ADR-0014).
+
+    ``value`` is None when the holding can't be valued. ``priced_as_of`` is
+    the date of the price behind ``value``: the refreshed unit price's date,
+    or the holdings date for an imported value. ``source`` is
+    ``PRICE_REFRESHED`` or ``PRICE_IMPORTED``. ``note`` says why a newer
+    price on file wasn't used, else None.
+    """
+
+    __slots__ = ('value', 'quantity', 'price', 'priced_as_of', 'source', 'note')
+
+    def __init__(self, value, quantity, price, priced_as_of, source, note=None):
+        self.value = value
+        self.quantity = quantity
+        self.price = price
+        self.priced_as_of = priced_as_of
+        self.source = source
+        self.note = note
+
+    @property
+    def refreshed(self) -> bool:
+        return self.source == PRICE_REFRESHED
+
+
+def value_position(position) -> Valuation:
+    """Value a holding from the newest price on file (ADR-0014).
+
+    A virtual-fund (529) holding is worth units x the fund's refreshed
+    ``unit_price`` when that price's date is later than the holdings date
+    (the upload's ``as_of``, as a local date). Otherwise, and for every real
+    ticker (Glidepath stores no ticker prices), it keeps the value from the
+    import. A holding whose units can't be read keeps its imported value,
+    with a note. Exact Decimal; rounding is left to the caller.
+    """
+    holdings_day = file_dates.local_date(position.upload.as_of)
+    imported = Valuation(
+        position.current_value_decimal, position.quantity_decimal,
+        position.last_price_decimal, holdings_day, PRICE_IMPORTED)
+    fund = position.virtual_fund if position.virtual_fund_id else None
+    if (fund is None or fund.unit_price is None or fund.unit_price <= 0
+            or fund.price_as_of is None or fund.price_as_of <= holdings_day):
+        return imported
+    if position.quantity_decimal is None:
+        imported.note = (
+            f"{position.account_number} · {position.symbol}: units couldn't be "
+            f"read, so it keeps its imported value instead of the "
+            f"{fund.price_as_of:%b} {fund.price_as_of.day}, {fund.price_as_of.year} price.")
+        return imported
+    return Valuation(
+        position.quantity_decimal * fund.unit_price, position.quantity_decimal,
+        fund.unit_price, fund.price_as_of, PRICE_REFRESHED)
+
+
 def resolve_position_asset_categories(position) -> list:
     """Resolve an AccountPosition to its asset-category contributions.
 
@@ -746,11 +804,13 @@ def resolve_position_asset_categories(position) -> list:
     - real-ticker positions map to their Fund.category at 100%
     - unmapped positions, and positions with no readable value, return an
       empty list (get_portfolio_analysis reports the latter as a warning)
+    Values come from ``value_position`` (a refreshed 529 price when newer).
     """
-    value = position.current_value_decimal
+    valuation = value_position(position)
+    value = valuation.value
     if value is None:
         return []
-    quantity = position.quantity_decimal or Decimal('0')
+    quantity = valuation.quantity or Decimal('0')
 
     if position.virtual_fund_id:
         return [
@@ -995,7 +1055,7 @@ def uncovered_holdings(portfolio: Portfolio, excluded: list) -> list:
     off on purpose; one in no portfolio at all (often a fund bought after the
     portfolio was set up) is money nothing tracks. Each entry is
     {'account_number', 'ticker', 'value'}; value is the Decimal current value
-    or None when unvalued.
+    or None when unvalued (``value_position``).
     """
     if not excluded:
         return []
@@ -1011,7 +1071,7 @@ def uncovered_holdings(portfolio: Portfolio, excluded: list) -> list:
         .values_list('account_number', 'symbol'))
     return [
         {'account_number': p.account_number, 'ticker': p.symbol,
-         'value': p.current_value_decimal}
+         'value': value_position(p).value}
         for p in excluded
         if p.account_number not in others_whole
         and (p.account_number, p.symbol) not in others_pairs
@@ -1043,8 +1103,10 @@ def holdings_as_of(account_numbers, uploads: dict, missing: dict | None = None,
                    now=None) -> list:
     """Per-account as-of rows for display: account_number, institution,
     as_of (None when no upload holds the account), source, age_days, stale,
-    unparsed, and missing_from (the newer export that left the account out,
-    see ``missing_from_newer_exports``)."""
+    unparsed, missing_from (the newer export that left the account out,
+    see ``missing_from_newer_exports``), and priced_as_of / priced_partly
+    (filled by ``analyze_portfolio``: the oldest refreshed price date used in
+    the account, and whether other holdings there kept imported values)."""
     now = now or timezone.now()
     missing = missing or {}
     rows = []
@@ -1060,6 +1122,8 @@ def holdings_as_of(account_numbers, uploads: dict, missing: dict | None = None,
             'stale': file_dates.is_stale(as_of, now),
             'unparsed': bool(upload) and upload.as_of_source == 'unparsed',
             'missing_from': missing.get(number),
+            'priced_as_of': None,
+            'priced_partly': False,
         })
     return rows
 
@@ -1071,14 +1135,28 @@ def missing_note(upload) -> str:
             f"{day:%b} {day.day}, {day.year}")
 
 
+def _with_prices(rows: list, priced_by_account: dict) -> list:
+    """Fill each holdings_as_of row's priced_as_of and priced_partly from
+    {account_number: {'refreshed': [price dates], 'imported': count}}."""
+    for row in rows:
+        sources = priced_by_account.get(row['account_number'])
+        if sources and sources['refreshed']:
+            row['priced_as_of'] = min(sources['refreshed'])
+            row['priced_partly'] = sources['imported'] > 0
+    return rows
+
+
 def _as_of_summary(rows: list) -> dict:
     """The analysis keys that describe how current the holdings are. ``as_of``
     is the OLDEST current snapshot: a total is only as fresh as its stalest
-    part."""
+    part. ``priced_as_of`` is the oldest refreshed price date in any account
+    (None when every value is as imported, ADR-0014)."""
     dated = [r['as_of'] for r in rows if r['as_of'] is not None]
+    priced = [r['priced_as_of'] for r in rows if r.get('priced_as_of') is not None]
     return {
         'holdings_as_of': rows,
         'as_of': min(dated) if dated else None,
+        'priced_as_of': min(priced) if priced else None,
         'as_of_stale': any(r['stale'] for r in rows),
         'as_of_missing': any(r['missing_from'] for r in rows),
         'stale_after_days': file_dates.STALE_AFTER_DAYS,
@@ -1157,6 +1235,12 @@ def analyze_portfolio(portfolio: Portfolio) -> dict:
     - total_value: Total portfolio value
     - unvalued: holdings whose stored value is blank or not a number; they
       are left out of every total and reported in warnings
+
+    Each holding is valued by ``value_position`` (ADR-0014): a 529 holding at
+    a refreshed unit price newer than its holdings date, else as imported.
+    Symbol rows carry ``priced_as_of`` and ``price_source``; ``priced_as_of``
+    at the top level and in ``holdings_as_of`` rows is the oldest refreshed
+    price date used (None when every value is as imported).
     """
     from datetime import datetime
 
@@ -1194,9 +1278,18 @@ def analyze_portfolio(portfolio: Portfolio) -> dict:
     # Rows whose value was blank or unreadable at import (NULL Decimal): not
     # counted as $0, but reported.
     unvalued = []
+    # Valued holdings per account by price source, for the "priced as of"
+    # display (ADR-0014), and notes on newer prices that couldn't be used.
+    priced_by_account = {}
+    price_notes = []
     for position in holdings['included']:
         account_number, symbol = position.account_number, position.symbol
-        current_value = position.current_value_decimal
+        # A 529 holding is revalued at a refreshed unit price newer than its
+        # holdings date; everything else keeps the imported value (ADR-0014).
+        valuation = value_position(position)
+        if valuation.note:
+            price_notes.append(valuation.note)
+        current_value = valuation.value
         if current_value is None:
             unvalued.append({
                 'account_number': account_number,
@@ -1204,7 +1297,7 @@ def analyze_portfolio(portfolio: Portfolio) -> dict:
                 'text': position.current_value or '',
             })
             continue
-        quantity = position.quantity_decimal or Decimal('0')
+        quantity = valuation.quantity or Decimal('0')
 
         if is_pending_activity_symbol(symbol):
             pending_activity.append({
@@ -1214,13 +1307,28 @@ def analyze_portfolio(portfolio: Portfolio) -> dict:
             })
             continue
 
+        sources = priced_by_account.setdefault(account_number, {'refreshed': [], 'imported': 0})
+        if valuation.refreshed:
+            sources['refreshed'].append(valuation.priced_as_of)
+        else:
+            sources['imported'] += 1
+
         # Store per-account data
         key = (account_number, symbol)
         entry = symbol_account_data.setdefault(
-            key, {'value': Decimal('0'), 'quantity': Decimal('0'), 'virtual_fund': None}
+            key, {'value': Decimal('0'), 'quantity': Decimal('0'), 'virtual_fund': None,
+                  'priced_as_of': None, 'price_source': None}
         )
         entry['value'] += current_value
         entry['quantity'] += quantity
+        # One row per (account, symbol) in practice; if several, show the
+        # oldest price date, and "refreshed" only when every part is.
+        if entry['priced_as_of'] is None or valuation.priced_as_of < entry['priced_as_of']:
+            entry['priced_as_of'] = valuation.priced_as_of
+        if entry['price_source'] in (None, valuation.source):
+            entry['price_source'] = valuation.source
+        else:
+            entry['price_source'] = PRICE_IMPORTED
         if position.virtual_fund_id:
             entry['virtual_fund'] = position.virtual_fund
 
@@ -1228,7 +1336,7 @@ def analyze_portfolio(portfolio: Portfolio) -> dict:
     # other portfolio includes: warned about, never counted.
     excluded = uncovered_holdings(portfolio, holdings['excluded'])
 
-    warnings = []
+    warnings = list(price_notes)
     warned_funds = set()
     unvalued_message = unvalued_warning(unvalued)
     if unvalued_message:
@@ -1252,6 +1360,8 @@ def analyze_portfolio(portfolio: Portfolio) -> dict:
         # total are built from the same figure.
         value = _cents(account_data['value'])
         quantity = account_data['quantity']
+        price_info = {'priced_as_of': account_data['priced_as_of'],
+                      'price_source': account_data['price_source']}
 
         # Update total value tracking for ticker
         if symbol not in ticker_breakdown:
@@ -1299,6 +1409,7 @@ def analyze_portfolio(portfolio: Portfolio) -> dict:
                         # Plan product, not a ticker — the UI renders these by
                         # fund name and skips ticker-recommendation styling.
                         'is_virtual': True,
+                        **price_info,
                     })
                 continue
             # A virtual fund with no composition rows falls through to "Unknown" below.
@@ -1351,6 +1462,7 @@ def analyze_portfolio(portfolio: Portfolio) -> dict:
                 'fund_name': fund.name if fund else None,
                 'preference': fund.preference if fund else None,
                 'is_recommended': fund.is_recommended() if fund else False,
+                **price_info,
             })
         elif fund:
             # Fund exists but has no category assigned - treat as "Other"
@@ -1371,6 +1483,7 @@ def analyze_portfolio(portfolio: Portfolio) -> dict:
                 'fund_name': fund.name,
                 'preference': fund.preference,
                 'is_recommended': fund.is_recommended(),
+                **price_info,
             })
             if 'Other' not in class_breakdown:
                 class_breakdown['Other'] = Decimal('0')
@@ -1397,6 +1510,7 @@ def analyze_portfolio(portfolio: Portfolio) -> dict:
                 'fund_name': None,
                 'preference': None,
                 'is_recommended': False,
+                **price_info,
             })
             if 'Unknown' not in class_breakdown:
                 class_breakdown['Unknown'] = Decimal('0')
@@ -1496,6 +1610,8 @@ def analyze_portfolio(portfolio: Portfolio) -> dict:
                 'preference': symbol_data.get('preference'),
                 'is_recommended': symbol_data.get('is_recommended', False),
                 'is_virtual': symbol_data.get('is_virtual', False),
+                'priced_as_of': symbol_data.get('priced_as_of'),
+                'price_source': symbol_data.get('price_source'),
             })
 
         formatted_category_details.append({
@@ -1566,9 +1682,9 @@ def analyze_portfolio(portfolio: Portfolio) -> dict:
         'enrollment_status': enrollment_status,
         'pending_activity': pending_activity,
         'unmapped_negative': unmapped_negative,
-        **_as_of_summary(holdings_as_of(
+        **_as_of_summary(_with_prices(holdings_as_of(
             portfolio_accounts, latest_uploads,
-            missing_from_newer_exports(portfolio.user, latest_uploads))),
+            missing_from_newer_exports(portfolio.user, latest_uploads)), priced_by_account)),
         'unvalued': unvalued,
         'excluded_holdings': excluded,
     }
