@@ -279,16 +279,21 @@ def query_ticker(ticker: str, source: str, api_settings) -> Dict[str, Any]:
     """
     ticker = ticker.upper().strip()
 
+    api_key = ''
     if source == 'yfinance':
         result = query_yfinance(ticker)
     elif source == 'alpha_vantage':
-        result = query_alpha_vantage(ticker, api_settings.alpha_vantage_api_key)
+        api_key = api_settings.alpha_vantage_api_key
+        result = query_alpha_vantage(ticker, api_key)
     elif source == 'finnhub':
-        result = query_finnhub(ticker, api_settings.finnhub_api_key)
+        api_key = api_settings.finnhub_api_key
+        result = query_finnhub(ticker, api_key)
     elif source == 'polygon':
-        result = query_polygon(ticker, api_settings.polygon_api_key)
+        api_key = api_settings.polygon_api_key
+        result = query_polygon(ticker, api_key)
     elif source == 'eodhd':
-        result = query_eodhd(ticker, api_settings.eodhd_api_key)
+        api_key = api_settings.eodhd_api_key
+        result = query_eodhd(ticker, api_key)
     else:
         return {'success': False, 'error': f'Unknown data source: {source}'}
 
@@ -300,4 +305,18 @@ def query_ticker(ticker: str, source: str, api_settings) -> Dict[str, Any]:
             'warnings': result.get('warnings', [])
         }
     else:
-        return {'error': result['error']}
+        return {'error': redact_secret(result['error'], api_key)}
+
+
+def redact_secret(message: str, secret: str) -> str:
+    """Remove ``secret`` from an error message before it reaches a user or log.
+
+    requests puts the full URL, query-string key included, in HTTPError
+    messages ("... for url: https://...?apikey=...").
+    """
+    if not secret:
+        return message
+    from urllib.parse import quote, quote_plus
+    for form in {str(secret), quote(str(secret), safe=''), quote_plus(str(secret))}:
+        message = message.replace(form, '[redacted]')
+    return message

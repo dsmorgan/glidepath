@@ -2,9 +2,9 @@
 
 ## Status
 
-Proposed (2026-12-14)
+Accepted (2026-12-15)
 
-Supersedes [ADR-0006](0006-custom-user-session-auth-oidc.md) once accepted.
+Supersedes [ADR-0006](0006-custom-user-session-auth-oidc.md).
 
 ## Context
 
