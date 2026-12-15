@@ -1,16 +1,75 @@
+import os
+import re
+import warnings
 from pathlib import Path
+
+from django.core.exceptions import ImproperlyConfigured
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-SECRET_KEY = 'django-insecure-replace-this'
-DEBUG = True
-ALLOWED_HOSTS: list[str] = ["*"]
+
+# An empty or whitespace-only variable counts as unset, so compose files can pass
+# every variable through with `${VAR:-}` and still get the defaults.
+def _env(name: str) -> str:
+    return os.environ.get(name, '').strip()
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    value = _env(name).lower()
+    if not value:
+        return default
+    if value in ('1', 'true', 'yes', 'on'):
+        return True
+    if value in ('0', 'false', 'no', 'off'):
+        return False
+    raise ImproperlyConfigured(f'{name} must be true or false, got {value!r}.')
+
+
+def _env_int(name: str, default: int) -> int:
+    value = _env(name)
+    if not value:
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        raise ImproperlyConfigured(f'{name} must be a whole number, got {value!r}.') from None
+
+
+def _env_list(name: str, default: str = '') -> list[str]:
+    return [item.strip() for item in (_env(name) or default).split(',') if item.strip()]
+
+
+# Every setting below has a development default, so `docker-compose up` needs no
+# environment. A real deployment sets GLIDEPATH_DEBUG=false, which makes the
+# secret key and allowed hosts mandatory. See .env.example.
+DEBUG = _env_bool('GLIDEPATH_DEBUG', True)
+
+SECRET_KEY = _env('GLIDEPATH_SECRET_KEY')
+if not SECRET_KEY:
+    if not DEBUG:
+        raise ImproperlyConfigured('GLIDEPATH_SECRET_KEY must be set when GLIDEPATH_DEBUG is false.')
+    SECRET_KEY = 'django-insecure-replace-this'
+
+# Development defaults to loopback only. Never default to '*': the bookmarklet
+# submit URL and the OIDC redirect_uri are built from request.get_host(), so an
+# open host list invites Host-header injection and DNS rebinding. LAN access is
+# opt-in by listing the host names or IPs here.
+ALLOWED_HOSTS = _env_list('GLIDEPATH_ALLOWED_HOSTS', 'localhost,127.0.0.1,[::1]' if DEBUG else '')
+if not ALLOWED_HOSTS and not DEBUG:
+    raise ImproperlyConfigured('GLIDEPATH_ALLOWED_HOSTS must be set when GLIDEPATH_DEBUG is false.')
+
+# Full origins (scheme included) allowed to POST through the proxy, for example
+# https://glidepath.example.com. Needed when the proxy's public host differs from
+# the Host header Django sees.
+CSRF_TRUSTED_ORIGINS = _env_list('GLIDEPATH_CSRF_TRUSTED_ORIGINS')
 
 # Behind an HTTPS-terminating reverse proxy that forwards the original scheme in
 # X-Forwarded-Proto (the deployment already relies on this for OAuth redirects).
 # Without this, request.scheme is http, so request.build_absolute_uri() bakes an
 # http:// URL into the bookmarklet and the cross-origin POST is blocked as mixed
 # content. Only takes effect when the header is present (no-op for local http).
+# Django trusts this header from any client, so the app port must be reachable
+# only through the proxy (docker-compose.yml binds it to 127.0.0.1 by default).
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 
 INSTALLED_APPS = [
@@ -23,6 +82,9 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    # Serves /static/ in every mode (runserver only does so with DEBUG on). It
+    # sits before AuthenticationMiddleware so static files never need a login.
+    'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     # Validates the {% csrf_token %} every POST form already renders. The
@@ -31,6 +93,7 @@ MIDDLEWARE = [
     # SECURE_PROXY_SSL_HEADER (above) makes request.scheme match the Origin.
     'django.middleware.csrf.CsrfViewMiddleware',
     'glidepath_app.middleware.AuthenticationMiddleware',
+    'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
 
 ROOT_URLCONF = 'glidepath_project.urls'
@@ -53,11 +116,44 @@ WSGI_APPLICATION = 'glidepath_project.wsgi.application'
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': BASE_DIR / 'db.sqlite3',
+        # Production points this at a volume outside the source tree.
+        'NAME': _env('GLIDEPATH_DB_PATH') or BASE_DIR / 'db.sqlite3',
+        'OPTIONS': {
+            # Seconds a writer waits for a lock before "database is locked".
+            'timeout': 20,
+            # Write-ahead logging lets reads run while a write is in progress.
+            # The mode is stored in the database file; back it up with
+            # `sqlite3 <db> ".backup <dest>"`, not cp (see README).
+            'init_command': 'PRAGMA journal_mode=WAL;',
+        },
     }
 }
 
 STATIC_URL = 'static/'
+STATIC_ROOT = BASE_DIR / 'staticfiles'
+# Serve straight from the app's static/ directories, so the image works without
+# a collectstatic step. A production image that runs collectstatic can drop this.
+WHITENOISE_USE_FINDERS = True
+# WhiteNoise warns on every start while STATIC_ROOT doesn't exist, which is the
+# normal state until an image runs collectstatic.
+warnings.filterwarnings(
+    'ignore', message=f'No directory at: {re.escape(str(STATIC_ROOT))}', category=UserWarning,
+)
+
+# Set on every response; harmless over plain http in development.
+SESSION_COOKIE_HTTPONLY = True
+SECURE_CONTENT_TYPE_NOSNIFF = True
+X_FRAME_OPTIONS = 'DENY'
+
+if not DEBUG:
+    # Production is served over HTTPS (via the proxy), so cookies never travel
+    # over plain http.
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    # HSTS is opt-in: once a browser sees it, the host is unreachable over http
+    # until max-age expires, even if TLS later breaks. The proxy usually owns
+    # HSTS; set GLIDEPATH_HSTS_SECONDS only if it does not.
+    SECURE_HSTS_SECONDS = _env_int('GLIDEPATH_HSTS_SECONDS', 0)
 
 # Django 5.0 changed the USE_TZ default from False to True. This app stores and
 # compares naive local datetimes (auto_now fields, datetime.now()), so keep the

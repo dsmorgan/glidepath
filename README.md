@@ -108,6 +108,78 @@ docker-compose run --rm web python manage.py test
 
 ## Configuration
 
+### Environment variables
+
+Glidepath reads its deployment settings from the environment. Local development
+needs none of them: `docker-compose up` runs in development mode by default.
+For a deployment, copy `.env.example` to `.env` next to `docker-compose.yml` and
+fill it in. Compose reads `.env` and passes the values to the container.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `GLIDEPATH_DEBUG` | `true` | Set `false` in production. Makes the secret key and allowed hosts required and marks cookies Secure. |
+| `GLIDEPATH_SECRET_KEY` | dev-only key | Django secret key. Required when `GLIDEPATH_DEBUG=false`. |
+| `GLIDEPATH_ALLOWED_HOSTS` | `localhost,127.0.0.1,[::1]` in development | Comma-separated host names or IPs the app answers to. Required when `GLIDEPATH_DEBUG=false`. |
+| `GLIDEPATH_CSRF_TRUSTED_ORIGINS` | empty | Comma-separated origins, such as `https://glidepath.example.com`. |
+| `GLIDEPATH_DB_PATH` | `db.sqlite3` in the source tree | SQLite file. In production, put it on a volume outside the source tree. |
+| `GLIDEPATH_HSTS_SECONDS` | `0` | HSTS max-age in seconds. Off by default because the HTTPS proxy usually sends HSTS. |
+| `GLIDEPATH_BIND` | `127.0.0.1` | Host address Compose publishes port 8000 on. |
+
+An empty value counts as unset and gets the default.
+
+> **Breaking change: set `GLIDEPATH_ALLOWED_HOSTS` before you upgrade.**
+> The app used to accept any `Host` header. It now answers only to `localhost`,
+> `127.0.0.1`, and `[::1]` unless you list more hosts. Any existing instance
+> that you reach by host name or LAN IP, including through a reverse proxy,
+> returns HTTP 400 "Bad Request" until `GLIDEPATH_ALLOWED_HOSTS` lists that
+> name or IP. For production, also set `GLIDEPATH_DEBUG=false` and
+> `GLIDEPATH_SECRET_KEY` in `.env`; with `GLIDEPATH_DEBUG=false`, the app
+> refuses to start without the secret key and allowed hosts.
+
+Run Glidepath behind an HTTPS reverse proxy that sets `X-Forwarded-Proto`.
+`docker-compose.yml` publishes port 8000 on `127.0.0.1` by default, so only a
+proxy on the same host can reach the app. Keep it that way in production:
+Django trusts the `X-Forwarded-Proto` header from whoever connects.
+
+To reach a development instance from other machines on your LAN over plain
+http, publish on all interfaces and list the names or IPs you use to reach it.
+Use this for development only:
+
+```bash
+GLIDEPATH_BIND=0.0.0.0 GLIDEPATH_ALLOWED_HOSTS=localhost,glidepath.lan,192.168.1.20 docker-compose up
+```
+
+You can put both variables in `.env` instead. The app never defaults to
+accepting any host: links it builds, such as the bookmarklet submit URL and
+the OIDC redirect URI, come from the request's `Host` header.
+
+To check a production configuration, run `python manage.py check --deploy`
+with the production environment set. Expect two warnings, both handled by the
+proxy: `security.W004` (HSTS) and `security.W008` (HTTPS redirect).
+
+### Backing up the database
+
+The SQLite database runs in write-ahead logging (WAL) mode, so recent writes
+can live in `db.sqlite3-wal` instead of the main file. Copying `db.sqlite3`
+with `cp` while the app runs can produce an incomplete or corrupt backup. Use
+SQLite's online backup instead, which is safe while the app runs:
+
+```bash
+sqlite3 db.sqlite3 ".backup /path/to/backup.sqlite3"
+```
+
+On macOS, don't open the bind-mounted database from the host (with `sqlite3`
+or a GUI tool) while the container runs. WAL relies on shared-memory locking
+that doesn't work across the Docker Desktop file share. Stop the container
+first, or run the backup inside the container (the image has Python but not
+the `sqlite3` command):
+
+```bash
+docker-compose exec web python -c "import sqlite3; sqlite3.connect('db.sqlite3').backup(sqlite3.connect('backup.sqlite3'))"
+```
+
+For the same reason, keep `GLIDEPATH_DB_PATH` on a local disk, not on NFS or SMB.
+
 ### OAuth2/OIDC Setup
 
 To enable OAuth authentication:
@@ -208,7 +280,7 @@ If OAuth login is not working:
 If you encounter database errors:
 ```bash
 # Reset database (loses all data)
-rm db.sqlite3
+rm -f db.sqlite3 db.sqlite3-wal db.sqlite3-shm
 docker-compose up --build
 ```
 
