@@ -406,10 +406,15 @@ enforcing, the compose file doesn't relabel it. Label it once, in a way that
 survives a full relabel, and hand it to the container user (UID 10001):
 
 ```bash
+sudo mkdir -p /srv/glidepath-backups
+sudo chown "$USER": /srv/glidepath-backups
 sudo semanage fcontext -a -t container_file_t '/srv/glidepath-backups(/.*)?'
 sudo restorecon -R /srv/glidepath-backups
 podman unshare chown -R 10001:10001 /srv/glidepath-backups
 ```
+
+With Docker or rootful Podman, use `sudo chown -R 10001:10001` on the folder
+instead of the last two `chown` lines.
 
 Keep the *database* on a local disk, not on the share: SQLite WAL locking does
 not work reliably over NFS or SMB. Backups are single, self-contained files, so
