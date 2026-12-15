@@ -180,7 +180,7 @@ class RunJobTests(SimpleTestCase):
             ok = scheduler.run_job(ScriptJob("import time; time.sleep(60)"),
                                    push=push, stop=stop, grace=1)
         self.assertFalse(ok)
-        self.assertEqual(push.call_args.args[2], "timeout")
+        self.assertEqual(push.call_args.args[2], "stopped")
 
     def test_real_manage_py_command_runs(self):
         push = mock.Mock()
@@ -373,7 +373,7 @@ class CaptureYearEndPickTests(TestCase):
         self.assertIn("16.5 days from the year end, so", out)
         self.assertIn("may differ", out)
         self.assertIn("Recorded 1 value(s) more than 7 days", error)
-        self.assertIn(f"user {self.user.id} ****A1 (16.5 days)", out)
+        self.assertIn(f"user {self.user.id} **** (16.5 days)", out)
 
     def test_error_message_has_no_usernames_or_account_numbers(self):
         # The scheduler forwards the error text to Uptime Kuma.

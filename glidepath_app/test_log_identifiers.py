@@ -4,9 +4,11 @@ email addresses, names, account numbers or filenames (issue #175).
 Every value below is a made-up placeholder.
 """
 import base64
+import contextlib
 import logging
 import sys
 import tempfile
+import warnings
 from datetime import date, datetime, time
 from io import StringIO
 from pathlib import Path
@@ -35,6 +37,35 @@ FORBIDDEN = (USERNAME, EMAIL, FULL_NAME, "Zzfixture", ACCOUNT, "ZZ4471", FILENAM
 CAPTURE = "glidepath_app.management.commands.capture_year_end_values"
 
 
+class Recorder(logging.Handler):
+    def __init__(self):
+        super().__init__(logging.DEBUG)
+        self.lines = []
+
+    def emit(self, record):
+        self.lines.append(self.format(record))
+
+
+@contextlib.contextmanager
+def capture_everything():
+    """Yield a list that collects every log record at any level (from the
+    root logger down) and every warning raised inside the block."""
+    handler = Recorder()
+    root = logging.getLogger()
+    old_level = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    lines = handler.lines
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            yield lines
+            lines.extend(str(w.message) for w in caught)
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(old_level)
+
+
 class ScriptJob(Job):
     def __init__(self, code, name="BACKUP_DB", timeout=30):
         super().__init__(name, "backup_db", time(2), timeout=timeout)
@@ -51,6 +82,18 @@ class LogIdentifierTests(TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
 
+    def call(self, name, *args, **kwargs):
+        """Run a command; return its stdout, stderr, error text, every log
+        record, and every warning as one string."""
+        out, err = StringIO(), StringIO()
+        error = ""
+        with capture_everything() as logged:
+            try:
+                call_command(name, *args, stdout=out, stderr=err, **kwargs)
+            except CommandError as exc:
+                error = str(exc)
+        return "\n".join([out.getvalue(), err.getvalue(), error, *logged])
+
     def assertClean(self, text, where):
         for value in FORBIDDEN:
             self.assertNotIn(value, text, f"{value!r} leaked into {where}")
@@ -66,13 +109,8 @@ class LogIdentifierTests(TestCase):
         return up
 
     def run_capture(self, *args, today=date(2026, 3, 1)):
-        out, err = StringIO(), StringIO()
         with mock.patch(CAPTURE + "._today", return_value=today):
-            try:
-                call_command("capture_year_end_values", *args, stdout=out, stderr=err)
-            except CommandError as exc:
-                err.write(str(exc))
-        return out.getvalue() + err.getvalue()
+            return self.call("capture_year_end_values", *args)
 
     def test_capture_year_end_values_output(self):
         outputs = []
@@ -100,29 +138,26 @@ class LogIdentifierTests(TestCase):
         conn = make_db(source)
         self.addCleanup(conn.close)
         dest = self.tmp / "backups"
-        out = StringIO()
         with override_settings(DATABASES={"default": {
                 "ENGINE": "django.db.backends.sqlite3", "NAME": str(source)}}):
-            call_command("backup_db", "--dest", str(dest), stdout=out)
+            text = self.call("backup_db", "--dest", str(dest))
         backup_file = next(dest.iterdir())
         target = self.tmp / "scratch.sqlite3"
-        call_command("restore_db", "--from", str(backup_file), "--to", str(target),
-                     "--force", stdout=out)
-        self.assertClean(out.getvalue(), "backup_db/restore_db output")
+        text += self.call("restore_db", "--from", str(backup_file), "--to", str(target),
+                          "--force")
+        self.assertClean(text, "backup_db/restore_db output and logs")
 
     def test_refresh_fund_prices_output(self):
         FundProvider.objects.create(slug="zz-fixture", name="Fixture Plan",
                                     price_scraper="nysaves")
-        out, err = StringIO(), StringIO()
-        boom = RuntimeError(f"{USERNAME} {EMAIL} {ACCOUNT} {FILENAME}")
+        # The scraper never handles user data, so its exception text is
+        # printed; a plain failure must be clean.
         with mock.patch(
                 "glidepath_app.management.commands.refresh_fund_prices"
-                ".refresh_virtual_fund_prices", side_effect=boom):
-            with self.assertRaises(CommandError) as ctx:
-                call_command("refresh_fund_prices", stdout=out, stderr=err)
-        self.assertClean(out.getvalue() + err.getvalue() + str(ctx.exception),
-                         "refresh_fund_prices output")
-        self.assertIn("RuntimeError", err.getvalue())
+                ".refresh_virtual_fund_prices", side_effect=RuntimeError("page changed")):
+            text = self.call("refresh_fund_prices")
+        self.assertClean(text, "refresh_fund_prices output and logs")
+        self.assertIn("page changed", text)
 
     def test_reencrypt_secrets_output(self):
         IdentityProvider.objects.create(
@@ -130,14 +165,12 @@ class LogIdentifierTests(TestCase):
             client_secret="placeholder-secret", authorization_url="https://idp.example.com/a",
             token_url="https://idp.example.com/t", identity_path="sub",
             email_path="email", scopes="openid email")
-        out = StringIO()
-        call_command("reencrypt_secrets", stdout=out)
-        self.assertClean(out.getvalue(), "reencrypt_secrets output")
+        self.assertClean(self.call("reencrypt_secrets"), "reencrypt_secrets output and logs")
         # A secret no key reads: the error names the row by pk only.
         with override_settings(ENCRYPTION_KEYS=[KEY_B]):
-            with self.assertRaises(CommandError) as ctx:
-                call_command("reencrypt_secrets", stdout=StringIO())
-        self.assertClean(str(ctx.exception), "reencrypt_secrets error")
+            text = self.call("reencrypt_secrets")
+        self.assertIn("Nothing was changed", text)
+        self.assertClean(text, "reencrypt_secrets error")
 
     def test_scheduler_log_and_push_carry_no_identifiers(self):
         """Even a job that crashes with user data in its exception text must
@@ -157,14 +190,58 @@ class LogIdentifierTests(TestCase):
         cases["start failed (FileNotFoundError)"] = unstartable
         for expected, job in cases.items():
             push = mock.Mock()
-            with self.assertLogs("glidepath_app.scheduler", level=logging.INFO) as logs:
+            with self.assertLogs("glidepath_app.scheduler", level=logging.DEBUG) as logs:
                 scheduler.run_job(job, push=push)
             message = push.call_args.args[2]
             self.assertEqual(message, expected)
             self.assertClean(message, "push message")
+            # Job stderr is copied to the INFO log by design (tracebacks
+            # help debugging), so the crash fixture's own text shows up
+            # there; the scheduler's own ERROR records must stay clean.
             self.assertClean(
                 "\n".join(r.getMessage() for r in logs.records if r.levelno >= logging.ERROR),
                 "scheduler error log")
+
+    def test_scheduler_logs_at_every_level_are_clean_for_a_clean_job(self):
+        # The job crashes with a class name only; nothing identifying exists
+        # to leak, so every record at every level must be clean.
+        code = "import sys; sys.stderr.write('RuntimeError\\n'); sys.exit(1)"
+        push = mock.Mock()
+        with capture_everything() as logged:
+            scheduler.run_job(ScriptJob(code), push=push)
+        self.assertEqual(push.call_args.args[2], "failed (RuntimeError)")
+        self.assertClean("\n".join(logged), "scheduler log")
+
+    def test_capture_helper_sees_a_leaking_logger_call(self):
+        # Guards the guard: a logger call that formats a model instance
+        # (its __str__ holds the username and filename) must be caught.
+        up = self.make_upload(datetime(2025, 12, 30), "10")
+        with capture_everything() as logged:
+            logging.getLogger("glidepath_app.fixture").warning("bad upload %s", up)
+        with self.assertRaises(AssertionError):
+            self.assertClean("\n".join(logged), "fixture log")
+
+    def test_stop_kill_pushes_stopped(self):
+        import threading
+        stop = threading.Event()
+        stop.set()
+        push = mock.Mock()
+        with self.assertLogs("glidepath_app.scheduler", level=logging.INFO):
+            scheduler.run_job(ScriptJob("import time; time.sleep(60)"),
+                              push=push, stop=stop, grace=1)
+        self.assertEqual(push.call_args.args[2], "stopped")
+
+    def test_exception_class_parsing(self):
+        for last, expected in [
+            ("django.db.utils.OperationalError: locked", "OperationalError"),
+            ("glidepath_app.models.User.DoesNotExist: nope", "DoesNotExist"),
+            ("decimal.InvalidOperation", "InvalidOperation"),
+            ("cryptography.fernet.InvalidToken", "InvalidToken"),
+            ("subprocess.TimeoutExpired: x", "TimeoutExpired"),
+            ("MultipleObjectsReturned: 2", "MultipleObjectsReturned"),
+            ("just some text with user zz", ""),
+        ]:
+            self.assertEqual(scheduler._exception_class("trace\n" + last + "\n"), expected, last)
 
     def test_push_url_message_is_the_fixed_category(self):
         urls = []

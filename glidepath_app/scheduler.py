@@ -175,7 +175,11 @@ def push_status(job_name: str, ok: bool, message: str, environ=None, opener=None
         logger.warning("Push for job %s failed: %s", job_name, type(exc).__name__)
 
 
-_EXCEPTION_LINE = re.compile(r"^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Exit|Interrupt)):")
+# A traceback's last line: a dotted class name, then ":" or the end of the line.
+_EXCEPTION_LINE = re.compile(
+    r"^((?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Za-z0-9_]*?"
+    r"(?:Error|Exception|Exit|Interrupt|DoesNotExist|MultipleObjectsReturned"
+    r"|InvalidOperation|InvalidToken|TimeoutExpired))(?::|$)")
 
 
 def _exception_class(output: str) -> str:
@@ -242,13 +246,14 @@ def run_job(job: Job, environ=None, push=push_status, stop: threading.Event = No
                 logger.info("Job %s: stop requested; waiting up to %ds for it "
                             "to finish.", job.name, grace)
                 stop_seen_at = now
-            reason = None
+            reason = category = None
             if now >= deadline:
-                reason = f"timed out after {job.timeout:.0f}s"
+                reason, category = f"timed out after {job.timeout:.0f}s", "timeout"
             elif stop_seen_at is not None and now - stop_seen_at >= grace:
                 reason = f"still running {grace:.0f}s after the stop request"
+                category = "stopped"
             if reason:
-                message = "timeout"
+                message = category
                 detail = f"{reason}; killed"
                 if not _kill(proc):
                     detail += " (did not exit; abandoned)"

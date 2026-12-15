@@ -68,8 +68,10 @@ def by_closeness(uploads, year_end):
 
 def _mask(account_number: str) -> str:
     """The account number with all but its last 4 characters hidden, for
-    output that ends up in logs."""
-    return "****" + str(account_number)[-4:]
+    output that ends up in logs. A number of 4 characters or fewer is hidden
+    entirely."""
+    text = str(account_number)
+    return "****" + (text[-4:] if len(text) > 4 else "")
 
 
 def _today() -> date:
@@ -204,7 +206,7 @@ class Command(BaseCommand):
                 )
                 created += 1
                 self.stdout.write(
-                    f"  user {user.id} {year} {_mask(account_number)}: {total:.2f} "
+                    f"  user {user.id} {year} {_mask(account_number)}: recorded "
                     f"(upload of {chosen.upload_datetime:%Y-%m-%d}, "
                     f"{gap:.1f} days from the year end)"
                 )
