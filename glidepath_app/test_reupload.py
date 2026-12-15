@@ -340,8 +340,8 @@ class ReplacedCountShownTests(TestCase):
 
         def post():
             return self.client.post(reverse("accounts"), {
-                "upload_type": "fidelity",
-                "file": fidelity([("A1", "VTI")])}).content.decode()
+                "files": fidelity([("A1", "VTI")])},
+                follow=True).content.decode()
         self.assertNotIn("Replaced", post())
         self.assertIn("Replaced 1 earlier upload of the same data.", post())
 
