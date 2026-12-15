@@ -1,13 +1,15 @@
-"""Bookmarklet import tokens (#104).
+"""Bookmarklet import tokens (#104, #128).
 
 A token is ``gpi_`` plus 32 random bytes (URL-safe base64). The database
 keeps only its SHA-256, so a copy of the database file yields no usable
 token; a fast hash is enough because the token is random, not a password.
 The plaintext exists once, in the response that creates it.
 
-Each user has at most one token: issuing a new one deletes the old row.
-A token authenticates only for its scope, until it expires or is revoked,
-and only while its user is active. A token an admin created while acting as
+Each user has at most one token per scope: issuing a new one deletes the
+old row. A scope is one import source (ImportToken.SCOPE_*, ADR-0014): the
+token runs inside that site's page, so a leak there can't import another
+source's holdings. A token authenticates only for its scope, until it
+expires or is revoked, and only while its user is active. A token an admin created while acting as
 another user also needs that admin to still exist, be active, and be an
 admin.
 
@@ -45,32 +47,33 @@ def hash_token(token):
 
 
 def issue(user, created_by, scope=ImportToken.SCOPE_NYSAVES_IMPORT):
-    """Create a token for ``user`` and return ``(row, plaintext)``.
+    """Create a ``scope`` token for ``user`` and return ``(row, plaintext)``.
 
-    Deletes the user's other tokens, so the old bookmarklet stops working.
+    Deletes the user's other tokens for that scope, so the old bookmarklet
+    stops working; tokens for other scopes are untouched.
     """
     secret = secrets.token_urlsafe(32)
     token = TOKEN_PREFIX + secret
     now = timezone.now()
     with transaction.atomic():
-        ImportToken.objects.filter(user=user).delete()
+        ImportToken.objects.filter(user=user, scope=scope).delete()
         row = ImportToken.objects.create(
             user=user, created_by=created_by, scope=scope,
             token_hash=hash_token(token), hint=secret[:HINT_LENGTH],
             created_at=now, expires_at=now + timedelta(days=settings.IMPORT_TOKEN_DAYS),
         )
-    logger.info('Import token %s issued for user %s by user %s',
-                row.pk, user.pk, getattr(created_by, 'pk', None))
+    logger.info('Import token %s (%s) issued for user %s by user %s',
+                row.pk, scope, user.pk, getattr(created_by, 'pk', None))
     return row, token
 
 
-def revoke(user, revoked_by):
-    """Revoke the user's active tokens; return how many were revoked."""
-    count = ImportToken.objects.filter(user=user, revoked_at__isnull=True).update(
+def revoke(user, revoked_by, scope=ImportToken.SCOPE_NYSAVES_IMPORT):
+    """Revoke the user's active ``scope`` token; return how many were revoked."""
+    count = ImportToken.objects.filter(user=user, scope=scope, revoked_at__isnull=True).update(
         revoked_at=timezone.now())
     if count:
-        logger.info('Import tokens revoked for user %s by user %s (%d)',
-                    user.pk, getattr(revoked_by, 'pk', None), count)
+        logger.info('Import tokens (%s) revoked for user %s by user %s (%d)',
+                    scope, user.pk, getattr(revoked_by, 'pk', None), count)
     return count
 
 
@@ -89,9 +92,9 @@ def revoke_for_password_change(user):
     return count
 
 
-def current(user):
-    """The user's token row (usable or not), or None."""
-    return ImportToken.objects.filter(user=user).first()
+def current(user, scope=ImportToken.SCOPE_NYSAVES_IMPORT):
+    """The user's ``scope`` token row (usable or not), or None."""
+    return ImportToken.objects.filter(user=user, scope=scope).first()
 
 
 def _creator_still_allowed(row):

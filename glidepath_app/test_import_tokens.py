@@ -25,6 +25,7 @@ from django.utils import timezone
 
 from . import import_tokens
 from .auth import SIGNED_IN_AT_KEY
+from .bookmarklet_testing import code_string, page_code
 from .models import AccountUpload, ImportToken, User
 from .test_auth import BASE_URL, PASSWORD, local_user
 from .test_config import load_settings
@@ -43,8 +44,7 @@ def submit(client, token, positions=POSITIONS, account_number="A1"):
 
 def bookmarklet_token(html):
     """The token the Send bookmarklet carries (escapejs-encoded in the page)."""
-    match = re.search(r'var T="([^"]*)"', html)
-    return json.loads('"' + match.group(1) + '"') if match else None
+    return code_string(page_code(html, "bm-post-code"), "T")
 
 
 def every_stored_value():
@@ -232,7 +232,7 @@ class ImportPageTests(TestCase):
         with self.settings(ALLOWED_HOSTS=["testserver", "evil.example"]):
             body = self.client.post(self.url, {"create": "1", "current_password": PASSWORD},
                                     HTTP_HOST="evil.example").content.decode()
-        self.assertIn(f'U="{SUBMIT_URL}"', body.replace("\\u002D", "-"))
+        self.assertEqual(code_string(page_code(body, "bm-post-code"), "U"), SUBMIT_URL)
         self.assertNotIn("evil.example", body)
 
     def test_create_needs_the_current_password(self):

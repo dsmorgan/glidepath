@@ -1,0 +1,24 @@
+{# Wires bookmarklet links (a[data-code]) and Copy code buttons (#128). #}
+<script>
+    // Wire the draggable links from the textarea code (avoids HTML-attribute escaping of the JS).
+    document.querySelectorAll('a[data-code]').forEach(function (link) {
+        var code = document.getElementById(link.getAttribute('data-code'));
+        if (code) link.setAttribute('href', code.value);
+    });
+
+    // One-click "Copy code" — copies the bookmarklet's javascript: code to the clipboard.
+    document.querySelectorAll('.js-copy-code').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+            var code = document.getElementById(btn.getAttribute('data-copy'));
+            if (!code) return;
+            var label = btn.textContent;
+            function flash(msg) { btn.textContent = msg; setTimeout(function () { btn.textContent = label; }, 1500); }
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(code.value).then(function () { flash('Copied!'); },
+                                                               function () { code.select(); flash('Select + ⌘C'); });
+            } else {
+                code.select(); document.execCommand && document.execCommand('copy'); flash('Copied!');
+            }
+        });
+    });
+</script>

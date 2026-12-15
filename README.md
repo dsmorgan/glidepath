@@ -95,6 +95,7 @@ docker-compose run --rm web python manage.py test
 ### Account Management
 - Upload account position CSV files (Fidelity, E-Trade formats)
 - Import NY 529 (NYSaves) holdings with a bookmarklet; see [Importing NYSaves holdings](#importing-nysaves-holdings)
+- Import every Fidelity account from the Positions page with a bookmarklet (not yet tested on the real page); see [Importing Fidelity holdings with a bookmarklet](#importing-fidelity-holdings-with-a-bookmarklet)
 - Track holdings with real-time pricing data
 - View portfolio analysis and allocation vs. target
 - Map positions to asset categories
@@ -115,7 +116,7 @@ docker-compose run --rm web python manage.py test
 - **Login throttling**: five failed attempts for one username from one address lock that pair out for 15 minutes; 50 failures for one username from any addresses within an hour lock the username on browsers it hasn't signed in from
 - **Role-Based Access**: Administrator and User roles with appropriate permissions
 - **Session Management**: Configurable session timeouts; a password change signs out your other sessions
-- **Bookmarklet import tokens**: stored only as a hash, expire after 90 days, revocable, and good only for the NYSaves import
+- **Bookmarklet import tokens**: stored only as a hash, expire after 90 days, revocable, and each good only for one source's import (NYSaves or Fidelity)
 
 ## Configuration
 
@@ -134,7 +135,7 @@ fill it in. Compose reads `.env` and passes the values to the container.
 | `GLIDEPATH_ALLOWED_HOSTS` | `localhost,127.0.0.1,[::1]` in development | Comma-separated host names or IPs the app answers to. Required when `GLIDEPATH_DEBUG=false`. |
 | `GLIDEPATH_CSRF_TRUSTED_ORIGINS` | empty | Comma-separated origins, such as `https://glidepath.example.com`. |
 | `GLIDEPATH_BASE_URL` | empty (the request's host in development) | The site's public URL, such as `https://glidepath.example.com`. Builds the OIDC redirect URI and the bookmarklet submit URL. With `GLIDEPATH_DEBUG=false`, OIDC sign-in and the Send bookmarklet stay off until you set it. |
-| `GLIDEPATH_IMPORT_TOKEN_DAYS` | `90` | Days a NYSaves bookmarklet import token stays valid after you create it, from 1 to 365. Changing it affects only tokens created afterward. |
+| `GLIDEPATH_IMPORT_TOKEN_DAYS` | `90` | Days a bookmarklet import token stays valid after you create it, from 1 to 365. Changing it affects only tokens created afterward. |
 | `GLIDEPATH_TRUSTED_PROXY_COUNT` | `0` | How many reverse proxies append to `X-Forwarded-For`, usually `1`. Login throttling uses the client address the outermost proxy saw. |
 | `GLIDEPATH_DB_PATH` | `db.sqlite3` in the source tree | SQLite file. `compose.prod.yml` fixes it at `/data/db.sqlite3` on a named volume and ignores the `.env` value. |
 | `GLIDEPATH_HSTS_SECONDS` | `0` | HSTS max-age in seconds. Off by default because the HTTPS proxy usually sends HSTS. |
@@ -328,6 +329,11 @@ the old image.
    `https://glidepath.example.com/healthz`.
 
 #### Upgrade
+
+Release note (generic bookmarklet endpoint, #128, ADR-0014): run `migrate`
+(migration 0041 allows one import token per source). Existing NYSaves Send
+bookmarklets and tokens keep working unchanged. Fidelity has its own token,
+created on the Fidelity import page; a NYSaves token doesn't work there.
 
 Release note (bookmarklet import tokens, #104): **create a new import token
 and drag the Send bookmarklet again.** Migration 0040 deletes the old import
@@ -851,6 +857,29 @@ and do nothing else:
   the tokens they created for other users.
 - A disabled user's token stops working. Logs record token and user ids,
   never the token.
+
+### Importing Fidelity holdings with a bookmarklet
+
+The Fidelity import page (Accounts → **Fidelity**, at `/import/fidelity/`)
+offers a **Send Fidelity → Glidepath** bookmarklet. On Fidelity's Positions
+page for all accounts, it reads each account's positions, shows the accounts
+and position counts it found, and after you choose **OK** sends them in one
+import. Each account's positions become its current holdings, valued as of
+the import; sending again the same day replaces that import.
+
+It needs its own import token, created on the Fidelity page the same way as
+the NYSaves one; a token works only for the source it was created for.
+
+**It hasn't been tested on Fidelity's real page yet.** It looks for a table
+with Symbol, Quantity and Current Value columns and rows naming each account
+number, and it sends nothing when it can't find them. It then offers to copy
+a page outline (the column names and the shape of the first rows, with every
+letter and digit replaced) that helps fix it. Until it works, download
+Fidelity's positions CSV and upload it on the Accounts page.
+
+To change a bookmarklet, edit `glidepath_app/static/bookmarklets/<name>.js`,
+run `python manage.py build_bookmarklets`, and commit both the source and
+`built/<name>.txt`; the tests fail when they don't match.
 
 ### API Keys
 

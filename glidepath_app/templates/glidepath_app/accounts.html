@@ -76,6 +76,12 @@
             </div>
         </form>
 
+        <p id="bookmarklet-links" class="mt-3 text-sm text-gray-600">
+            Or import straight from the site with a bookmarklet:
+            <a href="{% url 'nysaves_import' %}" class="text-indigo-600 hover:text-indigo-900 font-medium">NYSaves</a> ·
+            <a href="{% url 'bookmarklet_import' 'fidelity' %}" class="text-indigo-600 hover:text-indigo-900 font-medium">Fidelity (not yet tested)</a>
+        </p>
+
         <!-- NY 529 (NYSaves) format help -->
         <details class="mt-4 text-sm text-gray-600">
             <summary class="cursor-pointer font-medium text-gray-700">NY 529 (NYSaves) CSV format</summary>

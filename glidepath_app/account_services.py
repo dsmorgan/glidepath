@@ -199,6 +199,27 @@ def import_fidelity_csv(file_obj, user: User, filename: str) -> AccountUpload:
         raise ValueError("No valid position data found in CSV file")
 
     as_of, as_of_source = file_dates.file_as_of(file_datetime)
+    return _store_fidelity_rows(valid_rows, user, filename, file_datetime, as_of, as_of_source)
+
+
+@transaction.atomic
+def ingest_fidelity_rows(rows, user: User, filename: str) -> AccountUpload:
+    """Store Fidelity positions sent by the bookmarklet (#128).
+
+    ``rows`` are mappings with the positions CSV's column names, so they go
+    through the same filter and storage as ``import_fidelity_csv``. The page
+    has no export date, so the holdings are as of the import (``upload``), and
+    a new import replaces an earlier same-day one of the same accounts.
+    """
+    valid_rows = [row for row in rows if is_valid_position_row(row)]
+    if not valid_rows:
+        raise ValueError("No valid position data found")
+    return _store_fidelity_rows(valid_rows, user, filename, 'Bookmarklet import',
+                                timezone.now(), 'upload')
+
+
+def _store_fidelity_rows(valid_rows, user, filename, file_datetime, as_of, as_of_source):
+    """Create the upload and positions; call inside the importer's transaction."""
     # A file can hold several accounts; an identical re-export replaces the
     # earlier upload, other accounts' uploads stay.
     replaced = replace_superseded_uploads(
