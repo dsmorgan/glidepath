@@ -6,10 +6,22 @@ withdrawal period, in two phases:
   Accumulation (year t < years_to_enrollment):
       balance[t+1] = balance[t] * (1 + r) + annual_contribution
   Withdrawal (years_to_enrollment <= t < years_to_enrollment + college_duration):
-      balance[t+1] = balance[t] * (1 + r) - annual_withdrawal
+      balance[t+1] = (balance[t] - annual_withdrawal) * (1 + r)   if that is > 0
+      balance[t+1] =  balance[t] - annual_withdrawal              otherwise
+
+Tuition is paid at the start of each enrollment year, so the withdrawal comes
+off before that year's growth. Contributions are made at the end of the year.
+Growth applies only to a positive balance: once the account runs dry, unpaid
+tuition accumulates at face value (a negative balance earns and costs nothing),
+so a negative balance is exactly the unpaid tuition.
+
+For a student already enrolled, this year's tuition is assumed to be still
+unpaid, so the first projected step withdraws it.
 
 `years_to_enrollment` may be negative (student already enrolled), in which case
 the accumulation phase is empty and only the remaining school years are projected.
+Once `years_to_enrollment <= -college_duration` the student has graduated and
+nothing more is projected.
 
 This is the deterministic analogue of monte_carlo.py for retirement; a probabilistic
 education projection can be layered on later (spec section 12.4).
@@ -47,7 +59,9 @@ def _project(current_balance: Decimal, years_to_enrollment: int, college_duratio
             balance = balance * (Decimal("1") + rate) + annual_contribution
             phases.append("accumulation")
         else:
-            balance = balance * (Decimal("1") + rate) - annual_withdrawal
+            balance = balance - annual_withdrawal
+            if balance > 0:
+                balance = balance * (Decimal("1") + rate)
             phases.append("withdrawal")
         balances.append(balance)
     return balances, phases
@@ -75,12 +89,36 @@ def calculate_required_contribution(current_balance, years_to_enrollment, colleg
         return balances[-1]
 
     e0 = end_balance(Decimal("0"))
-    e1 = end_balance(Decimal("1"))
-    slope = e1 - e0
+    if e0 >= 0:
+        return Decimal("0")
+
+    # While no trial balance runs dry, the end balance is affine in the
+    # contribution, so two evaluations give the exact answer. Growth applies only
+    # to positive balances, so the affine solve can be wrong when a trial point
+    # goes negative; verify it and fall back to bisection (the end balance never
+    # decreases as the contribution rises).
+    tolerance = Decimal("0.005")
+    slope = end_balance(Decimal("1")) - e0
     if slope == 0:
         return None
-    required = -e0 / slope
-    return required if required > 0 else Decimal("0")
+    candidate = -e0 / slope
+    if abs(end_balance(candidate)) < tolerance:
+        return candidate
+
+    low, high = Decimal("0"), Decimal("1")
+    for _ in range(200):
+        if end_balance(high) >= 0:
+            break
+        low, high = high, high * 2
+    else:
+        return None
+    for _ in range(100):
+        mid = (low + high) / 2
+        if end_balance(mid) >= 0:
+            high = mid
+        else:
+            low = mid
+    return high
 
 
 def calculate_education_projection(portfolio) -> dict:
@@ -140,9 +178,11 @@ def calculate_education_projection(portfolio) -> dict:
     remaining_college_years = phases.count("withdrawal")
     remaining_withdrawals = annual_withdrawal * Decimal(remaining_college_years)
     total_withdrawals = annual_withdrawal * Decimal(college_duration)
-    enrolled = years_to_enrollment < 0
     # Enrollment happened at years_to_enrollment == 0, so -1 => 2nd year, etc.
-    current_college_year = min(college_duration, 1 - years_to_enrollment) if enrolled else None
+    # Past the final enrollment year the student has graduated, not enrolled.
+    graduated = years_to_enrollment <= -college_duration
+    enrolled = years_to_enrollment < 0 and not graduated
+    current_college_year = 1 - years_to_enrollment if enrolled else None
     shortfall = any(b < 0 for b in balances)
     funding_gap = _money(-balances[-1]) if balances and balances[-1] < 0 else 0.0
 
@@ -163,6 +203,7 @@ def calculate_education_projection(portfolio) -> dict:
         "remaining_withdrawals": _money(remaining_withdrawals),
         "remaining_college_years": remaining_college_years,
         "enrolled": enrolled,
+        "graduated": graduated,
         "current_college_year": current_college_year,
         "funding_gap": funding_gap,
         "shortfall": shortfall,

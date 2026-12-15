@@ -1,5 +1,5 @@
 {% extends 'glidepath_app/base.html' %}
-{% load humanize %}
+{% load humanize money %}
 {% block title %}Glidepath - Retirement Modeling{% endblock %}
 {% block content %}
 <div class="bg-white shadow rounded-lg p-8">
@@ -64,7 +64,13 @@
         <div class="grid grid-cols-1 md:grid-cols-5 gap-4">
             <div>
                 <p class="text-sm text-gray-600">Current Balance</p>
-                <p class="text-xl font-bold text-indigo-600 font-mono">${{ balance_info.total_balance|floatformat:2|intcomma }}</p>
+                <p class="text-xl font-bold text-indigo-600 font-mono">{{ balance_info.total_balance|dollars }}</p>
+                {% if balance_info.pending_total %}
+                <p class="text-xs text-gray-500 mt-1">Includes {{ balance_info.pending_total|dollars }} pending activity (not allocated)</p>
+                {% endif %}
+                {% if balance_info.unmapped_negative_total %}
+                <p class="text-xs text-gray-500 mt-1">Includes {{ balance_info.unmapped_negative_total|dollars }} unmapped negative balance (not allocated)</p>
+                {% endif %}
                 {% if balance_info.upload_date %}
                 <p class="text-xs text-gray-500 mt-1">
                     As of {{ balance_info.upload_date|date:"M d, Y" }}
@@ -244,7 +250,7 @@
                 {% else %}
                 <p class="text-sm text-gray-600">Expected Balance at Retirement</p>
                 <p class="text-2xl font-bold text-blue-600 font-mono">${{ simulation_results.expected_balance_at_retirement|floatformat:2|intcomma }}</p>
-                <p class="text-xs text-gray-500 mt-1">Median across all simulations</p>
+                <p class="text-xs text-gray-500 mt-1">Median across all simulations; start of first withdrawal year (age {{ simulation_results.expected_balance_at_retirement_age }})</p>
                 {% endif %}
             </div>
             <div class="bg-orange-50 p-4 rounded-lg">

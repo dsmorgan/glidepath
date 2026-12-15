@@ -19,6 +19,8 @@ class AuthenticationMiddleware:
             reverse('login'),
             # Token-authenticated cross-origin endpoint (bookmarklet holdings import).
             reverse('nysaves_import_submit'),
+            # Health check for uptime monitors; returns no data (see health.py).
+            reverse('healthz'),
         ]
 
         # Check if current path requires authentication
