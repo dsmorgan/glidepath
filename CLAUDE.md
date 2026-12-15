@@ -536,7 +536,7 @@ Multi-account-type / 529 coverage (same file):
 - **AccessControlTests** — owner-only scoping (IDOR hardening) on portfolio/upload routes
 - **MonteCarloRetirementTimingTests** — simulation for users at/past retirement age (drawdown starts now, both withdrawal modes) and contribution totals matching the simulated deposits
 - **BalanceInfoUnmappedTests** — `get_balance_info` reports positions without a category ("Unknown" and "Other") as unmapped, never cash-like symbols
-- **ModelingViewTests** — unmapped positions warn without blocking the simulation; a lifespan before retirement age is a form error
+- **ModelingViewTests** — unmapped positions warn without blocking the simulation; retiree labels render with the `json_script` chart payload; a lifespan before retirement age is a form error
 - **RuleImportAtomicityTests** — failed rule imports leave no RuleSet; bad percent (including NaN/Infinity) or age cells give a friendly error, not a 500
 - **RebalanceRoundingTests** — rebalance totals are summed in whole cents so a netted plan reports balanced
 - **HistoryTests** — year-end value XOR constraint and account-beats-symbol precedence, cash-flow attribution, flow-adjusted benchmark math, History page CRUD + admin-only benchmark gating, `capture_year_end_values` window/idempotency, chart-payload XSS hardening

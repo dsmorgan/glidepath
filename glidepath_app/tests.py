@@ -2346,6 +2346,19 @@ class ModelingViewTests(TestCase):
         self.assertIn("Funds page", warnings[0])
         self.assertContains(resp, "ZZZ (ACC1)")
 
+    def test_retiree_results_render_with_chart_payload(self):
+        self.pf.year_born = datetime.now().year - 70  # past retirement age 65
+        self.pf.save()
+        resp = self._post()
+        self.assertEqual(resp.context["errors"], [])
+        self.assertTrue(resp.context["simulation_results"]["already_retired"])
+        content = resp.content.decode()
+        self.assertIn("Balance Today", content)
+        self.assertIn("First year (inflation-adjusted after)", content)
+        self.assertIn("ZZZ (ACC1)", content)  # warning block renders too
+        payload = _json_script_payload(content, "monte-carlo-chart-data")
+        self.assertEqual(payload["percentile_50"][0][0], 70)
+
     def test_lifespan_before_retirement_is_friendly_error(self):
         resp = self._post(expected_lifespan="60")  # retirement age is 65
         self.assertEqual(resp.status_code, 200)
