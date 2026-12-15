@@ -6,8 +6,8 @@ list of element specs: ``{"tag", "role", "attrs", "text", "children"}``,
 plain strings for text, and ``{"comment": "..."}`` for HTML comments. The
 fake DOM supports the selectors the bookmarklets use: tag names, ``*``,
 ``.class`` and ``[attr=value]``, in comma lists. It records ``alert``,
-``confirm`` (answered from ``confirms``, default OK), ``fetch`` bodies and
-clipboard writes.
+``confirm`` (answered from ``confirms``, default OK), ``fetch`` URLs and
+bodies (answered from ``responses``) and clipboard writes.
 
 Tests that use it skip when ``node`` isn't on PATH (GitHub's runners have it).
 """
@@ -75,7 +75,9 @@ globalThis.confirm = m => { out.confirms.push(String(m)); return answers.length 
 globalThis.fetch = (url, opts) => {
   out.urls.push(url);
   out.posts.push(JSON.parse(opts.body));
-  return Promise.resolve({json: () => Promise.resolve(input.response || {ok: true, matched: 1})});
+  const reply = (input.responses || []).length ? input.responses.shift()
+    : JSON.parse(opts.body).preview ? {ok: true, preview: true} : {ok: true, matched: 1};
+  return Promise.resolve({json: () => Promise.resolve(reply)});
 };
 Object.defineProperty(globalThis, 'navigator', {value: {clipboard: {writeText: t => {
   out.copied.push(t); return Promise.resolve(); }}}});
@@ -85,11 +87,13 @@ setTimeout(() => process.stdout.write(JSON.stringify(out)), 50);
 """
 
 
-def run(code, body, confirms=(), response=None, path='/'):
+def run(code, body, confirms=(), responses=(), path='/'):
+    """``responses`` answer the fetches in order; after them a preview gets
+    {ok, preview} and anything else {ok, matched: 1}."""
     proc = subprocess.run(
         [NODE, '-e', HARNESS],
         input=json.dumps({'code': code, 'body': body, 'confirms': list(confirms),
-                          'response': response, 'path': path}),
+                          'responses': list(responses), 'path': path}),
         capture_output=True, text=True, timeout=30)
     if proc.returncode:
         raise AssertionError(f'node failed: {proc.stderr}')

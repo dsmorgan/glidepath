@@ -32,12 +32,21 @@ holdings for whatever the token's scope allows.
 - **One shape for every source.** The body is
   `{token, accounts: [{account_number, account_name, positions}]}`; a
   source's positions use its CSV's column names. The NYSaves single-account
-  shape stays accepted. Every account needs a non-blank, unique number (#188).
+  shape stays accepted for NYSaves only. Every account needs a non-blank,
+  unique number (#188), and a post holds at most 50 accounts and 1,000
+  positions.
 - **A token per source.** Each source has its own scope
   (`ImportToken.SCOPE_*`), and a user has at most one token per scope
   (database constraint). A token stolen through one site's page can import
   only that site's holdings. Creating, replacing, and revoking a token happen
   on that source's import page; a password change revokes all of them.
+- **A source can't take another institution's accounts.** Each source has an
+  upload type. When any submitted account number already belongs to the
+  token's user under another institution (an `Account` row, or positions
+  from another upload type), the endpoint refuses the whole post and stores
+  nothing. Without this, a token for one site could rewrite another
+  institution's accounts by sending their numbers, which defeats the
+  per-source scope. CSV uploads don't have this check yet (#198).
 - **Versioned sources, committed builds.** Each bookmarklet is readable
   JavaScript in `static/bookmarklets/<name>.js`. `manage.py
   build_bookmarklets` writes its `javascript:` URL to
@@ -60,7 +69,12 @@ holdings for whatever the token's scope allows.
   can't use template literals or line continuations.
 - A bookmarklet that reads a site's live page still breaks when the site
   changes. The Fidelity bookmarklet shows what it found before it sends and
-  sends nothing when it can't read the page.
+  sends nothing when it can't read the page. It first posts a preview, which
+  stores nothing, so the confirmation can name accounts in the latest
+  Fidelity export that the send leaves out (they keep their earlier
+  holdings).
+- An account that really moves between institutions with the same number
+  can't be imported by bookmarklet until its old positions are deleted.
 
 Revisit if a source needs a body over 64 KB, or if token management per site
 becomes the reason family members stop updating.

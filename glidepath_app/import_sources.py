@@ -4,23 +4,28 @@
 
     {token, accounts: [{account_number, account_name, positions: [{...}]}]}
 
-or the NYSaves Send bookmarklet's original single-account shape,
+or, for NYSaves only, the Send bookmarklet's original single-account shape
 ``{token, account_number, account_name, positions}``, which existing
 bookmarklets still post. Each source maps a position's fields onto its
 importer's CSV columns and runs the same importer a CSV upload does, so a
 bookmarklet import is stored, replaced (#120) and valued exactly like one.
 
-Each source has its own token scope: a token works only for the source it
-was created for.
+Each source has its own token scope, and a source's import may only touch
+account numbers that are new to the user or already that source's
+(``institution_conflicts``), so a token for one source can't take over
+another institution's accounts. ``"preview": true`` checks a body and
+reports what it would do without storing anything.
 """
 
 from dataclasses import dataclass
 from typing import Callable
 
+from django.utils import timezone
+
 from .account_services import (
     clean_account_number, describe_unvalued, ingest_fidelity_rows, ingest_nysaves_rows,
 )
-from .models import ImportToken
+from .models import Account, AccountPosition, AccountUpload, ImportToken
 
 NO_ACCOUNT_NUMBER = (
     "No account number found on the page. Open an account's holdings view and try again."
@@ -28,6 +33,9 @@ NO_ACCOUNT_NUMBER = (
 # AccountPosition.account_number and account_name lengths.
 MAX_ACCOUNT_NUMBER = 50
 MAX_ACCOUNT_NAME = 200
+# Far more than a family's accounts; the 64 KB body cap is the other bound.
+MAX_ACCOUNTS = 50
+MAX_POSITIONS = 1000
 
 
 class PayloadError(ValueError):
@@ -52,18 +60,25 @@ def text(value) -> str:
     return ''
 
 
-def submitted_accounts(payload: dict) -> list:
+def submitted_accounts(payload: dict, single_account_shape: bool = False) -> list:
     """The accounts in a request body, checked; raises PayloadError.
 
-    Every account needs a non-blank account number (#188) that appears only
-    once, and at least one position object.
+    Every account needs a non-blank account number (#188, cleaned with
+    ``clean_account_number``) that appears only once, and at least one
+    position object; a body holds at most MAX_ACCOUNTS accounts and
+    MAX_POSITIONS positions. ``single_account_shape`` also accepts the
+    original NYSaves body.
     """
     if 'accounts' in payload:
         accounts = payload['accounts']
         if not isinstance(accounts, list) or not accounts:
             raise PayloadError('No accounts provided.')
-    else:
+    elif single_account_shape:
         accounts = [{key: payload.get(key) for key in ('account_number', 'account_name', 'positions')}]
+    else:
+        raise PayloadError('No accounts provided.')
+    if len(accounts) > MAX_ACCOUNTS:
+        raise PayloadError(f'Too many accounts: send at most {MAX_ACCOUNTS} at a time.')
     result, seen = [], set()
     for account in accounts:
         if not isinstance(account, dict):
@@ -84,7 +99,57 @@ def submitted_accounts(payload: dict) -> list:
         if not all(isinstance(p, dict) for p in positions):
             raise PayloadError('Each position must be an object.')
         result.append(SubmittedAccount(number, name, positions))
+    if sum(len(a.positions) for a in result) > MAX_POSITIONS:
+        raise PayloadError(f'Too many positions: send at most {MAX_POSITIONS} at a time.')
     return result
+
+
+def last4(number: str) -> str:
+    return number[-4:]
+
+
+def institution_conflicts(user, upload_type: str, numbers) -> list:
+    """The submitted numbers this user already holds under another institution.
+
+    An Account row with a different ``institution``, or a position in an
+    upload of another type, makes a number another source's; importing it
+    here would make this source's upload the account's current snapshot
+    (ADR-0012) and flip ``Account.institution``.
+    """
+    numbers = set(numbers)
+    taken = set(Account.objects.filter(user=user, account_number__in=numbers)
+                .exclude(institution=upload_type).values_list('account_number', flat=True))
+    taken |= set(AccountPosition.objects.filter(upload__user=user, account_number__in=numbers)
+                 .exclude(upload__upload_type=upload_type)
+                 .values_list('account_number', flat=True).distinct())
+    return sorted(taken)
+
+
+def conflict_error(conflicts) -> str:
+    endings = ', '.join(last4(n) for n in conflicts)
+    return (f"Nothing was imported: Glidepath already has account(s) ending {endings} from "
+            "another institution. Check that you're on the right site.")
+
+
+def omitted_from_latest_export(user, upload_type: str, numbers):
+    """Accounts in the user's latest dated export of this source that a post
+    leaves out, as (masked endings, export) or ([], None). Not an error: the
+    left-out accounts keep their earlier holdings."""
+    export = (AccountUpload.objects.filter(user=user, upload_type=upload_type, as_of_source='file')
+              .order_by('-as_of', '-upload_datetime').first())
+    if export is None:
+        return [], None
+    held = set(export.positions.values_list('account_number', flat=True))
+    return sorted(last4(n) for n in held - set(numbers)), export
+
+
+def omitted_note(label, endings, export) -> str:
+    if not endings:
+        return ''
+    local = timezone.localtime(export.as_of)
+    day = f"{local:%b} {local.day}, {local.year}"
+    return (f"Your latest {label} export ({day}) also has account(s) ending {', '.join(endings)}; "
+            "this import leaves them out, so they keep their earlier holdings.")
 
 
 def _rows(accounts, fields):
@@ -156,15 +221,18 @@ def _ingest_fidelity(accounts, user) -> dict:
 class ImportSource:
     slug: str
     label: str
-    scope: str
+    scope: str           # the ImportToken scope that may post here
+    upload_type: str     # AccountUpload.upload_type and Account.institution it writes
     template: str
     send_bookmarklet: str
     ingest: Callable
+    single_account_shape: bool = False  # accept the pre-#128 NYSaves body
 
 
 SOURCES = {
-    'nysaves': ImportSource('nysaves', 'NYSaves', ImportToken.SCOPE_NYSAVES_IMPORT,
-                            'glidepath_app/nysaves_import.html', 'nysaves-send', _ingest_nysaves),
-    'fidelity': ImportSource('fidelity', 'Fidelity', ImportToken.SCOPE_FIDELITY_IMPORT,
+    'nysaves': ImportSource('nysaves', 'NYSaves', ImportToken.SCOPE_NYSAVES_IMPORT, 'nysaves',
+                            'glidepath_app/nysaves_import.html', 'nysaves-send', _ingest_nysaves,
+                            single_account_shape=True),
+    'fidelity': ImportSource('fidelity', 'Fidelity', ImportToken.SCOPE_FIDELITY_IMPORT, 'fidelity',
                              'glidepath_app/fidelity_import.html', 'fidelity-send', _ingest_fidelity),
 }

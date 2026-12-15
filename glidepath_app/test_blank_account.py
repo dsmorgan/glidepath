@@ -12,7 +12,7 @@ from django.urls import reverse
 
 from . import bookmarklet_testing, import_tokens
 from .account_services import parse_nysaves_csv
-from .models import Account, AccountPosition, AccountUpload, User
+from .models import Account, AccountPosition, AccountUpload, ImportToken, User
 from .test_auth import BASE_URL, PASSWORD, local_user
 from .tests import _csv_file
 from .views import NO_ACCOUNT_NUMBER
@@ -31,7 +31,7 @@ def nothing_stored(test):
 class SubmitBlankAccountTests(TestCase):
     def setUp(self):
         self.user = User.objects.create(username="bm", email="bm@example.com")
-        _row, self.token = import_tokens.issue(self.user, created_by=self.user)
+        _row, self.token = import_tokens.issue(self.user, created_by=self.user, scope=ImportToken.SCOPE_NYSAVES_IMPORT)
 
     def post(self, body):
         return self.client.post(reverse("nysaves_import_submit"), content_type="text/plain",

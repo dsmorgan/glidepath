@@ -46,7 +46,7 @@ def hash_token(token):
     return hashlib.sha256(token.encode('utf-8')).hexdigest()
 
 
-def issue(user, created_by, scope=ImportToken.SCOPE_NYSAVES_IMPORT):
+def issue(user, created_by, scope):
     """Create a ``scope`` token for ``user`` and return ``(row, plaintext)``.
 
     Deletes the user's other tokens for that scope, so the old bookmarklet
@@ -67,7 +67,7 @@ def issue(user, created_by, scope=ImportToken.SCOPE_NYSAVES_IMPORT):
     return row, token
 
 
-def revoke(user, revoked_by, scope=ImportToken.SCOPE_NYSAVES_IMPORT):
+def revoke(user, revoked_by, scope):
     """Revoke the user's active ``scope`` token; return how many were revoked."""
     count = ImportToken.objects.filter(user=user, scope=scope, revoked_at__isnull=True).update(
         revoked_at=timezone.now())
@@ -92,7 +92,7 @@ def revoke_for_password_change(user):
     return count
 
 
-def current(user, scope=ImportToken.SCOPE_NYSAVES_IMPORT):
+def current(user, scope):
     """The user's ``scope`` token row (usable or not), or None."""
     return ImportToken.objects.filter(user=user, scope=scope).first()
 

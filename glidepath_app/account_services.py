@@ -86,7 +86,7 @@ def is_valid_position_row(row: dict) -> bool:
         return False
 
     # Must have account number
-    if not (row.get('Account Number') or '').strip():
+    if not clean_account_number(row.get('Account Number')):
         return False
 
     return True
@@ -225,7 +225,7 @@ def _store_fidelity_rows(valid_rows, user, filename, file_datetime, as_of, as_of
     # earlier upload, other accounts' uploads stay.
     replaced = replace_superseded_uploads(
         user, 'fidelity',
-        {(row.get('Account Number') or '').strip() for row in valid_rows},
+        {clean_account_number(row.get('Account Number')) for row in valid_rows},
         as_of, as_of_source, file_datetime)
     # Create AccountUpload record
     upload = AccountUpload.objects.create(
@@ -242,7 +242,7 @@ def _store_fidelity_rows(valid_rows, user, filename, file_datetime, as_of, as_of
     for row in valid_rows:
         AccountPosition.objects.create(
             upload=upload,
-            account_number=(row.get('Account Number') or '').strip(),
+            account_number=clean_account_number(row.get('Account Number')),
             account_name=(row.get('Account Name') or '').strip(),
             symbol=normalize_symbol(row.get('Symbol') or ''),
             description=(row.get('Description') or '').strip(),
@@ -281,7 +281,7 @@ def extract_account_info_etrade(lines: list) -> tuple:
     account_line = lines[2].strip()
 
     # Remove quotes and extract the account info
-    account_info = account_line.split(',')[0].strip().strip('"')
+    account_info = clean_account_number(account_line.split(',')[0].strip().strip('"'))
 
     # Full string is both account_number and account_name
     return (account_info, account_info)
@@ -474,15 +474,17 @@ def import_etrade_csv(file_obj, user: User, filename: str) -> AccountUpload:
 
 
 def clean_account_number(value) -> str:
-    """An account number with format characters removed, then stripped (#188).
+    """An account number with format and control characters removed, then stripped (#188).
 
     Drops every Unicode format character (category Cf: zero-width space,
-    joiners, word joiner, BOM), which ``str.strip()`` keeps, so a number made
-    only of them counts as blank. Returns '' for anything but a string.
+    joiners, bidi overrides such as U+202E, BOM), which ``str.strip()``
+    keeps, and every control character (Cc), so a number made only of them
+    counts as blank and none is stored or shown. Every importer uses it.
+    Returns '' for anything but a string.
     """
     if not isinstance(value, str):
         return ''
-    return ''.join(c for c in value if unicodedata.category(c) != 'Cf').strip()
+    return ''.join(c for c in value if unicodedata.category(c) not in ('Cf', 'Cc')).strip()
 
 
 def _parse_money(value: str):

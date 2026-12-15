@@ -16,7 +16,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from . import bookmarklet_testing, bookmarklets, import_tokens
-from .account_services import import_fidelity_csv
+from .account_services import import_etrade_csv, import_fidelity_csv
 from .bookmarklet_testing import code_string, page_code
 from .import_sources import FIDELITY_FIELDS, NO_ACCOUNT_NUMBER
 from .models import Account, AccountPosition, AccountUpload, ImportToken, User
@@ -191,6 +191,14 @@ class EndpointTests(TestCase):
             ({"accounts": [{**one, "account_number": "X" * 51}]}, "An account number is too long."),
             ({"accounts": [{**one, "positions": []}]}, "No positions provided."),
             ({"accounts": [{**one, "positions": ["x"]}]}, "Each position must be an object."),
+            # The single-account body is only for NYSaves' pre-#128 bookmarklets.
+            ({"account_number": "X00000001", "positions": one["positions"]}, "No accounts provided."),
+            ({"accounts": [{"account_number": f"X{i:08}", "positions": [{"symbol": "A"}]}
+                           for i in range(51)]}, "Too many accounts: send at most 50 at a time."),
+            ({"accounts": [{"account_number": f"X{i:08}", "positions": [{"symbol": "A"}] * 250}
+                           for i in range(4)] + [{"account_number": "X99999999",
+                                                  "positions": [{"symbol": "A"}]}]},
+             "Too many positions: send at most 1000 at a time."),
         ]
         for body, error in cases:
             with self.subTest(body=body):
@@ -211,6 +219,34 @@ class EndpointTests(TestCase):
         resp = self.fidelity(padding="x" * (64 * 1024))
         self.assertEqual(resp.status_code, 413)
         self.assertFalse(AccountUpload.objects.exists())
+        url = reverse("bookmarklet_import_submit", kwargs={"source": "fidelity"})
+        # Over Django's own 2.5 MB limit: still a 413 with CORS, not a bare 400.
+        resp = self.client.post(url, content_type="text/plain", data="x" * (3 * 1024 * 1024))
+        self.assertEqual(resp.status_code, 413)
+        self.assertEqual(resp["Access-Control-Allow-Origin"], "*")
+        # The declared length is checked before the body is read.
+        resp = self.client.post(url, content_type="text/plain", data="{}", CONTENT_LENGTH=str(10 ** 7))
+        self.assertEqual(resp.status_code, 413)
+
+    def test_at_the_caps(self):
+        accounts = [{"account_number": f"X{i:08}", "positions": [{"symbol": "A", "quantity": "1"}] * 20}
+                    for i in range(50)]
+        body = self.fidelity(accounts).json()
+        self.assertTrue(body["ok"], body)
+        self.assertEqual((body["accounts"], body["matched"]), (50, 1000))
+
+    def test_format_and_control_characters_are_removed_from_numbers(self):
+        accounts = [{**FIDELITY_ACCOUNTS[1], "account_number": "\u202eX0000\u200b0002\t"}]
+        body = self.fidelity(accounts).json()
+        self.assertTrue(body["ok"], body)
+        self.assertEqual(AccountPosition.objects.get().account_number, "X00000002")
+
+    def test_preview_stores_nothing(self):
+        body = self.fidelity(preview=True).json()
+        self.assertEqual(body, {"ok": True, "preview": True, "accounts": 2, "positions": 3,
+                                "omitted": [], "omitted_note": ""})
+        self.assertFalse(AccountUpload.objects.exists())
+        self.assertFalse(Account.objects.exists())
 
     def test_rows_without_a_symbol(self):
         accounts = [{**FIDELITY_ACCOUNTS[1], "positions": [
@@ -273,6 +309,13 @@ class TokenScopeTests(TestCase):
             ImportToken.objects.create(user=self.user, scope=FIDELITY, token_hash="0" * 64,
                                        hint="x", expires_at=timezone.now())
 
+    def test_scope_is_required(self):
+        for call in (lambda: import_tokens.issue(self.user, self.user),
+                     lambda: import_tokens.revoke(self.user, self.user),
+                     lambda: import_tokens.current(self.user)):
+            with self.assertRaises(TypeError):
+                call()
+
     def test_revoke_is_per_source_and_a_password_change_ends_all(self):
         _row, nysaves = import_tokens.issue(self.user, self.user, scope=NYSAVES)
         _row, fidelity = import_tokens.issue(self.user, self.user, scope=FIDELITY)
@@ -284,6 +327,149 @@ class TokenScopeTests(TestCase):
         self.user.save()
         self.assertIsNone(import_tokens.authenticate(nysaves, NYSAVES))
         self.assertIsNone(import_tokens.authenticate(fidelity, FIDELITY))
+
+
+def fidelity_csv(accounts, date_line='"Date downloaded Nov-08-2025 7:54 p.m ET"'):
+    """A dated Fidelity positions CSV: accounts are (number, symbol) pairs."""
+    lines = ["Account Number,Account Name,Symbol,Description,Quantity,Last Price,Current Value"]
+    lines += [f"{a},Acct,{s},{s} FUND,10,$1.00,$10.00" for a, s in accounts]
+    lines += ["", date_line]
+    return SimpleUploadedFile("f.csv", "\n".join(lines).encode())
+
+
+NYSAVES_POSITIONS = [{"portfolio_name": "Income Portfolio", "units": "1", "unit_price": "1"}]
+
+
+class InstitutionTests(TestCase):
+    """A token for one source can't touch another institution's accounts (M1)."""
+
+    def setUp(self):
+        self.user = User.objects.create(username="bm", email="bm@example.com")
+        _row, self.fidelity_token = import_tokens.issue(self.user, self.user, scope=FIDELITY)
+        _row, self.nysaves_token = import_tokens.issue(self.user, self.user, scope=NYSAVES)
+
+    def snapshot(self):
+        return (sorted(AccountUpload.objects.values_list("id", flat=True)),
+                sorted(Account.objects.values_list("account_number", "institution")))
+
+    def assertRefused(self, resp, ending, before):
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn(f"account(s) ending {ending} from another institution", resp.json()["error"])
+        self.assertEqual(resp["Access-Control-Allow-Origin"], "*")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_fidelity_token_cant_take_a_nysaves_account(self):
+        post(self.client, "nysaves", {"token": self.nysaves_token, "account_number": "N-0001",
+                                      "positions": NYSAVES_POSITIONS})
+        before = self.snapshot()
+        for preview in (False, True):
+            with self.subTest(preview=preview):
+                resp = post(self.client, "fidelity", {
+                    "token": self.fidelity_token, "preview": preview, "accounts": [
+                        FIDELITY_ACCOUNTS[0],
+                        {"account_number": "N-0001", "positions": [{"symbol": "VTI", "current_value": "1"}]}]})
+                self.assertRefused(resp, "0001", before)
+        self.assertEqual(Account.objects.get(account_number="N-0001").institution, "nysaves")
+
+    def test_nysaves_token_cant_take_a_fidelity_account(self):
+        import_fidelity_csv(fidelity_csv([("X00000001", "VTI")]), self.user, "f.csv")
+        before = self.snapshot()
+        resp = post(self.client, "nysaves", {"token": self.nysaves_token, "account_number": "X00000001",
+                                             "positions": NYSAVES_POSITIONS})
+        self.assertRefused(resp, "0001", before)
+
+    def test_positions_of_another_upload_type_count_without_an_account_row(self):
+        import_fidelity_csv(fidelity_csv([("X00000001", "VTI")]), self.user, "f.csv")
+        Account.objects.all().delete()
+        before = self.snapshot()
+        resp = post(self.client, "nysaves", {"token": self.nysaves_token, "accounts": [
+            {"account_number": "X00000001", "positions": NYSAVES_POSITIONS}]})
+        self.assertRefused(resp, "0001", before)
+
+    def test_another_users_accounts_dont_count(self):
+        other = User.objects.create(username="other", email="other@example.com")
+        import_fidelity_csv(fidelity_csv([("N-0001", "VTI")]), other, "f.csv")
+        resp = post(self.client, "nysaves", {"token": self.nysaves_token, "account_number": "N-0001",
+                                             "positions": NYSAVES_POSITIONS})
+        self.assertEqual(resp.status_code, 200, resp.content)
+
+
+class TokenOwnerTests(TestCase):
+    """An import lands only in the token owner's data (L2)."""
+
+    def test_two_users_with_the_same_account_number(self):
+        a = User.objects.create(username="a", email="a@example.com")
+        b = User.objects.create(username="b", email="b@example.com")
+        a_upload = import_fidelity_csv(fidelity_csv([("X00000001", "VTI")]), a, "f.csv")
+        a_before = (list(AccountUpload.objects.filter(user=a).values_list("id", "as_of")),
+                    list(AccountPosition.objects.filter(upload__user=a).values()),
+                    list(Account.objects.filter(user=a).values()))
+        _row, b_token = import_tokens.issue(b, b, scope=FIDELITY)
+        accounts = [{"account_number": "X00000001", "positions": [{"symbol": "FXAIX", "current_value": "5"}]}]
+        first = post(self.client, "fidelity", {"token": b_token, "accounts": accounts}).json()
+        second = post(self.client, "fidelity", {"token": b_token, "accounts": accounts}).json()
+        self.assertEqual((first["replaced"], second["replaced"]), (0, 1))
+        self.assertEqual((first["omitted"], second["omitted"]), ([], []))  # A's export isn't B's
+        self.assertEqual(AccountUpload.objects.get(id=second["upload_id"]).user, b)
+        self.assertEqual((list(AccountUpload.objects.filter(user=a).values_list("id", "as_of")),
+                          list(AccountPosition.objects.filter(upload__user=a).values()),
+                          list(Account.objects.filter(user=a).values())), a_before)
+        self.assertTrue(AccountUpload.objects.filter(id=a_upload.id).exists())
+
+
+class OmittedAccountsTests(TestCase):
+    """A send that leaves out accounts of the latest dated export says so (L4)."""
+
+    def setUp(self):
+        self.user = User.objects.create(username="bm", email="bm@example.com")
+        _row, self.token = import_tokens.issue(self.user, self.user, scope=FIDELITY)
+        import_fidelity_csv(fidelity_csv([("X00000001", "VTI"), ("X00000002", "VTI")]),
+                            self.user, "old.csv")
+        import_fidelity_csv(fidelity_csv([("X00000001", "VTI"), ("X00000003", "VTI")],
+                                         '"Date downloaded Dec-01-2025 9:00 a.m ET"'), self.user, "new.csv")
+
+    def test_preview_and_import_name_the_left_out_accounts(self):
+        accounts = [FIDELITY_ACCOUNTS[0]]
+        note = ("Your latest Fidelity export (Dec 1, 2025) also has account(s) ending 0003; "
+                "this import leaves them out, so they keep their earlier holdings.")
+        preview = post(self.client, "fidelity", {"token": self.token, "accounts": accounts,
+                                                 "preview": True}).json()
+        self.assertEqual((preview["omitted"], preview["omitted_note"]), (["0003"], note))
+        body = post(self.client, "fidelity", {"token": self.token, "accounts": accounts}).json()
+        self.assertTrue(body["ok"], body)  # not blocked
+        self.assertEqual((body["omitted"], body["omitted_note"]), (["0003"], note))
+        self.assertNotIn("X00000003", json.dumps(body))
+
+    def test_nothing_left_out(self):
+        accounts = [FIDELITY_ACCOUNTS[0], {**FIDELITY_ACCOUNTS[1], "account_number": "X00000003"}]
+        body = post(self.client, "fidelity", {"token": self.token, "accounts": accounts}).json()
+        self.assertEqual((body["omitted"], body["omitted_note"]), ([], ""))
+
+
+class CsvAccountNumberTests(TestCase):
+    """CSV imports clean account numbers the same way."""
+
+    def setUp(self):
+        self.user = User.objects.create(username="csv", email="csv@example.com")
+
+    def test_fidelity_csv(self):
+        import_fidelity_csv(fidelity_csv([("\u202eX0000\u200b0001\ufeff", "VTI"),
+                                          ("\u200b", "VTI")]), self.user, "f.csv")
+        self.assertEqual(list(AccountPosition.objects.values_list("account_number", flat=True)),
+                         ["X00000001"])
+
+    def test_etrade_csv(self):
+        text = "\n".join([
+            "Account Summary", "Account,Net Account Value", '"\u202eRollover IRA -5250\u200b",1000.00',
+            "", "", "", "", "", "", "View Summary - All Positions",
+            "Symbol,Last Price $,Change $,Change %,Quantity,Price Paid $,Day's Gain $,"
+            "Total Gain $,Total Gain %,Value $",
+            "VTI,100.00,1.00,1.00,5,90.00,5.00,50.00,11.1,500.00",
+            "", "Generated at Nov 12 2025 05:44 PM ET"])
+        import_etrade_csv(SimpleUploadedFile("e.csv", text.encode()), self.user, "e.csv")
+        position = AccountPosition.objects.get()
+        self.assertEqual((position.account_number, position.account_name),
+                         ("Rollover IRA -5250", "Rollover IRA -5250"))
 
 
 @override_settings(BASE_URL=BASE_URL)
@@ -403,8 +589,10 @@ class FidelityBookmarkletTests(TestCase):
         self.assertEqual(len(out["confirms"]), 1)
         self.assertIn("Found 2 Fidelity accounts and 3 positions", out["confirms"][0])
         self.assertIn("...0001 Individual - TOD: 2 positions", out["confirms"][0])
-        self.assertEqual(out["urls"], ["https://glidepath.example/import/fidelity/submit/"])
-        body = out["posts"][0]
+        self.assertEqual(out["urls"], ["https://glidepath.example/import/fidelity/submit/"] * 2)
+        preview, body = out["posts"]
+        self.assertEqual(preview, {**body, "preview": True})
+        self.assertNotIn("preview", body)
         self.assertEqual(body["token"], "gpi_placeholder")
         self.assertEqual(body["accounts"], [
             {"account_number": "X00000001", "account_name": "Individual - TOD", "positions": [
@@ -422,14 +610,38 @@ class FidelityBookmarkletTests(TestCase):
 
     def test_reads_a_split_aria_grid(self):
         out = bookmarklet_testing.run(self.code, grid_page())
-        self.assertEqual(out["posts"][0]["accounts"], [
+        self.assertEqual(out["posts"][1]["accounts"], [
             {"account_number": "X00000003", "account_name": "Brokerage", "positions": [
                 {"symbol": "AAPL", "quantity": "3", "last_price": "200.00", "current_value": "600.00"}]},
         ])
 
-    def test_cancel_sends_nothing(self):
+    def test_cancel_sends_only_the_preview(self):
         out = bookmarklet_testing.run(self.code, table_page(), confirms=[False])
-        self.assertEqual(out["posts"], [])
+        self.assertEqual([p.get("preview") for p in out["posts"]], [True])
+
+    def test_confirmation_lists_accounts_the_latest_export_had(self):
+        note = "Your latest Fidelity export (Nov 8, 2025) also has account(s) ending 0009; ..."
+        out = bookmarklet_testing.run(self.code, table_page(), responses=[
+            {"ok": True, "preview": True, "omitted": ["0009"], "omitted_note": note},
+            {"ok": True, "accounts": 2, "matched": 3, "omitted_note": note}])
+        self.assertIn(note, out["confirms"][0])
+        self.assertEqual(len(out["posts"]), 2)  # not blocked
+        self.assertIn(note, out["alerts"][0])
+
+    def test_a_refused_preview_stops_before_the_confirmation(self):
+        out = bookmarklet_testing.run(self.code, table_page(), responses=[
+            {"ok": False, "error": "Nothing was imported: ..."}])
+        self.assertEqual(out["confirms"], [])
+        self.assertEqual(len(out["posts"]), 1)
+        self.assertIn("Glidepath refused the import: Nothing was imported", out["alerts"][0])
+
+    def test_zero_width_and_control_characters_are_removed(self):
+        page = table_page()
+        page[0]["children"][1]["children"][0] = {"tag": "tr", "children": [
+            cell("Individual \u200bX0000\u200b0001\u202e")]}
+        out = bookmarklet_testing.run(self.code, page)
+        self.assertEqual(out["posts"][1]["accounts"][0]["account_number"], "X00000001")
+        self.assertEqual(out["posts"][1]["accounts"][0]["account_name"], "Individual")
 
     def test_no_table_fails_loudly_and_offers_an_outline(self):
         page = [{"tag": "pvd-page", "children": [
@@ -457,6 +669,18 @@ class FidelityBookmarkletTests(TestCase):
         for private in ("FXAIX", "X00000001", "Individual", "2,100"):
             self.assertNotIn(private, copied)
 
+    def test_outline_shapes_row_headers_in_the_body(self):
+        page = table_page()
+        page[0]["children"][1]["children"].insert(0, {"tag": "tr", "children": [
+            cell("Kid A Trust", tag="th"), *(cell("1") for _ in range(6))]})
+        out = bookmarklet_testing.run(self.code, page, confirms=[True])
+        self.assertEqual(out["posts"], [])
+        outline = json.loads(out["copied"][0])
+        self.assertIn("Symbol", outline["grids"][0]["headers"])
+        self.assertIn("aaa a aaaaa", outline["grids"][0]["headers"])
+        self.assertNotIn("Kid", out["copied"][0])
+        self.assertNotIn("Trust", out["copied"][0])
+
     def test_declining_the_outline_copies_nothing(self):
         out = bookmarklet_testing.run(self.code, [], confirms=[False])
         self.assertEqual((out["posts"], out["copied"]), ([], []))
@@ -468,9 +692,15 @@ class FidelityBookmarkletTests(TestCase):
         page = self.client.post(reverse("bookmarklet_import", kwargs={"source": "fidelity"}),
                                 {"create": "1", "current_password": PASSWORD}).content.decode()
         out = bookmarklet_testing.run(page_code(page, "bm-post-code"), table_page())
-        self.assertEqual(out["urls"], [BASE_URL + "/import/fidelity/submit/"])
-        resp = self.client_class().post("/import/fidelity/submit/", content_type="text/plain",
-                                        data=json.dumps(out["posts"][0]))  # no session cookie
+        self.assertEqual(out["urls"], [BASE_URL + "/import/fidelity/submit/"] * 2)
+        anonymous = self.client_class()  # no session cookie
+        preview = anonymous.post("/import/fidelity/submit/", content_type="text/plain",
+                                 data=json.dumps(out["posts"][0])).json()
+        self.assertEqual(preview, {"ok": True, "preview": True, "accounts": 2, "positions": 3,
+                                   "omitted": [], "omitted_note": ""})
+        self.assertFalse(AccountUpload.objects.exists())
+        resp = anonymous.post("/import/fidelity/submit/", content_type="text/plain",
+                              data=json.dumps(out["posts"][1]))
         body = resp.json()
         self.assertTrue(body["ok"], body)
         self.assertEqual((body["accounts"], body["matched"]), (2, 3))

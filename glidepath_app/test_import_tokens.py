@@ -64,7 +64,7 @@ class IssueTests(TestCase):
         self.user = User.objects.create(username="bm", email="bm@example.com")
 
     def test_database_holds_only_a_hash(self):
-        row, token = import_tokens.issue(self.user, created_by=self.user)
+        row, token = import_tokens.issue(self.user, created_by=self.user, scope=ImportToken.SCOPE_NYSAVES_IMPORT)
         self.assertTrue(token.startswith(import_tokens.TOKEN_PREFIX))
         self.assertGreaterEqual(len(token), 40)
         self.assertEqual(row.token_hash, hashlib.sha256(token.encode()).hexdigest())
@@ -75,15 +75,15 @@ class IssueTests(TestCase):
 
     @override_settings(IMPORT_TOKEN_DAYS=30)
     def test_expiry_follows_the_setting(self):
-        row, _token = import_tokens.issue(self.user, created_by=self.user)
+        row, _token = import_tokens.issue(self.user, created_by=self.user, scope=ImportToken.SCOPE_NYSAVES_IMPORT)
         self.assertEqual(row.expires_at - row.created_at, timedelta(days=30))
         self.assertEqual(row.scope, ImportToken.SCOPE_NYSAVES_IMPORT)
         self.assertIsNone(row.last_used_at)
         self.assertIsNone(row.revoked_at)
 
     def test_issue_replaces_the_old_token(self):
-        _old, old_token = import_tokens.issue(self.user, created_by=self.user)
-        _new, new_token = import_tokens.issue(self.user, created_by=self.user)
+        _old, old_token = import_tokens.issue(self.user, created_by=self.user, scope=ImportToken.SCOPE_NYSAVES_IMPORT)
+        _new, new_token = import_tokens.issue(self.user, created_by=self.user, scope=ImportToken.SCOPE_NYSAVES_IMPORT)
         self.assertNotEqual(old_token, new_token)
         self.assertEqual(ImportToken.objects.filter(user=self.user).count(), 1)
         self.assertIsNone(import_tokens.authenticate(old_token, ImportToken.SCOPE_NYSAVES_IMPORT))
@@ -92,8 +92,8 @@ class IssueTests(TestCase):
 
     def test_tokens_are_per_user(self):
         other = User.objects.create(username="other", email="other@example.com")
-        _row, mine = import_tokens.issue(self.user, created_by=self.user)
-        import_tokens.issue(other, created_by=other)
+        _row, mine = import_tokens.issue(self.user, created_by=self.user, scope=ImportToken.SCOPE_NYSAVES_IMPORT)
+        import_tokens.issue(other, created_by=other, scope=ImportToken.SCOPE_NYSAVES_IMPORT)
         self.assertEqual(import_tokens.authenticate(mine, ImportToken.SCOPE_NYSAVES_IMPORT), self.user)
 
 
@@ -112,7 +112,7 @@ class SubmitEndpointTests(TestCase):
 
     def setUp(self):
         self.user = User.objects.create(username="bm", email="bm@example.com")
-        self.row, self.token = import_tokens.issue(self.user, created_by=self.user)
+        self.row, self.token = import_tokens.issue(self.user, created_by=self.user, scope=ImportToken.SCOPE_NYSAVES_IMPORT)
 
     def assertRejected(self, token):
         resp = submit(self.client, token)
@@ -140,7 +140,7 @@ class SubmitEndpointTests(TestCase):
         self.assertIsNone(self.row.last_used_at)
 
     def test_revoked_token_is_rejected(self):
-        import_tokens.revoke(self.user, revoked_by=self.user)
+        import_tokens.revoke(self.user, revoked_by=self.user, scope=ImportToken.SCOPE_NYSAVES_IMPORT)
         self.assertRejected(self.token)
 
     def test_token_for_another_scope_is_rejected(self):
@@ -174,8 +174,8 @@ class SubmitEndpointTests(TestCase):
         with self.assertLogs("glidepath_app", "DEBUG") as logs:
             submit(self.client, self.token)
             submit(self.client, import_tokens.TOKEN_PREFIX + "x" * 43)
-            import_tokens.issue(self.user, created_by=self.user)
-            import_tokens.revoke(self.user, revoked_by=self.user)
+            import_tokens.issue(self.user, created_by=self.user, scope=ImportToken.SCOPE_NYSAVES_IMPORT)
+            import_tokens.revoke(self.user, revoked_by=self.user, scope=ImportToken.SCOPE_NYSAVES_IMPORT)
         output = "\n".join(logs.output)
         secret = self.token[len(import_tokens.TOKEN_PREFIX):]
         self.assertNotIn(secret[:import_tokens.HINT_LENGTH], output)
@@ -350,7 +350,7 @@ class DelegatedTokenTests(TestCase):
         self.admin = User.objects.create(username="adm", email="adm@example.com",
                                          role=User.ROLE_ADMIN)
         self.target = User.objects.create(username="kid", email="kid@example.com")
-        _row, self.delegated = import_tokens.issue(self.target, created_by=self.admin)
+        _row, self.delegated = import_tokens.issue(self.target, created_by=self.admin, scope=ImportToken.SCOPE_NYSAVES_IMPORT)
 
     def assertRefused(self, token, reason):
         with self.assertLogs("glidepath_app.import_tokens", "WARNING") as logs:
@@ -387,8 +387,8 @@ class DelegatedTokenTests(TestCase):
 
     def test_own_tokens_are_unaffected(self):
         other = User.objects.create(username="other", email="other@example.com")
-        _row, own = import_tokens.issue(other, created_by=other)
-        _row, admins_own = import_tokens.issue(self.admin, created_by=self.admin)
+        _row, own = import_tokens.issue(other, created_by=other, scope=ImportToken.SCOPE_NYSAVES_IMPORT)
+        _row, admins_own = import_tokens.issue(self.admin, created_by=self.admin, scope=ImportToken.SCOPE_NYSAVES_IMPORT)
         self.admin.role = User.ROLE_USER
         self.admin.save()
         self.assertEqual(submit(self.client, own).status_code, 200)
@@ -412,9 +412,9 @@ class PasswordChangeRevokesTests(TestCase):
         self.admin = local_user(username="adm", email="adm@example.com", role=User.ROLE_ADMIN)
         self.target = User.objects.create(username="kid", email="kid@example.com")
         self.bystander = User.objects.create(username="other", email="other@example.com")
-        _row, self.admins_own = import_tokens.issue(self.admin, created_by=self.admin)
-        _row, self.delegated = import_tokens.issue(self.target, created_by=self.admin)
-        _row, self.unrelated = import_tokens.issue(self.bystander, created_by=self.bystander)
+        _row, self.admins_own = import_tokens.issue(self.admin, created_by=self.admin, scope=ImportToken.SCOPE_NYSAVES_IMPORT)
+        _row, self.delegated = import_tokens.issue(self.target, created_by=self.admin, scope=ImportToken.SCOPE_NYSAVES_IMPORT)
+        _row, self.unrelated = import_tokens.issue(self.bystander, created_by=self.bystander, scope=ImportToken.SCOPE_NYSAVES_IMPORT)
 
     def assertStatuses(self, own, delegated):
         self.assertEqual(submit(self.client, self.admins_own).status_code, own)

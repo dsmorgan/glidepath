@@ -865,7 +865,12 @@ offers a **Send Fidelity → Glidepath** bookmarklet. On Fidelity's Positions
 page for all accounts, it reads each account's positions, shows the accounts
 and position counts it found, and after you choose **OK** sends them in one
 import. Each account's positions become its current holdings, valued as of
-the import; sending again the same day replaces that import.
+the import; sending again the same day replaces that import. When your
+latest Fidelity CSV upload has accounts the page didn't include, the
+confirmation lists their last 4 digits; those accounts keep their earlier
+holdings. Glidepath refuses the whole import when an account number already
+belongs to another institution in your Glidepath data, so check that you're
+on the right site.
 
 It needs its own import token, created on the Fidelity page the same way as
 the NYSaves one; a token works only for the source it was created for.

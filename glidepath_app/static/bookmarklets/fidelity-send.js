@@ -11,7 +11,9 @@
 //
 // Posts {token, accounts: [{account_number, account_name, positions}]} to
 // /import/fidelity/submit/, using the column names of Fidelity's positions
-// CSV. The import page fills in the token (T) and the submit URL (U).
+// CSV: first with "preview": true (nothing stored; Glidepath checks the
+// accounts and names any of the latest Fidelity export left out), then,
+// after you confirm, for real. The import page fills in the token (T) and the submit URL (U).
 // Rebuild after editing:
 //   python manage.py build_bookmarklets
 (function () {
@@ -33,7 +35,9 @@
   // A guess at an account number: "X12345678", "123-456789" or "12345678".
   var ACCOUNT = /\b([A-Z]?\d{2,3}-?\d{5,6})\b/;
 
-  function tx(s) { return (s || "").replace(/\s+/g, " ").trim(); }
+  // Text with format characters (zero-width space, bidi overrides, BOM)
+  // removed and control characters and whitespace collapsed to one space.
+  function tx(s) { return (s || "").replace(/\p{Cf}/gu, "").replace(/[\s\p{Cc}]+/gu, " ").trim(); }
   function all(root, sel) { return Array.prototype.slice.call(root.querySelectorAll(sel)); }
   // The first number in a cell, without "$", "," or a leading "+".
   function num(s) {
@@ -128,6 +132,10 @@
     });
   });
 
+  function columnHeader(grid, h) {
+    if (h.getAttribute("role") === "columnheader") return true;
+    return all(grid, "thead").some(function (head) { return all(head, "th").indexOf(h) >= 0; });
+  }
   function outline() {
     var out = {path: location.pathname.replace(/\d/g, "9"), grids: [], customTags: {}};
     all(document, GRID).slice(0, 8).forEach(function (g) {
@@ -136,8 +144,10 @@
         tag: g.tagName, role: g.getAttribute("role"),
         cls: (g.getAttribute("class") || "").replace(/\d/g, "9").slice(0, 120),
         rows: rows.length,
+        // Column headers keep their words; any other th (a row header in
+        // the body can hold a name) is shaped like a cell.
         headers: all(g, "th, [role=columnheader]").slice(0, 30).map(function (h) {
-          return tx(h.textContent).slice(0, 40).replace(/\d/g, "9");
+          return columnHeader(g, h) ? tx(h.textContent).slice(0, 40).replace(/\d/g, "9") : shape(h.textContent);
         }),
         sample: rows.slice(0, 8).map(function (r) {
           return {rowindex: r.getAttribute("aria-rowindex"),
@@ -192,19 +202,28 @@
     return "  ..." + a.account_number.slice(-4) + (a.account_name ? " " + a.account_name : "") +
       ": " + a.positions.length + " positions";
   }).join("\n");
-  if (!confirm("Found " + accounts.length + " Fidelity accounts and " + total + " positions:\n" +
-               summary + "\n\nCheck that this is every account and every position on the page " +
-               "(scroll to load them all first), then choose OK to send them to Glidepath.")) {
-    return;
+  function send(body) {
+    return fetch(U, {method: "POST", headers: {"Content-Type": "text/plain"}, body: JSON.stringify(body)})
+      .then(function (r) { return r.json(); });
   }
-  fetch(U, {method: "POST", headers: {"Content-Type": "text/plain"},
-            body: JSON.stringify({token: T, accounts: accounts})})
-    .then(function (r) { return r.json(); })
-    .then(function (j) {
-      if (!j.ok) { alert("Import failed: " + (j.error || "unknown error")); return; }
-      alert("Imported " + j.accounts + " accounts, " + j.matched + " positions." +
-        ((j.warnings || []).length ? "\n\nWarnings:\n" + j.warnings.join("\n") : "") +
-        (j.replaced_note ? "\n\n" + j.replaced_note : ""));
+  // A preview stores nothing: Glidepath checks the accounts and says which
+  // accounts of the latest Fidelity export this leaves out.
+  send({token: T, accounts: accounts, preview: true})
+    .then(function (p) {
+      if (!p.ok) { alert("Glidepath refused the import: " + (p.error || "unknown error")); return; }
+      if (!confirm("Found " + accounts.length + " Fidelity accounts and " + total + " positions:\n" +
+                   summary + (p.omitted_note ? "\n\n" + p.omitted_note : "") +
+                   "\n\nCheck that this is every account and every position on the page " +
+                   "(scroll to load them all first), then choose OK to send them to Glidepath.")) {
+        return;
+      }
+      return send({token: T, accounts: accounts}).then(function (j) {
+        if (!j.ok) { alert("Import failed: " + (j.error || "unknown error")); return; }
+        alert("Imported " + j.accounts + " accounts, " + j.matched + " positions." +
+          ((j.warnings || []).length ? "\n\nWarnings:\n" + j.warnings.join("\n") : "") +
+          (j.replaced_note ? "\n\n" + j.replaced_note : "") +
+          (j.omitted_note ? "\n\n" + j.omitted_note : ""));
+      });
     })
     .catch(function (e) {
       alert("Could not reach Glidepath at " + U + ". Download Fidelity's positions CSV and upload " +

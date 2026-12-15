@@ -2701,7 +2701,7 @@ def import_token_rejected(label):
 
 IMPORT_TOKEN_REJECTED = import_token_rejected('NYSaves')
 NO_ACCOUNT_NUMBER = import_sources.NO_ACCOUNT_NUMBER
-# Body cap, checked before parsing: far more than any real positions page sends.
+# Body cap: far more than any real positions page sends.
 MAX_IMPORT_BODY = 64 * 1024
 
 
@@ -2729,10 +2729,15 @@ def bookmarklet_import_submit(request, source):
     Body (text/plain JSON, to avoid a CORS preflight): {token, accounts:
     [{account_number, account_name, positions}]}, or the NYSaves
     single-account shape {token, account_number, account_name, positions};
-    see import_sources. The token must have this source's scope. Returns {ok,
+    see import_sources. The token must have this source's scope, and no
+    submitted number may belong to another institution. Returns {ok,
     accounts, matched, unmatched, errors, warnings, replaced, replaced_note,
-    upload_id} with CORS headers; matched counts stored positions and
-    replaced counts earlier same-day imports this one replaced.
+    omitted, omitted_note, upload_id} with CORS headers; matched counts
+    stored positions, replaced counts earlier same-day imports this one
+    replaced, and omitted lists (last 4 only) accounts of the latest dated
+    export of this source that the post leaves out. With "preview": true it
+    stores nothing and returns {ok, preview, accounts, positions, omitted,
+    omitted_note}.
     """
     spec = import_sources.SOURCES.get(source)
     if spec is None:
@@ -2740,8 +2745,13 @@ def bookmarklet_import_submit(request, source):
     if request.method == 'OPTIONS':
         return _cors(HttpResponse(status=204))
 
-    # Cap the body before parsing.
-    if len(request.body) > MAX_IMPORT_BODY:
+    # Cap the body before reading it (Django's own limit would answer without
+    # CORS), and again on what arrived.
+    try:
+        declared = int(request.META.get('CONTENT_LENGTH') or 0)
+    except ValueError:
+        declared = 0
+    if declared > MAX_IMPORT_BODY or len(request.body) > MAX_IMPORT_BODY:
         return _refuse('Payload too large.', 413)
     try:
         payload = json.loads(request.body.decode('utf-8'))
@@ -2757,11 +2767,26 @@ def bookmarklet_import_submit(request, source):
     if user is None:
         return _refuse(import_token_rejected(spec.label), 401)
 
-    # A blank account number is refused here, before anything is written (#188).
+    # Refused before anything is written: blank account numbers (#188), too
+    # many accounts or positions, and numbers another institution holds.
     try:
-        accounts = import_sources.submitted_accounts(payload)
+        accounts = import_sources.submitted_accounts(payload, spec.single_account_shape)
     except import_sources.PayloadError as exc:
         return _refuse(str(exc), 400)
+    numbers = [a.number for a in accounts]
+    conflicts = import_sources.institution_conflicts(user, spec.upload_type, numbers)
+    if conflicts:
+        logger.warning('Bookmarklet import (%s): user %s: %d account(s) belong to another institution',
+                       spec.slug, user.pk, len(conflicts))
+        return _refuse(import_sources.conflict_error(conflicts), 400)
+    omitted, export = import_sources.omitted_from_latest_export(user, spec.upload_type, numbers)
+    note = import_sources.omitted_note(spec.label, omitted, export)
+    if payload.get('preview') is True:
+        return _cors(JsonResponse({
+            'ok': True, 'preview': True, 'accounts': len(accounts),
+            'positions': sum(len(a.positions) for a in accounts),
+            'omitted': omitted, 'omitted_note': note,
+        }))
     try:
         result = spec.ingest(accounts, user)
     except ValueError as exc:
@@ -2777,5 +2802,7 @@ def bookmarklet_import_submit(request, source):
         'warnings': result['warnings'],
         'replaced': result['replaced'],
         'replaced_note': replaced_note(result['replaced']),
+        'omitted': omitted,
+        'omitted_note': note,
         'upload_id': str(result['upload'].id),
     }))
