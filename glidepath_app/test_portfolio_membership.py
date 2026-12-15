@@ -476,6 +476,21 @@ class MembershipEditTests(TestCase):
         membership = _posted_membership(request, self.user, self.pf)
         self.assertEqual(membership.whole, {"A2"})
 
+    def test_picks_kept_for_an_account_without_an_account_row(self):
+        Account.objects.filter(pk=self.a2.pk).delete()
+        self.client.post(reverse("edit_portfolio", args=[self.pf.id]), self._form(
+            selected_items=["A2|GV"]))
+        self.assertEqual(list(self.pf.items.values_list("account_number", "symbol")),
+                         [("A2", "GV")])
+
+    def test_picks_ignored_for_an_account_only_another_user_holds(self):
+        stranger = User.objects.create(username="s3", email="s3@example.com")
+        import_fidelity_csv(fidelity_csv([("Z9", "Theirs", "LC", "1.00")]),
+                            stranger, "z.csv")
+        self.client.post(reverse("edit_portfolio", args=[self.pf.id]), self._form(
+            selected_items=["Z9|LC"]))
+        self.assertFalse(self.pf.items.exists())
+
     def test_save_membership_takes_only_the_owners_account(self):
         theirs = self._stranger_with_a1()
         _save_membership(self.pf, Membership(whole={"A1"}))

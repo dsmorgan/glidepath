@@ -1449,11 +1449,16 @@ def _posted_membership(request, owner, portfolio=None) -> Membership:
     (PortfolioAccount, holdings bought later included), ``symbols`` (the
     ``selected_items`` "account|symbol" boxes checked for it) or ``none``.
     Accounts outside the owner's are never taken whole; symbol picks are kept
-    only for the owner's account numbers or ones the portfolio already lists
-    (an account no upload holds any more).
+    only for account numbers the owner holds positions in or has an Account
+    for, or ones the portfolio already lists (an account no upload holds any
+    more).
     """
     accounts = {str(a.id): a for a in Account.objects.filter(user=owner)}
     known = {a.account_number for a in accounts.values()}
+    # Accounts with positions but no Account row (written outside the
+    # importers) are offered as chosen-holdings groups, so keep their picks.
+    known |= set(AccountPosition.objects.filter(upload__user=owner)
+                 .values_list('account_number', flat=True))
     if portfolio is not None:
         known |= set(portfolio.items.values_list('account_number', flat=True))
     whole, skipped = set(), set()
