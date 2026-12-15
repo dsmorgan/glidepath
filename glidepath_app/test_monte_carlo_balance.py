@@ -3,6 +3,7 @@ from decimal import Decimal
 from unittest import mock
 
 from django.test import TestCase
+from django.urls import reverse
 
 from .models import (
     AccountPosition, AccountUpload, AssetCategory, Fund, Portfolio, PortfolioItem, User,
@@ -73,3 +74,27 @@ class ExpectedBalanceAtRetirementTests(TestCase):
         result = self._run(self._portfolio(current_age=70), "dollar", 5000.0)
         self.assertTrue(result["already_retired"])
         self.assertAlmostEqual(result["expected_balance_at_retirement"], self.START, places=2)
+
+
+    def _post_modeling(self, current_age):
+        pf = self._portfolio(current_age=current_age)
+        session = self.client.session
+        session["user_id"] = str(self.user.id)
+        session.save()
+        with mock.patch("glidepath_app.monte_carlo._sample_portfolio_return", return_value=0.0):
+            return self.client.post(reverse("modeling"), {
+                "portfolio": str(pf.id), "annual_contribution": "0",
+                "withdrawal_mode": "dollar", "withdrawal_amount": "5000",
+                "inflation_rate": "3.0", "expected_lifespan": "95",
+                "pessimistic_percentile": "30", "optimistic_percentile": "70",
+            }).content.decode()
+
+    def test_card_subtitle_names_the_start_of_the_first_withdrawal_year(self):
+        html = self._post_modeling(current_age=60)
+        self.assertIn("Expected Balance at Retirement", html)
+        self.assertIn("start of first withdrawal year (age 65)", html)
+
+    def test_already_retired_card_has_no_subtitle(self):
+        html = self._post_modeling(current_age=70)
+        self.assertIn("Balance Today", html)
+        self.assertNotIn("first withdrawal year", html)
