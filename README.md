@@ -401,6 +401,14 @@ GLIDEPATH_BACKUP_MOUNT=/mnt/nas/glidepath-backups
 Then recreate the scheduler:
 `podman compose -f compose.prod.yml up -d --force-recreate scheduler`.
 
+If the directory is local to the host (not a network share) and SELinux is
+enforcing, the compose file doesn't relabel it. Label it once and hand it to the
+container user (see below for the UID):
+
+```bash
+sudo chcon -Rt container_file_t /mnt/nas/glidepath-backups
+```
+
 Keep the *database* on a local disk, not on the share: SQLite WAL locking does
 not work reliably over NFS or SMB. Backups are single, self-contained files, so
 a network share is fine for them.
@@ -626,16 +634,23 @@ On SIGTERM (`podman compose stop`), the scheduler lets a running job finish:
 it waits up to 45 seconds, kills the job if it is still running, and exits. It
 doesn't pass the signal on, because a management command has no SIGTERM
 handler and would stop at once (for a backup, leaving a `.partial` file and a
-`down` push). `podman stop` signals only the scheduler, not its job. Set
-`stop_grace_period` to at least `60s`, as `compose.prod.yml` does, so the
-container runtime doesn't kill the scheduler first (the default is 10 seconds).
+`down` push). `podman stop` signals only the scheduler, not its job. The
+container runtime must wait longer than that before it kills the scheduler (its
+default is 10 seconds). `compose.prod.yml` sets `stop_grace_period: 60s`.
+Docker Compose applies it to the container. podman-compose applies it only to
+`podman compose stop` and `down`, not to the container itself, so a plain
+`podman stop`, a container restart, or a reboot still kills a running backup
+after 10 seconds. On Podman, stop the stack with `podman compose stop` or with
+the systemd unit in [the cut-over guide](docs/operations/cutover.md), which
+passes `-t 60`. A killed backup leaves a `.partial` file that the next run
+deletes.
 
 `compose.prod.yml` already defines the sidecar as the `scheduler` service. It
 uses the image the `web` service builds and the same `glidepath-data` volume
-(named `glidepath-prod_glidepath-data` on the host), so build first. It reads
-`.env` (including `GLIDEPATH_SCHEDULE_<JOB>`, `GLIDEPATH_JOB_TIMEOUT_<JOB>`, and
-`GLIDEPATH_JOB_PUSH_URL_<JOB>`), publishes no port, and sets `stop_grace_period`
-to `60s`. It writes backups to `/backups`, which is the `glidepath-backups`
+(named `glidepath-prod_glidepath-data` on the host), so build first. It takes
+the settings it needs from `.env` (including `GLIDEPATH_SCHEDULE_<JOB>`,
+`GLIDEPATH_JOB_TIMEOUT_<JOB>`, and `GLIDEPATH_JOB_PUSH_URL_<JOB>` for the four
+jobs), publishes no port, and sets `stop_grace_period` to `60s`. It writes backups to `/backups`, which is the `glidepath-backups`
 volume on this host's disk unless you set `GLIDEPATH_BACKUP_MOUNT` in `.env` to
 a host directory, such as a mounted network share (see
 [Off-host storage](#off-host-storage)).

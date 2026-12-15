@@ -77,7 +77,9 @@ them from the checkout directory on your host. To move a host that still runs
 ## 3. Verify
 
 1. Check the health endpoint. Use a host name from `GLIDEPATH_ALLOWED_HOSTS`;
-   any other `Host` header gets HTTP 400. Expect `ok`:
+   any other `Host` header gets HTTP 400. Use your `GLIDEPATH_BIND` address in
+   place of `127.0.0.1` if you set one (`127.0.0.1` also works when it is
+   `0.0.0.0`). Expect `ok`:
 
    ```bash
    curl -H 'Host: glidepath.example.com' http://127.0.0.1:8000/healthz
@@ -89,8 +91,9 @@ them from the checkout directory on your host. To move a host that still runs
    Without signing in:
 
    ```bash
-   podman compose -f compose.prod.yml exec web python manage.py shell -c \
-     "from glidepath_app.version_info import version_string; print(version_string())"
+   podman compose -f compose.prod.yml exec web \
+     env DJANGO_SETTINGS_MODULE=glidepath_project.settings python -c \
+     "import django; django.setup(); from glidepath_app.version_info import version_string; print(version_string())"
    ```
 
    The version must match the tag, and the commit must match
@@ -125,14 +128,20 @@ expect. The backup from step 4 is your way back to a consistent state.
    use, make sure `web` and `scheduler` are stopped.
 3. Fix forward. Fix the migration in the code, release a new version, and run
    this recipe again. Don't start the new image against the restored database
-   until `migrate` succeeds, and don't `git checkout` an older tag to run the
-   old code: later releases don't promise to run against an older schema, and
-   this project keeps no rollback path.
+   until `migrate` succeeds. This project keeps no rollback path.
 
    If you need the app back up before the fix is ready, the restored database
-   matches the schema of the image you ran before. Rebuild that tag (`git
-   checkout <previous tag>`, build, `up -d --force-recreate`) as a stopgap, and
-   return to `main` for the fix.
+   matches the schema of the image you ran before. As a stopgap, check out the
+   previous tag, build, and start it, then return to `main` so the next
+   `git pull --ff-only` works:
+
+   ```bash
+   git checkout <previous tag>
+   GLIDEPATH_BUILD_COMMIT=$(git rev-parse --short HEAD) \
+     podman compose -f compose.prod.yml build
+   podman compose -f compose.prod.yml up -d --force-recreate
+   git checkout main
+   ```
 
 ## If the app starts but misbehaves
 

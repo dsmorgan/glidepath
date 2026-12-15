@@ -46,9 +46,10 @@ report the outcome to an Uptime Kuma Push monitor.
    podman compose -f compose.prod.yml up -d --force-recreate scheduler
    ```
 
-The scheduler reads `.env` through `env_file`, so `compose.prod.yml` needs no
-edit to pass a new `GLIDEPATH_JOB_PUSH_URL_<JOB>` variable. An empty or unset
-variable turns the push off for that job.
+`compose.prod.yml` already passes `GLIDEPATH_JOB_PUSH_URL_<JOB>` (and the
+`GLIDEPATH_SCHEDULE_<JOB>` and `GLIDEPATH_JOB_TIMEOUT_<JOB>` variables) for all
+four jobs to the scheduler, so you only edit `.env`. An empty or unset variable
+turns the push off for that job.
 
 `CAPTURE_YEAR_END_VALUES` runs only from January 8 to 21. Outside that window it
 doesn't run, so don't create a daily Push monitor for it: the monitor would
