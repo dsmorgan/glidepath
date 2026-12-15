@@ -3,8 +3,9 @@
 Run it as a second container from the same image:
     python manage.py run_scheduler
 Each job runs as its own `python manage.py <command>` child process with a time
-limit. On SIGTERM or SIGINT the scheduler passes SIGTERM to a running job,
-gives it up to scheduler.STOP_GRACE_SECONDS to finish, and exits.
+limit. On SIGTERM or SIGINT the scheduler waits up to
+scheduler.STOP_GRACE_SECONDS for a running job to finish (without signaling
+it), kills it if it is still running, and exits.
 """
 import signal
 import threading
@@ -34,8 +35,8 @@ class Command(BaseCommand):
         stop = threading.Event()
 
         def _stop(signum, frame):
-            log.info("Received signal %s; stopping (a running job gets SIGTERM "
-                     "and up to %ds to finish).", signum, scheduler.STOP_GRACE_SECONDS)
+            log.info("Received signal %s; stopping (a running job gets up to %ds "
+                     "to finish).", signum, scheduler.STOP_GRACE_SECONDS)
             stop.set()
 
         signal.signal(signal.SIGTERM, _stop)

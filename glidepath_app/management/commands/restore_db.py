@@ -39,15 +39,22 @@ class Command(BaseCommand):
             raise CommandError("The backup file and the target are the same file.")
         self.stdout.write(STOP_FIRST)
 
+        problem = backup.access_problem(target)
+        if problem:
+            raise CommandError(
+                f"Can't restore to {target}: {problem}. Run restore_db as the "
+                "user that owns the database (in the containers, use the "
+                "scheduler service), or fix the permissions.")
+
         if not options["force"]:
-            state = backup.database_in_use(target)
+            state, reason = backup.probe_database(target)
             if state is backup.STATE_UNKNOWN:
                 raise CommandError(
-                    f"{target} can't be opened as a SQLite database (it may be "
-                    "corrupt), so restore_db can't check whether it is in use. "
-                    "Stop the web and scheduler containers, then run again with "
-                    "--force. restore_db then keeps the current file's raw bytes "
-                    "(and any -wal/-shm files) as <name>.pre-restore-<time>Z.")
+                    f"{target} can't be checked ({reason}); it may be corrupt, so "
+                    "restore_db can't tell whether it is in use. Stop the web and "
+                    "scheduler containers, then run again with --force. restore_db "
+                    "then keeps the current file's raw bytes (and any -wal/-shm "
+                    "files) as <name>.pre-restore-<time>Z.")
             if state:
                 raise CommandError(
                     f"{target} looks in use. Stop the web and scheduler containers "

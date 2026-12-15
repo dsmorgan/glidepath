@@ -4,12 +4,13 @@ import sys
 import threading
 import urllib.parse
 from datetime import date, datetime, time
+from decimal import Decimal
 from io import StringIO
 from unittest import mock
 
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, TestCase
 
 from glidepath_app import scheduler
 from glidepath_app.scheduler import Job
@@ -34,16 +35,16 @@ class BuildJobsTests(SimpleTestCase):
         with self.assertRaisesMessage(ValueError, "GLIDEPATH_SCHEDULE_BACKUP_DB"):
             scheduler.build_jobs({"GLIDEPATH_SCHEDULE_BACKUP_DB": "25:99"})
 
-    def test_year_end_window_is_feb_1_to_14(self):
-        # The capture counts uploads through January 31 and never overwrites,
-        # so it must not run before January is over.
+    def test_year_end_window_is_jan_8_to_21(self):
+        # The capture picks the upload closest to Jan 1 and never overwrites,
+        # so the first run waits a week for early-January uploads.
         job = {j.name: j for j in scheduler.build_jobs({})}["CAPTURE_YEAR_END_VALUES"]
-        self.assertTrue(job.active_on(date(2027, 2, 1)))
-        self.assertTrue(job.active_on(date(2027, 2, 14)))
-        self.assertFalse(job.active_on(date(2027, 1, 2)))
-        self.assertFalse(job.active_on(date(2027, 1, 31)))
-        self.assertFalse(job.active_on(date(2027, 2, 15)))
-        self.assertFalse(job.active_on(date(2026, 12, 20)))
+        self.assertTrue(job.active_on(date(2027, 1, 8)))
+        self.assertTrue(job.active_on(date(2027, 1, 21)))
+        self.assertFalse(job.active_on(date(2027, 1, 7)))
+        self.assertFalse(job.active_on(date(2027, 1, 22)))
+        self.assertFalse(job.active_on(date(2027, 2, 1)))
+        self.assertFalse(job.active_on(date(2026, 12, 31)))
 
     def test_timeouts_default_and_override(self):
         jobs = {j.name: j for j in scheduler.build_jobs({
@@ -146,30 +147,32 @@ class RunJobTests(SimpleTestCase):
             self.assertFalse(scheduler.run_job(job, push=push))
         self.assertIn("could not start", push.call_args.args[2])
 
-    def test_stop_forwards_sigterm_to_running_job(self):
+    def test_stop_lets_running_job_finish_without_signaling_it(self):
         stop = threading.Event()
-        stop.set()  # as if SIGTERM arrived while the job runs
+        stop.set()  # as if SIGTERM reached the scheduler while the job runs
+        # Exits 1 if it gets SIGTERM; otherwise finishes after 2 s.
         code = ("import signal, sys, time\n"
-                "signal.signal(signal.SIGTERM, lambda *a: (print('got term'), sys.exit(0)))\n"
-                "print('ready', flush=True)\n"
-                "time.sleep(60)\n")
+                "signal.signal(signal.SIGTERM, lambda *a: sys.exit(1))\n"
+                "time.sleep(2)\n"
+                "print('finished')\n")
         push = mock.Mock()
         with self.assertLogs("glidepath_app.scheduler", level=logging.INFO) as logs:
-            ok = scheduler.run_job(ScriptJob(code), push=push, stop=stop, grace=10)
-        self.assertTrue(ok)  # the job handled SIGTERM and exited cleanly
-        self.assertIn("got term", "\n".join(logs.output))
+            ok = scheduler.run_job(ScriptJob(code), push=push, stop=stop, grace=30)
+        self.assertTrue(ok)
+        output = "\n".join(logs.output)
+        self.assertIn("finished", output)
+        self.assertIn("waiting up to 30s", output)
+        push.assert_called_once_with("BACKUP_DB", True, "OK", None)
 
-    def test_job_ignoring_sigterm_is_killed_after_grace(self):
+    def test_job_still_running_after_grace_is_killed(self):
         stop = threading.Event()
         stop.set()
-        code = ("import signal, time\n"
-                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-                "time.sleep(60)\n")
         push = mock.Mock()
         with self.assertLogs("glidepath_app.scheduler", level=logging.ERROR):
-            ok = scheduler.run_job(ScriptJob(code), push=push, stop=stop, grace=1)
+            ok = scheduler.run_job(ScriptJob("import time; time.sleep(60)"),
+                                   push=push, stop=stop, grace=1)
         self.assertFalse(ok)
-        self.assertIn("after SIGTERM; killed", push.call_args.args[2])
+        self.assertIn("after the stop request; killed", push.call_args.args[2])
 
     def test_real_manage_py_command_runs(self):
         push = mock.Mock()
@@ -269,3 +272,68 @@ class PushTests(SimpleTestCase):
         with self.assertLogs("glidepath_app.scheduler", level=logging.WARNING) as logs:
             scheduler.push_status("X", False, "err", env, boom)
         self.assertNotIn("secret-token", "\n".join(logs.output))
+
+
+class CaptureYearEndPickTests(TestCase):
+    """capture_year_end_values takes the upload closest to midnight on Jan 1.
+
+    Uploads are position exports valued on the upload day, so a late-January
+    upload is not the December 31 value."""
+
+    def setUp(self):
+        from glidepath_app.models import User
+        self.user = User.objects.create(username="ye", email="ye@example.com")
+
+    def upload(self, when, value):
+        from glidepath_app.models import AccountPosition, AccountUpload
+        up = AccountUpload.objects.create(user=self.user, file_datetime="x",
+                                          upload_type="fidelity", filename="f.csv",
+                                          entry_count=1)
+        # upload_datetime is auto_now_add, so set it with update().
+        AccountUpload.objects.filter(id=up.id).update(upload_datetime=when)
+        AccountPosition.objects.create(upload=up, account_number="A1", symbol="VTI",
+                                       description="", quantity="1", current_value=value)
+
+    def capture(self):
+        from glidepath_app.models import HistoricalValue
+        out = StringIO()
+        call_command("capture_year_end_values", "--year", "2025", "--username", "ye",
+                     stdout=out)
+        entry = HistoricalValue.objects.filter(user=self.user, year=2025,
+                                               account_number="A1").first()
+        return (entry.value if entry else None), out.getvalue()
+
+    def test_december_only(self):
+        self.upload(datetime(2025, 12, 29, 18, 0), "100")
+        value, out = self.capture()
+        self.assertEqual(value, Decimal("100.00"))
+        self.assertIn("upload of 2025-12-29, 2.2 days", out)
+        self.assertNotIn("may differ", out)
+
+    def test_january_only(self):
+        self.upload(datetime(2026, 1, 3, 12, 0), "200")
+        value, out = self.capture()
+        self.assertEqual(value, Decimal("200.00"))
+        self.assertIn("upload of 2026-01-03, 2.5 days", out)
+
+    def test_both_december_closer(self):
+        self.upload(datetime(2025, 12, 30, 12, 0), "100")   # 1.5 days before
+        self.upload(datetime(2026, 1, 4, 12, 0), "200")     # 3.5 days after
+        self.upload(datetime(2026, 1, 28, 12, 0), "300")    # newest, but far
+        self.assertEqual(self.capture()[0], Decimal("100.00"))
+
+    def test_both_january_closer(self):
+        self.upload(datetime(2025, 12, 20, 12, 0), "100")   # 11.5 days before
+        self.upload(datetime(2026, 1, 2, 9, 0), "200")      # 1.4 days after
+        self.upload(datetime(2026, 1, 25, 9, 0), "300")
+        value, out = self.capture()
+        self.assertEqual(value, Decimal("200.00"))
+        self.assertNotIn("may differ", out)
+
+    def test_gap_over_seven_days_warns(self):
+        self.upload(datetime(2025, 12, 15, 12, 0), "100")   # 16.5 days before
+        self.upload(datetime(2026, 1, 20, 12, 0), "200")    # 19.5 days after
+        value, out = self.capture()
+        self.assertEqual(value, Decimal("100.00"))
+        self.assertIn("16.5 days from the year end, so", out)
+        self.assertIn("may differ", out)

@@ -138,6 +138,74 @@ class BackupTests(SimpleTestCase):
         self.assertIn(other.name, remaining)  # not ours
         self.assertIn("stale partial", "\n".join(logs.output))
 
+    def record_sqlite_opens(self):
+        opened = []
+        real_connect = sqlite3.connect
+
+        def connect(target, *args, **kwargs):
+            opened.append(str(target))
+            return real_connect(target, *args, **kwargs)
+
+        patcher = mock.patch.object(backup.sqlite3, "connect", side_effect=connect)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return opened
+
+    def test_sqlite_never_opens_files_in_backup_dir(self):
+        conn = make_db(self.db, rows=4)
+        self.addCleanup(conn.close)
+        opened = self.record_sqlite_opens()
+        written = backup.create_backup(self.db, self.dest)
+        self.assertTrue(opened)
+        for target in opened:
+            self.assertNotIn(str(self.dest), target)
+            self.assertNotIn(self.dest.name + "/", target)
+        # The staging snapshot next to the database is gone afterward.
+        self.assertEqual([p.name for p in self.tmp.iterdir() if ".staging" in p.name], [])
+        self.assertEqual(written.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(sqlite3.connect(str(written)).execute(
+            "SELECT COUNT(*) FROM thing").fetchone()[0], 4)
+
+    def test_copy_mismatch_fails_and_cleans_up(self):
+        make_db(self.db).close()
+        hashes = iter(["aaa", "bbb"])
+        with mock.patch.object(backup, "_sha256", side_effect=lambda p: next(hashes)):
+            with self.assertRaisesMessage(backup.BackupError, "does not match"):
+                backup.create_backup(self.db, self.dest)
+        self.assertEqual(list(self.dest.iterdir()), [])
+        self.assertEqual([p.name for p in self.tmp.iterdir()
+                          if ".staging" in p.name or ".partial" in p.name], [])
+
+    def test_stale_staging_files_are_swept(self):
+        make_db(self.db).close()
+        name = backup.backup_filename(datetime(2026, 12, 13, 2, 30, tzinfo=timezone.utc))
+        stale = [self.tmp / f"{name}.staging", self.tmp / f"{name}.staging-journal"]
+        fresh = self.tmp / (backup.backup_filename(datetime(2026, 12, 14, tzinfo=timezone.utc))
+                            + ".staging")
+        old = datetime.now().timestamp() - 2 * 3600
+        for p in (*stale, fresh):
+            p.write_bytes(b"x")
+        for p in stale:
+            os.utime(p, (old, old))
+        with self.assertLogs("glidepath_app.backup", level="WARNING") as logs:
+            backup.create_backup(self.db, self.dest)
+        remaining = {p.name for p in self.tmp.iterdir()}
+        for p in stale:
+            self.assertNotIn(p.name, remaining)
+        self.assertIn(fresh.name, remaining)
+        self.assertIn("stale backup staging file", "\n".join(logs.output))
+
+    def test_restore_never_opens_backup_file_with_sqlite(self):
+        make_db(self.db, rows=3).close()
+        written = backup.create_backup(self.db, self.dest)
+        target = self.tmp / "restored" / "db.sqlite3"
+        opened = self.record_sqlite_opens()
+        backup.restore_backup(written, target)
+        for path in opened:
+            self.assertNotIn(str(self.dest), path)
+        self.assertEqual(backup.table_counts(target), {"thing": 3})
+        self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ["db.sqlite3"])
+
     def test_paths_with_uri_special_characters(self):
         odd = self.tmp / "we?ird #dir %41"
         odd.mkdir()
@@ -366,6 +434,27 @@ class CommandTests(SimpleTestCase):
         self.assertIn("Stop the web and scheduler containers", out)
         self.assertIn("migrate", out)
         self.assertEqual(backup.table_counts(scratch), {"thing": 6})
+
+    @unittest.skipIf(os.name != "posix" or os.geteuid() == 0, "needs a non-root POSIX user")
+    def test_restore_into_read_only_directory_says_permissions_not_corrupt(self):
+        dest = self.tmp / "b"
+        self.run_cmd("backup_db", dest=str(dest))
+        backup_file = next(dest.iterdir())
+        locked = self.tmp / "locked"
+        locked.mkdir()
+        target = locked / "db.sqlite3"
+        make_db(target, rows=2, wal=False).close()
+        os.chmod(locked, 0o555)
+        self.addCleanup(os.chmod, locked, 0o755)
+        for force in (False, True):
+            with self.subTest(force=force):
+                with self.assertRaises(CommandError) as ctx:
+                    self.run_cmd("restore_db", source=str(backup_file),
+                                 target=str(target), force=force)
+                message = str(ctx.exception)
+                self.assertIn("not writable", message)
+                self.assertNotIn("corrupt", message)
+        self.assertEqual(backup.table_counts(target), {"thing": 2})
 
     def test_restore_refuses_when_in_use_unless_forced(self):
         dest = self.tmp / "b"

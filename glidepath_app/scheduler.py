@@ -9,7 +9,6 @@ A job that is due while the scheduler is down is not caught up on restart.
 """
 import logging
 import os
-import signal
 import subprocess
 import sys
 import threading
@@ -28,8 +27,9 @@ from django.utils import timezone
 logger = logging.getLogger(__name__)
 
 PUSH_TIMEOUT_SECONDS = 5
-# After SIGTERM, how long a running job gets to finish before it is killed.
-# Keep it below the container's stop timeout (stop_grace_period: 60s).
+# After SIGTERM, how long the scheduler waits for a running job to finish
+# before it kills the job. Keep it below the container's stop timeout
+# (stop_grace_period: 60s).
 STOP_GRACE_SECONDS = 45
 # How long to wait for a killed job to exit before giving up on it.
 KILL_WAIT_SECONDS = 10
@@ -73,12 +73,12 @@ def parse_time(raw: str) -> dtime:
 
 
 def _year_end_window(day: date) -> bool:
-    # capture_year_end_values counts uploads through January 31 of the next
-    # year (to catch late December statements), and it never overwrites a
-    # value: the first successful run wins for good. So it runs only after
-    # January has ended, February 1-14; the daily repeats only retry a run that
-    # failed or found nothing.
-    return day.month == 2 and 1 <= day.day <= 14
+    # capture_year_end_values records the upload closest to midnight on
+    # January 1 and never overwrites: the first successful run wins for good.
+    # Starting on January 8 gives early-January uploads (which can be closer
+    # than the last December one) a week to arrive. The daily repeats through
+    # January 21 only retry a run that failed or found no upload.
+    return day.month == 1 and 8 <= day.day <= 21
 
 
 JOB_DEFAULTS = [
@@ -192,8 +192,9 @@ def run_job(job: Job, environ=None, push=push_status, stop: threading.Event = No
 
     The job fails if it exits non-zero, can't start, or runs past
     ``job.timeout`` (it is then killed). When ``stop`` is set while the job
-    runs, the child gets SIGTERM and up to ``grace`` seconds to finish before
-    it is killed.
+    runs, the child is not signaled: Django management commands have no
+    SIGTERM handler, so SIGTERM would end a backup at once. The job gets up to
+    ``grace`` seconds to finish on its own and is killed after that.
     """
     grace = STOP_GRACE_SECONDS if grace is None else grace
     logger.info("Job %s started", job.name)
@@ -209,7 +210,7 @@ def run_job(job: Job, environ=None, push=push_status, stop: threading.Event = No
         message = f"could not start: {type(exc).__name__}: {exc}"
     else:
         deadline = started + job.timeout
-        stop_sent_at = None
+        stop_seen_at = None
         while True:
             try:
                 out, err = proc.communicate(timeout=POLL_SECONDS)
@@ -219,16 +220,15 @@ def run_job(job: Job, environ=None, push=push_status, stop: threading.Event = No
             except subprocess.TimeoutExpired:
                 pass
             now = time.monotonic()
-            if stop is not None and stop.is_set() and stop_sent_at is None:
-                logger.info("Job %s: sending SIGTERM; it has %ds to finish.",
-                            job.name, grace)
-                proc.send_signal(signal.SIGTERM)
-                stop_sent_at = now
+            if stop is not None and stop.is_set() and stop_seen_at is None:
+                logger.info("Job %s: stop requested; waiting up to %ds for it "
+                            "to finish.", job.name, grace)
+                stop_seen_at = now
             reason = None
             if now >= deadline:
                 reason = f"timed out after {job.timeout:.0f}s"
-            elif stop_sent_at is not None and now - stop_sent_at >= grace:
-                reason = f"still running {grace:.0f}s after SIGTERM"
+            elif stop_seen_at is not None and now - stop_seen_at >= grace:
+                reason = f"still running {grace:.0f}s after the stop request"
             if reason:
                 message = f"{reason}; killed"
                 if not _kill(proc):

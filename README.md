@@ -171,18 +171,24 @@ GLIDEPATH_BACKUP_DIR=/backups python manage.py backup_db
 ```
 
 Each run writes `glidepath-YYYYMMDDTHHMMSSZ.sqlite3` (UTC) to the directory.
-The command writes to a temporary `.partial` name, runs
-`PRAGMA integrity_check` on the copy, and only then renames it into place, so
-the directory never holds a half-written backup under a backup's name. It exits
+The command takes the snapshot into a `.staging` file next to the database
+and runs `PRAGMA integrity_check` on it there. It then copies the bytes to a
+temporary `.partial` name in the backup directory, flushes them to disk, reads
+them back to compare size and SHA-256, and only then renames the file into
+place and deletes the staging file. SQLite never opens a file in the backup
+directory, because SQLite locking can fail on network shares, and the
+directory never holds a half-written backup under a backup's name. The staging
+file needs as much free space next to the database as the database itself. It exits
 non-zero on any failure, including a missing database file: the error names
 the path it looked for and `GLIDEPATH_DB_PATH`. Files are created private (mode
 `0600`, never briefly wider) because they contain your financial data. A backup
 directory the command creates gets mode `0700`; an existing directory keeps its
 mode, and the command logs a warning if it is group- or world-writable.
 
-If a backup run is killed (for example, by its time limit), its `.partial` file
-stays behind. Each `.partial` is a full copy of your data, so the next run
-deletes any `.partial` files older than an hour and logs each one.
+If a backup run is killed (for example, by its time limit), its `.partial` or
+`.staging` file stays behind. Each one is a full copy of your data, so the next
+run deletes any `.partial` files in the backup directory and `.staging` files
+next to the database that are older than an hour, and logs each one.
 
 Retention runs after every successful backup. It keeps the newest backup of
 each of the last 14 days and of each of the last 12 months, deletes the rest,
@@ -260,9 +266,12 @@ How you grant that depends on the share:
   nas.example.com:/volume1/glidepath-backups  /mnt/nas/glidepath-backups  nfs  soft,timeo=150,retrans=3,_netdev  0  0
   ```
 
-  `timeo` is in tenths of a second, so this gives up after a minute or so.
-  Each job also has a time limit, but a process stuck in a `hard`-mounted NFS
-  call can ignore even a kill signal.
+  `timeo` is in tenths of a second. Over TCP, each retry waits longer than the
+  one before (15, 30, 45, then 60 seconds), so a stalled write fails after
+  about 150 seconds. Each job also has a time limit, but a process stuck in a
+  `hard`-mounted NFS call can ignore even a kill signal. While it is stuck,
+  the backup's read transaction stays open, so the live database's `-wal` file
+  keeps growing until the process ends.
 
 Don't use `--userns=keep-id` for this: it maps your host user to its own UID
 inside the container, not to 10001, and changes how the other container UIDs
@@ -309,14 +318,17 @@ commands through the `scheduler` service: it has the `/backups` mount, and
      python manage.py restore_db --from /backups/glidepath-20261214T023000Z.sqlite3
    ```
 
-   The command verifies the backup with `PRAGMA integrity_check`, saves the
-   current database next to it as `<db>.pre-restore-<time>Z`, removes stale
-   `-wal`/`-shm` files, and replaces the database. It then prints the row count
+   The command copies the backup next to the database and verifies that copy
+   with `PRAGMA integrity_check` (SQLite never opens the file on the share).
+   Next it saves the current database as `<db>.pre-restore-<time>Z`, removes
+   stale `-wal`/`-shm` files, replaces the database, and prints the row count
    of each table. It refuses to run when the database looks in use; pass
    `--force` only when you know both containers are stopped.
 
    If the current database is corrupt, `restore_db` can't check whether it is
-   in use, so it asks for `--force`. With `--force`, it keeps the corrupt
+   in use, so it asks for `--force`. (When the database or its directory isn't
+   writable by the user running the command, `restore_db` says so instead and
+   stops, even with `--force`.) With `--force`, it keeps the corrupt
    file's raw bytes, and any `-wal`/`-shm` files beside it, under the
    `.pre-restore-<time>Z` name (with `-wal`/`-shm` added), then restores.
 
@@ -373,15 +385,19 @@ volume with the web container and adding the backup mount.
 |---|---|---|---|
 | `BACKUP_DB` | `02:30` | 1800 s | `backup_db` |
 | `CLEARSESSIONS` | `03:00` | 600 s | `clearsessions` (removes expired sessions) |
-| `CAPTURE_YEAR_END_VALUES` | `03:00` | 600 s | `capture_year_end_values`, only on February 1 to 14 |
+| `CAPTURE_YEAR_END_VALUES` | `03:00` | 600 s | `capture_year_end_values`, only on January 8 to 21 |
 | `REFRESH_FUND_PRICES` | `03:00` | 900 s | `refresh_fund_prices` |
 
-`capture_year_end_values` runs in February, not January, on purpose. It records
-last year's year-end value from the newest upload made through January 31 (so
-a statement for December that you upload in January still counts), and it
-never overwrites a value it already recorded. A run in January would lock in
-an early value for good. The repeat runs on February 2 to 14 only retry a run
-that failed.
+`capture_year_end_values` records last year's December 31 value for each
+account. Uploads are position exports valued on the day you upload them, not
+statements, so it uses the upload closest to midnight on January 1: the
+newest one on or before December 31, or the earliest January one if that is
+closer (or the only one). It logs the chosen upload's date and its distance
+from the year end in days, and warns when that is more than 7 days; correct
+such a value on the History page if needed. It never overwrites a value it
+already recorded, so the first run waits until January 8 to give early-January
+uploads time to arrive. The repeat runs through January 21 only retry a run
+that failed or found no upload.
 
 `refresh_fund_prices` fails for a provider when the provider has active funds
 and the scrape updated none of them, which usually means the price page
@@ -404,9 +420,12 @@ the scheduler kills it if needed, logs the failure, sends a `down` push, and
 moves on. If the scheduler is down at a job's time, it doesn't catch up when it
 restarts; the next day's run happens as usual.
 
-On SIGTERM (`podman compose stop`), the scheduler passes SIGTERM to the running
-job, waits up to 45 seconds for it to finish, kills it if it hasn't, and exits.
-Set `stop_grace_period` to at least `60s`, as in the snippet below, so the
+On SIGTERM (`podman compose stop`), the scheduler lets a running job finish:
+it waits up to 45 seconds, kills the job if it is still running, and exits. It
+doesn't pass the signal on, because a management command has no SIGTERM
+handler and would stop at once (for a backup, leaving a `.partial` file and a
+`down` push). `podman stop` signals only the scheduler, not its job. Set
+`stop_grace_period` to at least `60s`, as in the snippet below, so the
 container runtime doesn't kill the scheduler first (the default is 10 seconds).
 
 Compose sidecar: add it under `services:` in `compose.prod.yml`. It uses the
@@ -418,7 +437,7 @@ image the `web` service builds and the same `glidepath-data` volume (named
     image: glidepath:latest              # the image the web service builds
     command: ["python", "manage.py", "run_scheduler"]
     restart: unless-stopped
-    stop_grace_period: 60s               # the scheduler gives a job 45 s to stop
+    stop_grace_period: 60s               # the scheduler gives a job 45 s to finish
     volumes:
       - glidepath-data:/data             # the web service's database volume
       - /mnt/nas/glidepath-backups:/backups

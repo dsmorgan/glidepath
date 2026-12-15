@@ -4,6 +4,7 @@ The backup uses ``sqlite3.Connection.backup()``, which copies a consistent
 snapshot while the app keeps writing (safe with WAL). Management commands
 ``backup_db`` and ``restore_db`` wrap these functions.
 """
+import hashlib
 import logging
 import os
 import re
@@ -21,6 +22,9 @@ _NAME_RE = re.compile(r"^glidepath-(\d{8})T(\d{6})Z\.sqlite3$")
 # Leftovers of a backup run that was killed before it could clean up.
 _PARTIAL_RE = re.compile(
     r"^glidepath-\d{8}T\d{6}Z\.sqlite3\.partial(-journal|-wal|-shm)?$")
+# Snapshots taken next to the database before they are copied to the share.
+_STAGING_RE = re.compile(
+    r"^glidepath-\d{8}T\d{6}Z\.sqlite3\.staging(-journal|-wal|-shm)?$")
 STALE_PARTIAL_SECONDS = 3600
 
 
@@ -131,17 +135,14 @@ def ensure_private_dir(path, warn: bool = True) -> None:
     os.chmod(path, 0o700)
 
 
-def sweep_stale_partials(dest_dir, max_age=STALE_PARTIAL_SECONDS, now=None):
-    """Delete ``.partial`` files that a killed backup run left behind.
-
-    Each one can be a full copy of the data. Only files named like this
-    module's partials and older than ``max_age`` seconds are removed, so a
-    backup running at the same moment keeps its file. Returns the deleted paths.
-    """
+def _sweep(directory, pattern, label, max_age, now):
     now = time.time() if now is None else now
     deleted = []
-    for entry in Path(dest_dir).iterdir():
-        if not _PARTIAL_RE.match(entry.name) or not entry.is_file():
+    directory = Path(directory)
+    if not directory.is_dir():
+        return deleted
+    for entry in directory.iterdir():
+        if not pattern.match(entry.name) or not entry.is_file():
             continue
         try:
             if now - entry.stat().st_mtime < max_age:
@@ -149,27 +150,82 @@ def sweep_stale_partials(dest_dir, max_age=STALE_PARTIAL_SECONDS, now=None):
             entry.unlink()
         except FileNotFoundError:
             continue
-        logger.warning("Removed stale partial backup %s.", entry)
+        logger.warning("Removed stale %s %s.", label, entry)
         deleted.append(entry)
     return deleted
 
 
+def sweep_stale_partials(dest_dir, max_age=STALE_PARTIAL_SECONDS, now=None):
+    """Delete ``.partial`` files that a killed backup run left behind.
+
+    Each one can be a full copy of the data. Only files named like this
+    module's partials and older than ``max_age`` seconds are removed, so a
+    backup running at the same moment keeps its file. Returns the deleted paths.
+    """
+    return _sweep(dest_dir, _PARTIAL_RE, "partial backup", max_age, now)
+
+
+def sweep_stale_staging(db_dir, max_age=STALE_PARTIAL_SECONDS, now=None):
+    """Delete ``.staging`` snapshots that a killed backup run left next to the
+    database. Same rules as ``sweep_stale_partials``."""
+    return _sweep(db_dir, _STAGING_RE, "backup staging file", max_age, now)
+
+
+def _remove_with_sidecars(path: Path) -> None:
+    for leftover in (path, *(Path(str(path) + x) for x in ("-journal", "-wal", "-shm"))):
+        leftover.unlink(missing_ok=True)
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while chunk := fh.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def copy_verified(source: Path, dest: Path) -> None:
+    """Copy ``source`` to a new private file ``dest``, fsync it, then read it
+    back and compare size and SHA-256. Raises BackupError on a mismatch."""
+    old_umask = os.umask(0o077)
+    try:
+        _raw_copy(source, dest)
+    finally:
+        os.umask(old_umask)
+    want_size, got_size = source.stat().st_size, dest.stat().st_size
+    if want_size != got_size:
+        raise BackupError(
+            f"Copy to {dest} is {got_size} bytes, expected {want_size}.")
+    if _sha256(source) != _sha256(dest):
+        raise BackupError(f"Copy to {dest} does not match the verified snapshot.")
+
+
 def create_backup(source, dest_dir, now=None) -> Path:
-    """Write a verified, timestamped backup of ``source`` into ``dest_dir``."""
+    """Write a verified, timestamped backup of ``source`` into ``dest_dir``.
+
+    SQLite never opens a file in ``dest_dir`` (often a NAS share, where SQLite
+    locking can fail): the snapshot and its integrity check happen in a
+    ``.staging`` file next to the database, and only its bytes are copied to
+    ``<name>.partial`` in ``dest_dir``, verified, and renamed into place.
+    """
     now = now or datetime.now(timezone.utc)
-    dest_dir = Path(dest_dir)
+    source, dest_dir = Path(source), Path(dest_dir)
     ensure_private_dir(dest_dir)
     sweep_stale_partials(dest_dir)
+    sweep_stale_staging(source.parent)
     final = dest_dir / backup_filename(now)
     partial = dest_dir / (final.name + ".partial")
+    staging = source.parent / (final.name + ".staging")
     try:
-        snapshot(source, partial)
-        integrity_check(partial)
+        snapshot(source, staging)
+        integrity_check(staging)
+        copy_verified(staging, partial)
         os.replace(partial, final)
     except BaseException:
-        for leftover in (partial, *(Path(str(partial) + x) for x in ("-journal", "-wal", "-shm"))):
-            leftover.unlink(missing_ok=True)
+        partial.unlink(missing_ok=True)
         raise
+    finally:
+        _remove_with_sidecars(staging)
     _fsync_dir(dest_dir)
     return final
 
@@ -258,47 +314,72 @@ def _is_busy(exc) -> bool:
     return "locked" in message or "busy" in message
 
 
-def database_in_use(path):
-    """Best-effort check for a running app holding the database open.
+def access_problem(path):
+    """Why this process can't replace the database at ``path``, or None.
 
-    Returns True when another connection blocks a checkpoint or an exclusive
-    lock, False when neither is blocked, and ``STATE_UNKNOWN`` (None) when the
-    file isn't a healthy SQLite database (corrupt, not a database), so nothing
-    can be said about it. An unhealthy file is only ever opened read-only here.
-
-    A WAL database that another process has open keeps ``-wal``/``-shm``
-    files, and a checkpoint that truncates the log cannot finish while readers
-    exist. An idle app that closed all connections is not detectable, so the
-    docs also tell you to stop the app first.
+    Restoring writes next to the database and replaces it, so the directory
+    must be writable and an existing file readable and writable. Checked
+    separately from ``database_in_use`` so a healthy database in a read-only
+    place isn't reported as possibly corrupt.
     """
     path = Path(path)
+    who = f"UID {os.getuid()}" if hasattr(os, "getuid") else "this user"
+    directory = path.parent
+    if directory.exists() and not os.access(directory, os.W_OK | os.X_OK):
+        return f"the directory {directory} is not writable by {who}"
+    if path.exists() and not os.access(path, os.R_OK | os.W_OK):
+        return f"{path} is not readable and writable by {who}"
+    return None
+
+
+def probe_database(path):
+    """``(state, reason)``: ``state`` as returned by ``database_in_use``, and
+    the error text when the state is ``STATE_UNKNOWN``."""
+    path = Path(path)
     if not path.exists():
-        return False
+        return False, None
     try:
         problem = _readable(path)
         if problem:
             logger.warning("Could not check whether %s is in use: %s", path, problem)
-            return STATE_UNKNOWN
+            return STATE_UNKNOWN, problem
         conn = sqlite3.connect(str(path), timeout=1)
         try:
             row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
             if row and row[0] == 1:  # busy: a writer or reader blocks it
-                return True
+                return True, None
             conn.execute("BEGIN EXCLUSIVE")
             conn.execute("ROLLBACK")
         finally:
             conn.close()
     except sqlite3.OperationalError as exc:
         # Busy or locked means another connection holds the database. Other
-        # operational errors (I/O, can't open) say nothing either way.
+        # operational errors (I/O, read-only, can't open) say nothing either way.
         if _is_busy(exc):
-            return True
+            return True, None
         logger.warning("Could not check whether %s is in use: %s", path, exc)
-        return STATE_UNKNOWN
+        return STATE_UNKNOWN, str(exc)
     except sqlite3.DatabaseError as exc:
         logger.warning("Could not check whether %s is in use: %s", path, exc)
-        return STATE_UNKNOWN
-    return False
+        return STATE_UNKNOWN, str(exc)
+    return False, None
+
+
+def database_in_use(path):
+    """Best-effort check for a running app holding the database open.
+
+    Returns True when another connection blocks a checkpoint or an exclusive
+    lock, False when neither is blocked, and ``STATE_UNKNOWN`` (None) when the
+    file can't be checked: it isn't a healthy SQLite database (corrupt, not a
+    database), or opening it failed for another reason. An unhealthy file is
+    only ever opened read-only here.
+
+    A WAL database that another process has open keeps ``-wal``/``-shm``
+    files, and a checkpoint that truncates the log cannot finish while readers
+    exist. An idle app that closed all connections is not detectable, so the
+    docs also tell you to stop the app first.
+    """
+    return probe_database(path)[0]
 
 
 def _sidecars(path) -> list:
@@ -357,32 +438,39 @@ def save_current(target, saved) -> None:
 def restore_backup(backup_file, target, now=None, keep_current=True):
     """Replace the database at ``target`` with ``backup_file``.
 
-    Verifies the backup first. If ``target`` exists and ``keep_current`` is
-    true, saves a copy next to it as ``<name>.pre-restore-<time>Z`` (see
-    ``save_current``). Returns the path of that copy, or None.
+    Copies the backup's bytes next to ``target`` first and verifies that copy,
+    so SQLite never opens the file on the (possibly network) backup share, and
+    a bad backup is refused before anything else happens. If ``target`` exists
+    and ``keep_current`` is true, saves a copy next to it as
+    ``<name>.pre-restore-<time>Z`` (see ``save_current``). Returns the path of
+    that copy, or None.
     """
     backup_file, target = Path(backup_file), Path(target)
     if not backup_file.is_file():
         raise BackupError(f"Backup file not found: {backup_file}")
-    integrity_check(backup_file)
     now = now or datetime.now(timezone.utc)
     ensure_private_dir(target.parent, warn=False)
 
-    saved = None
-    if keep_current and target.exists():
-        saved = target.with_name(f"{target.name}.pre-restore-{now:%Y%m%dT%H%M%S}Z")
-        save_current(target, saved)
-
+    incoming = target.with_name(target.name + ".incoming")
     staged = target.with_name(target.name + ".restoring")
+    saved = None
     try:
-        snapshot(backup_file, staged)
+        _remove_with_sidecars(incoming)
+        copy_verified(backup_file, incoming)
+        integrity_check(incoming)
+
+        if keep_current and target.exists():
+            saved = target.with_name(f"{target.name}.pre-restore-{now:%Y%m%dT%H%M%S}Z")
+            save_current(target, saved)
+
+        snapshot(incoming, staged)
         integrity_check(staged)
         # Stale WAL/SHM files from the old database would corrupt the new one.
         for sidecar in _sidecars(target):
             sidecar.unlink(missing_ok=True)
         os.replace(staged, target)
     finally:
-        staged.unlink(missing_ok=True)
-        Path(str(staged) + "-journal").unlink(missing_ok=True)
+        _remove_with_sidecars(incoming)
+        _remove_with_sidecars(staged)
     _fsync_dir(target.parent)
     return saved

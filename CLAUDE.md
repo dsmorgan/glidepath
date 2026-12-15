@@ -318,8 +318,8 @@ time_window = current_year - year_born - age      # age = retirement_age OR enro
 #### Management commands
 - `refresh_fund_prices` — refresh virtual-fund prices for active providers; exits non-zero when a provider fails or has active funds but updated none. `run_scheduler` runs it nightly.
 - `verify_compositions` — audit that every VirtualFund's composition sums to 100%.
-- `capture_year_end_values` — snapshot each account's latest-upload value into `HistoricalValue` for a year (default: last year; never overwrites). Counts uploads through Jan 31, so run it after January ends; `run_scheduler` runs it Feb 1–14.
-- `backup_db` / `restore_db` — verified SQLite online backups with retention, and restore (keeps the current DB as `.pre-restore-<time>Z`, raw bytes if it is corrupt). See README "Backing up the database".
+- `capture_year_end_values` — snapshot each account's year-end value into `HistoricalValue` for a year (default: last year; never overwrites). Uploads are position exports valued on the upload day, so it picks per account the upload closest to midnight Jan 1 (newest on/before Dec 31, or earliest January one if closer), reports the gap in days, and warns over 7 days. `run_scheduler` runs it Jan 8–21.
+- `backup_db` / `restore_db` — verified SQLite online backups with retention (snapshot + integrity check in a `.staging` file next to the DB, then a hash-verified byte copy to the backup dir, so SQLite never opens files on the share), and restore (keeps the current DB as `.pre-restore-<time>Z`, raw bytes if it is corrupt). See README "Backing up the database".
 - `run_scheduler` — the sidecar job loop (backup, clearsessions, year-end capture, price refresh); each job runs as a `manage.py` child process with a time limit. See README "Scheduled jobs".
 
 ### History & Benchmarks (year-end series)
