@@ -1,5 +1,7 @@
 Django>=5.2,<5.3
 whitenoise>=6,<7
+# Fernet encryption of stored secrets (glidepath_app/encryption.py)
+cryptography>=51.0.1,<52
 
 # Financial data libraries
 yfinance>=0.2.40,<0.3

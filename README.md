@@ -117,8 +117,9 @@ fill it in. Compose reads `.env` and passes the values to the container.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `GLIDEPATH_DEBUG` | `true` | Set `false` in production. Makes the secret key and allowed hosts required and marks cookies Secure. |
+| `GLIDEPATH_DEBUG` | `true` | Set `false` in production. Makes the secret key, encryption key, and allowed hosts required and marks cookies Secure. |
 | `GLIDEPATH_SECRET_KEY` | dev-only key | Django secret key. Required when `GLIDEPATH_DEBUG=false`. |
+| `GLIDEPATH_ENCRYPTION_KEY` | public dev-only key | Encrypts stored secrets in the database. Required when `GLIDEPATH_DEBUG=false`. See [Encrypted secrets](#encrypted-secrets). |
 | `GLIDEPATH_ALLOWED_HOSTS` | `localhost,127.0.0.1,[::1]` in development | Comma-separated host names or IPs the app answers to. Required when `GLIDEPATH_DEBUG=false`. |
 | `GLIDEPATH_CSRF_TRUSTED_ORIGINS` | empty | Comma-separated origins, such as `https://glidepath.example.com`. |
 | `GLIDEPATH_DB_PATH` | `db.sqlite3` in the source tree | SQLite file. In production, put it on a volume outside the source tree. |
@@ -156,6 +157,39 @@ the OIDC redirect URI, come from the request's `Host` header.
 To check a production configuration, run `python manage.py check --deploy`
 with the production environment set. Expect two warnings, both handled by the
 proxy: `security.W004` (HSTS) and `security.W008` (HTTPS redirect).
+
+### Encrypted secrets
+
+Glidepath encrypts the secrets it stores, the OIDC client secrets and the
+market-data API keys, with `GLIDEPATH_ENCRYPTION_KEY`, so a copy of the
+database file alone yields no usable credentials. The settings pages never
+show a stored secret again: they show whether one is set, and you can replace
+it or (for API keys) clear it.
+
+Generate a key and add it to `.env`:
+
+```bash
+python3 -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())"
+```
+
+- **Production requires it.** With `GLIDEPATH_DEBUG=false`, the app (and
+  `manage.py migrate`) refuses to start without a valid key.
+- **Development doesn't.** Without a key, the app encrypts with a public
+  development key and logs a warning. That protects nothing, so set a real key
+  before you store real credentials.
+- **Store the key apart from database backups.** A backup is useful only
+  together with the key, and the key must not travel with the backup.
+- **If you lose the key**, the stored secrets can't be recovered. Set a new
+  key, then enter the client secrets and API keys again in Settings. The
+  settings pages mark secrets the current key can't decrypt as "Unreadable".
+- **To rotate the key**, put the new key first and the old one after it,
+  comma-separated (`GLIDEPATH_ENCRYPTION_KEY=new,old`), and restart. Run
+  `python manage.py reencrypt_secrets` to re-encrypt everything with the new
+  key, then remove the old key and restart again.
+
+Upgrading from a release without encryption: set `GLIDEPATH_ENCRYPTION_KEY`
+first. Migration `0032_encrypt_existing_secrets` encrypts the existing
+plaintext values in place when the container starts.
 
 ### Backing up the database
 
@@ -197,7 +231,8 @@ To enable OAuth authentication:
 
 ### API Keys
 
-Store API keys for financial data sources in Settings → API Settings:
+Store API keys for financial data sources in Settings → API Settings (stored
+encrypted; see [Encrypted secrets](#encrypted-secrets)):
 - Alpha Vantage API Key
 - Finnhub API Key
 - Polygon.io API Key

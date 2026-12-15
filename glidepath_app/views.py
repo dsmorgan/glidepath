@@ -12,6 +12,7 @@ from django.urls import reverse
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.http import require_POST, require_http_methods
 from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.debug import sensitive_post_parameters
 from django.core.paginator import Paginator, EmptyPage, PageNotAnInteger
 from django.contrib.auth.hashers import check_password
 
@@ -194,6 +195,11 @@ def home(request):
     return render(request, "glidepath_app/home.html", {'is_admin': is_admin})
 
 
+# Error reports never show these POST values.
+@sensitive_post_parameters(
+    'alpha_vantage_api_key', 'finnhub_api_key', 'polygon_api_key', 'eodhd_api_key',
+    'new_password', 'confirm_password',
+)
 def settings_view(request):
     """Settings page view - manage API keys, users, identity providers, and session settings."""
     from django.contrib.auth.hashers import make_password
@@ -221,6 +227,9 @@ def settings_view(request):
                 if api_form.is_valid():
                     api_form.save()
                     api_success_message = "API settings saved successfully!"
+                    # Fresh form: the bound one holds the submitted values and
+                    # the "set" states from before the save.
+                    api_form = APISettingsForm(instance=api_settings)
         # Handle Session Settings form
         elif 'session_settings_submit' in request.POST:
             if is_admin:
@@ -2097,6 +2106,7 @@ def delete_user(request, user_id):
     return redirect('settings')
 
 
+@sensitive_post_parameters('client_secret')
 @admin_required
 def identity_provider_detail(request, provider_id=None):
     """Add or edit an identity provider configuration."""

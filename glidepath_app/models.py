@@ -5,6 +5,8 @@ from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.contrib.auth.hashers import make_password
 
+from .fields import EncryptedTextField
+
 
 # Account types shared across Portfolio, RuleSet, and AccountUpload. Defined once
 # here so the choices stay consistent everywhere they are referenced.
@@ -99,21 +101,24 @@ class CategoryAllocation(models.Model):
 
 
 class APISettings(models.Model):
-    """Stores API keys and settings for financial data sources."""
+    """Stores API keys and settings for financial data sources.
+
+    The keys are encrypted at rest (EncryptedTextField, GLIDEPATH_ENCRYPTION_KEY).
+    """
     # Only one row should exist in this table
     id = models.AutoField(primary_key=True)
 
     # Alpha Vantage
-    alpha_vantage_api_key = models.CharField(max_length=100, blank=True, default='')
+    alpha_vantage_api_key = EncryptedTextField(blank=True, default='')
 
     # Finnhub
-    finnhub_api_key = models.CharField(max_length=100, blank=True, default='')
+    finnhub_api_key = EncryptedTextField(blank=True, default='')
 
     # Polygon.io
-    polygon_api_key = models.CharField(max_length=100, blank=True, default='')
+    polygon_api_key = EncryptedTextField(blank=True, default='')
 
     # EODHD
-    eodhd_api_key = models.CharField(max_length=100, blank=True, default='')
+    eodhd_api_key = EncryptedTextField(blank=True, default='')
 
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -248,7 +253,7 @@ class IdentityProvider(models.Model):
     auto_provision_users = models.BooleanField(default=False)
     disabled = models.BooleanField(default=False, help_text="Prevents new logins from this provider")
     client_id = models.CharField(max_length=500)
-    client_secret = models.CharField(max_length=500)
+    client_secret = EncryptedTextField()
     authorization_url = models.URLField()
     token_url = models.URLField()
     identity_path = models.CharField(max_length=200, help_text="JSON path to user identity in provider response")

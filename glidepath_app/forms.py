@@ -8,8 +8,87 @@ from .models import (
 )
 from django.contrib.auth.hashers import make_password
 
+from .encryption import UnreadableSecret
+
 
 _INPUT = 'w-full border border-gray-300 rounded-md p-2'
+
+
+class SecretField(forms.CharField):
+    """A write-only secret input: the stored value is never rendered.
+
+    ``PasswordInput(render_value=False)`` leaves ``value=`` empty even when the
+    form is bound, so neither the stored secret nor a just-typed one goes back
+    to the browser. Use it with ``SecretFieldsMixin``.
+    """
+
+    def __init__(self, *, max_length, placeholder='', **kwargs):
+        kwargs.setdefault('required', False)
+        widget = forms.PasswordInput(render_value=False, attrs={
+            'class': 'flex-1 border border-gray-300 rounded-md p-2',
+            'placeholder': placeholder,
+            # Keep browsers from offering a saved login password here.
+            'autocomplete': 'new-password',
+        })
+        super().__init__(max_length=max_length, widget=widget, **kwargs)
+
+
+class SecretFieldsMixin:
+    """ModelForm behavior for write-only secrets.
+
+    For each name in ``secret_fields``: an empty submission keeps the stored
+    value, a new value replaces it, and the ``clear_<name>`` checkbox (added for
+    names in ``clearable_secret_fields``) empties it. Names in
+    ``required_secret_fields`` must end up with a value. ``secret_states[name]``
+    is ``'set'``, ``'unset'``, or ``'unreadable'`` (stored but not decryptable
+    with the current key) for templates.
+    """
+
+    secret_fields: tuple = ()
+    clearable_secret_fields: tuple = ()
+    required_secret_fields: tuple = ()
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.secret_states = {}
+        for name in self.secret_fields:
+            # model_to_dict put the plaintext in initial; drop it so nothing
+            # (not even {{ form.field.value }}) can render it.
+            self.initial.pop(name, None)
+            stored = getattr(self.instance, name, '')
+            if isinstance(stored, UnreadableSecret):
+                state = 'unreadable'
+            elif stored:
+                state = 'set'
+            else:
+                state = 'unset'
+            self.secret_states[name] = state
+            if state != 'unset':
+                self.fields[name].widget.attrs['placeholder'] = 'Leave blank to keep the stored value'
+            if name in self.clearable_secret_fields:
+                self.fields[f'clear_{name}'] = forms.BooleanField(
+                    required=False, label='Clear the stored value',
+                )
+
+    def clean(self):
+        cleaned_data = super().clean()
+        for name in self.secret_fields:
+            if name not in cleaned_data:
+                continue  # The field already failed validation (too long).
+            new = cleaned_data[name]
+            clear = cleaned_data.get(f'clear_{name}', False)
+            if new and clear:
+                self.add_error(name, 'Enter a new value or clear the stored one, not both.')
+            elif clear:
+                cleaned_data[name] = ''
+            elif not new:
+                if name in self.required_secret_fields and self.secret_states[name] == 'unset':
+                    self.add_error(name, 'This field is required.')
+                else:
+                    # Keep what's stored, including ciphertext the current key
+                    # can't read (EncryptedTextField writes it back unchanged).
+                    cleaned_data[name] = getattr(self.instance, name, '')
+        return cleaned_data
 
 
 def _https_url_formfield(db_field, **kwargs):
@@ -63,8 +142,28 @@ class AssumptionUploadForm(forms.Form):
     )
 
 
-class APISettingsForm(forms.ModelForm):
-    """Form for managing API keys and settings."""
+class APISettingsForm(SecretFieldsMixin, forms.ModelForm):
+    """Form for managing API keys and settings. Keys are write-only."""
+
+    secret_fields = clearable_secret_fields = (
+        'alpha_vantage_api_key',
+        'finnhub_api_key',
+        'polygon_api_key',
+        'eodhd_api_key',
+    )
+
+    alpha_vantage_api_key = SecretField(
+        max_length=100, label='API Key', placeholder='Enter Alpha Vantage API Key',
+    )
+    finnhub_api_key = SecretField(
+        max_length=100, label='API Key', placeholder='Enter Finnhub API Key',
+    )
+    polygon_api_key = SecretField(
+        max_length=100, label='API Key', placeholder='Enter Polygon.io API Key',
+    )
+    eodhd_api_key = SecretField(
+        max_length=100, label='API Key', placeholder='Enter EODHD API Key (or use DEMO)',
+    )
 
     class Meta:
         model = APISettings
@@ -74,30 +173,6 @@ class APISettingsForm(forms.ModelForm):
             'polygon_api_key',
             'eodhd_api_key',
         ]
-        widgets = {
-            'alpha_vantage_api_key': forms.TextInput(attrs={
-                'class': 'w-full border border-gray-300 rounded-md p-2',
-                'placeholder': 'Enter Alpha Vantage API Key'
-            }),
-            'finnhub_api_key': forms.TextInput(attrs={
-                'class': 'w-full border border-gray-300 rounded-md p-2',
-                'placeholder': 'Enter Finnhub API Key'
-            }),
-            'polygon_api_key': forms.TextInput(attrs={
-                'class': 'w-full border border-gray-300 rounded-md p-2',
-                'placeholder': 'Enter Polygon.io API Key'
-            }),
-            'eodhd_api_key': forms.TextInput(attrs={
-                'class': 'w-full border border-gray-300 rounded-md p-2',
-                'placeholder': 'Enter EODHD API Key (or use DEMO)'
-            }),
-        }
-        labels = {
-            'alpha_vantage_api_key': 'API Key',
-            'finnhub_api_key': 'API Key',
-            'polygon_api_key': 'API Key',
-            'eodhd_api_key': 'API Key',
-        }
 
 
 class FundForm(forms.ModelForm):
@@ -229,8 +304,19 @@ class UserForm(forms.ModelForm):
         return user
 
 
-class IdentityProviderForm(forms.ModelForm):
-    """Form for managing identity provider configurations."""
+class IdentityProviderForm(SecretFieldsMixin, forms.ModelForm):
+    """Form for managing identity provider configurations.
+
+    The client secret is write-only and required: the token exchange in
+    oauth_callback always sends it, so there is no "clear" option. Replace it,
+    or delete the provider.
+    """
+
+    secret_fields = required_secret_fields = ('client_secret',)
+
+    client_secret = SecretField(
+        max_length=500, label='Client Secret', placeholder='Enter client secret',
+    )
 
     class Meta:
         model = IdentityProvider
@@ -257,11 +343,6 @@ class IdentityProviderForm(forms.ModelForm):
             'client_id': forms.TextInput(attrs={
                 'class': 'w-full border border-gray-300 rounded-md p-2',
                 'placeholder': 'Enter client ID'
-            }),
-            'client_secret': forms.TextInput(attrs={
-                'class': 'w-full border border-gray-300 rounded-md p-2',
-                'placeholder': 'Enter client secret',
-                'type': 'password'
             }),
             'authorization_url': forms.URLInput(attrs={
                 'class': 'w-full border border-gray-300 rounded-md p-2',
@@ -294,7 +375,6 @@ class IdentityProviderForm(forms.ModelForm):
             'auto_provision_users': 'Auto Provision Users',
             'disabled': 'Disabled',
             'client_id': 'Client ID',
-            'client_secret': 'Client Secret',
             'authorization_url': 'Authorization URL',
             'token_url': 'Token URL',
             'identity_path': 'Identity Path (JSON path)',

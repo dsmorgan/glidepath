@@ -20,6 +20,8 @@ PROD_ENV = {
     "GLIDEPATH_DEBUG": "false",
     "GLIDEPATH_SECRET_KEY": "x" * 10 + "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH",
     "GLIDEPATH_ALLOWED_HOSTS": "glidepath.example.com, other.example.com",
+    # A test-only key (32 bytes of 0x01): required when GLIDEPATH_DEBUG=false.
+    "GLIDEPATH_ENCRYPTION_KEY": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
 }
 
 

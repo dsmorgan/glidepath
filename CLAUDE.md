@@ -553,6 +553,26 @@ Run tests with: `docker-compose run --rm web python manage.py test`
 - Migrations applied automatically on container startup
 - For resetting: Remove `db.sqlite3` and restart container
 
+## Stored Secrets (encryption at rest)
+
+`IdentityProvider.client_secret` and the four `APISettings` API keys are
+`EncryptedTextField`s (`glidepath_app/fields.py`). The column holds
+`enc:<Fernet token>` (or `''` when empty); Python sees the plaintext as
+`encryption.Secret`, a `str` whose `repr` is redacted.
+
+- Keys: `settings.ENCRYPTION_KEYS` from `GLIDEPATH_ENCRYPTION_KEY`
+  (comma-separated; first encrypts, all decrypt). Required when
+  `GLIDEPATH_DEBUG=false`; development falls back to a public key with a warning.
+- A value no key decrypts loads as `UnreadableSecret` (equals `''`) and is
+  written back unchanged on save, so a wrong key never destroys data.
+- Forms: use `SecretField` + `SecretFieldsMixin` (`forms.py`) and the
+  `_secret_input.html` partial. Never render a stored secret into HTML: empty
+  input keeps the stored value, `clear_<name>` empties it.
+- Don't filter on encrypted fields (fresh IV per write, lookups never match).
+- Migration 0032 encrypts existing plaintext; `manage.py reencrypt_secrets`
+  re-encrypts after a key rotation. Tests: `glidepath_app/test_secrets.py`.
+- `User.import_token` is not encrypted yet (issue #104, waits on the auth ADR).
+
 ## Database Schema Changes (Recent Updates)
 
 ### User Model Enhancement (Migration 0018)
