@@ -36,8 +36,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - uses: actions/cache@v5
+        with:
+          path: .tools
+          key: tailwind-cli-3.4.17-${{ runner.os }}
+
       - name: Rebuild Tailwind CSS
         run: scripts/build_css.sh
 
-      - name: Fail if the committed CSS is stale
-        run: git diff --exit-code -- glidepath_app/static/glidepath_app/tailwind.css
+      - name: Fail if the committed CSS is missing or stale
+        run: |
+          f=glidepath_app/static/glidepath_app/tailwind.css
+          test -f "$f"
+          test -z "$(git status --porcelain -- "$f")"
