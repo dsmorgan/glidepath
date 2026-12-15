@@ -1,12 +1,13 @@
 from decimal import Decimal
 from django import forms
+from django.conf import settings
 from django.db import models
 from .models import (
     APISettings, Fund, AssetCategory, User, IdentityProvider, AccountUpload,
     Portfolio, RuleSet, AssumptionUpload, SessionSettings,
     FundProvider, VirtualFund, VirtualFundComposition,
 )
-from django.contrib.auth.hashers import make_password
+from django.contrib.auth import password_validation
 
 from .encryption import Secret, UnreadableSecret
 
@@ -223,27 +224,30 @@ class FundForm(forms.ModelForm):
 
 
 class UserForm(forms.ModelForm):
-    """Form for managing user accounts."""
+    """Admin form for adding and editing user accounts.
+
+    The identity-provider link is not editable here: a user links a provider
+    from Settings while signed in (ADR-0008). An admin can only remove a link.
+    """
     password = forms.CharField(
         label="Password",
         required=False,
+        strip=False,
         widget=forms.PasswordInput(attrs={
             'class': 'w-full border border-gray-300 rounded-md p-2',
             'placeholder': 'Enter password (leave blank to keep current)'
         }),
-        help_text="Only used for internal users. Leave blank to keep current password."
+        help_text="Required for a new user. Leave blank to keep the current password. "
+                  "Setting a password signs the user out everywhere."
     )
-    password_visible = forms.BooleanField(
+    unlink_identity_provider = forms.BooleanField(
         required=False,
-        label="Show password",
-        widget=forms.CheckboxInput(attrs={
-            'class': 'ml-2'
-        })
+        label="Remove the identity provider link",
     )
 
     class Meta:
         model = User
-        fields = ['username', 'email', 'name', 'identity_provider', 'role', 'disabled', 'password']
+        fields = ['username', 'email', 'name', 'role', 'disabled']
         widgets = {
             'username': forms.TextInput(attrs={
                 'class': 'w-full border border-gray-300 rounded-md p-2',
@@ -257,9 +261,6 @@ class UserForm(forms.ModelForm):
                 'class': 'w-full border border-gray-300 rounded-md p-2',
                 'placeholder': 'Enter full name (optional)'
             }),
-            'identity_provider': forms.Select(attrs={
-                'class': 'w-full border border-gray-300 rounded-md p-2'
-            }),
             'role': forms.RadioSelect(choices=User.ROLE_CHOICES, attrs={
                 'class': 'ml-2'
             }),
@@ -271,40 +272,34 @@ class UserForm(forms.ModelForm):
             'username': 'Username',
             'email': 'Email',
             'name': 'Full Name',
-            'identity_provider': 'Identity Provider (leave blank for internal user)',
             'role': 'Role',
             'disabled': 'Disable this account',
-            'password': 'Password',
         }
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.fields['identity_provider'].empty_label = "Internal User"
-        self.fields['identity_provider'].required = False
         self.fields['name'].required = False
-        # Remove the password field from the form's field list since we handle it separately
-        if 'password' in self.fields:
-            del self.fields['password']
+        if self.instance._state.adding or not self.instance.identity_provider_id:
+            del self.fields['unlink_identity_provider']
 
-    def clean(self):
-        cleaned_data = super().clean()
-        identity_provider = cleaned_data.get('identity_provider')
+    def clean_password(self):
         password = self.cleaned_data.get('password')
-
-        # For internal users, password is required on creation
-        if not identity_provider and not self.instance.pk and not password:
-            raise forms.ValidationError("Password is required for internal users.")
-
-        return cleaned_data
+        if not password:
+            # The UUID key is set at construction, so pk can't tell a new user.
+            if self.instance._state.adding:
+                raise forms.ValidationError("A new user needs a password.")
+            return password
+        password_validation.validate_password(password, self.instance)
+        return password
 
     def save(self, commit=True):
         user = super().save(commit=False)
-        password = self.data.get('password')
-
-        # Only update password if a new one is provided
+        password = self.cleaned_data.get('password')
         if password:
-            user.password = make_password(password)
-
+            user.set_password(password)
+        if self.cleaned_data.get('unlink_identity_provider'):
+            user.identity_provider = None
+            user.external_provider_id = ''
         if commit:
             user.save()
         return user
@@ -316,6 +311,9 @@ class IdentityProviderForm(SecretFieldsMixin, forms.ModelForm):
     The client secret is write-only and required: the token exchange in
     oauth_callback always sends it, so there is no "clear" option. Replace it,
     or delete the provider.
+
+    Endpoints and signing keys come from the issuer's discovery document, and
+    users are matched on the ID token's ``sub`` claim (ADR-0008).
     """
 
     secret_fields = required_secret_fields = ('client_secret',)
@@ -328,9 +326,8 @@ class IdentityProviderForm(SecretFieldsMixin, forms.ModelForm):
         model = IdentityProvider
         formfield_callback = _https_url_formfield
         fields = [
-            'name', 'type', 'auto_provision_users', 'disabled',
-            'client_id', 'client_secret', 'authorization_url', 'token_url',
-            'identity_path', 'email_path', 'name_path', 'scopes'
+            'name', 'type', 'issuer', 'auto_provision_users', 'disabled',
+            'client_id', 'client_secret', 'email_path', 'name_path', 'scopes'
         ]
         widgets = {
             'name': forms.TextInput(attrs={
@@ -350,17 +347,9 @@ class IdentityProviderForm(SecretFieldsMixin, forms.ModelForm):
                 'class': 'w-full border border-gray-300 rounded-md p-2',
                 'placeholder': 'Enter client ID'
             }),
-            'authorization_url': forms.URLInput(attrs={
+            'issuer': forms.URLInput(attrs={
                 'class': 'w-full border border-gray-300 rounded-md p-2',
-                'placeholder': 'https://provider.com/oauth/authorize'
-            }),
-            'token_url': forms.URLInput(attrs={
-                'class': 'w-full border border-gray-300 rounded-md p-2',
-                'placeholder': 'https://provider.com/oauth/token'
-            }),
-            'identity_path': forms.TextInput(attrs={
-                'class': 'w-full border border-gray-300 rounded-md p-2',
-                'placeholder': 'e.g., sub or id'
+                'placeholder': 'https://auth.example.com/application/o/glidepath/'
             }),
             'email_path': forms.TextInput(attrs={
                 'class': 'w-full border border-gray-300 rounded-md p-2',
@@ -381,9 +370,7 @@ class IdentityProviderForm(SecretFieldsMixin, forms.ModelForm):
             'auto_provision_users': 'Auto Provision Users',
             'disabled': 'Disabled',
             'client_id': 'Client ID',
-            'authorization_url': 'Authorization URL',
-            'token_url': 'Token URL',
-            'identity_path': 'Identity Path (JSON path)',
+            'issuer': 'Issuer URL',
             'email_path': 'Email Path (JSON path)',
             'name_path': 'Name Path (JSON path)',
             'scopes': 'Scopes',
@@ -392,6 +379,21 @@ class IdentityProviderForm(SecretFieldsMixin, forms.ModelForm):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.fields['name_path'].required = False
+        # Blank only on providers saved before ADR-0008; the form requires it.
+        self.fields['issuer'].required = True
+
+    def clean_issuer(self):
+        # Development may point at a local test provider over plain http.
+        issuer = self.cleaned_data['issuer']
+        if not issuer.startswith('https://') and not settings.DEBUG:
+            raise forms.ValidationError('The issuer URL must use https.')
+        return issuer
+
+    def clean_scopes(self):
+        scopes = self.cleaned_data['scopes']
+        if 'openid' not in scopes.split():
+            raise forms.ValidationError('Scopes must include openid.')
+        return scopes
 
 
 class RulesetSelect(forms.Select):

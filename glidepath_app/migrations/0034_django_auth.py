@@ -1,0 +1,77 @@
+"""Move users onto django.contrib.auth (ADR-0008).
+
+glidepath_app.User becomes AUTH_USER_MODEL in place: same table, UUID key,
+and foreign keys, so no rows are copied. The models now point their user
+foreign keys at settings.AUTH_USER_MODEL, which names this same table, so the
+schema of those five tables does not change.
+
+- Adds User.last_login.
+- Replaces empty passwords (users who only sign in through an identity
+  provider) with unusable ones. Existing hashes came from make_password and
+  carry over unchanged, so local users keep their passwords.
+- Replaces the provider's endpoint URLs and identity path with an issuer URL:
+  Authlib reads the endpoints and signing keys from the issuer's discovery
+  document, and users are matched on the ID token's sub claim. Existing
+  providers stay disabled for sign-in until an admin enters the issuer.
+- Deletes every session. Old sessions lack Django's auth keys, so nobody is
+  signed in by them anyway; deleting them also drops the usernames and email
+  addresses the old login code cached there.
+"""
+
+from django.contrib.auth.hashers import make_password
+from django.db import migrations, models
+
+
+def set_unusable_passwords(apps, schema_editor):
+    User = apps.get_model('glidepath_app', 'User')
+    for user in User.objects.filter(password=''):
+        user.password = make_password(None)
+        user.save(update_fields=['password'])
+
+
+def clear_unusable_passwords(apps, schema_editor):
+    User = apps.get_model('glidepath_app', 'User')
+    User.objects.filter(password__startswith='!').update(password='')
+
+
+def delete_sessions(apps, schema_editor):
+    apps.get_model('sessions', 'Session').objects.all().delete()
+
+
+class Migration(migrations.Migration):
+
+    dependencies = [
+        ('glidepath_app', '0033_convert_naive_datetimes_to_utc'),
+        ('sessions', '0001_initial'),
+    ]
+
+    operations = [
+        migrations.AddField(
+            model_name='user',
+            name='last_login',
+            field=models.DateTimeField(blank=True, null=True, verbose_name='last login'),
+        ),
+        migrations.RunPython(set_unusable_passwords, clear_unusable_passwords),
+        migrations.AddField(
+            model_name='identityprovider',
+            name='issuer',
+            field=models.URLField(blank=True, help_text='OIDC issuer URL; its /.well-known/openid-configuration document names the endpoints and signing keys'),
+        ),
+        migrations.RemoveField(
+            model_name='identityprovider',
+            name='authorization_url',
+        ),
+        migrations.RemoveField(
+            model_name='identityprovider',
+            name='identity_path',
+        ),
+        migrations.RemoveField(
+            model_name='identityprovider',
+            name='redirect_url',
+        ),
+        migrations.RemoveField(
+            model_name='identityprovider',
+            name='token_url',
+        ),
+        migrations.RunPython(delete_sessions, migrations.RunPython.noop),
+    ]

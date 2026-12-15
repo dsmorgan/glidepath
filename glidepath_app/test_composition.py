@@ -96,9 +96,7 @@ class CompositionNormalizeTests(TestCase):
         pf.account_type = "education"
         pf.enrollment_age = 18
         pf.save()
-        session = self.client.session
-        session["user_id"] = str(self.user.id)
-        session.save()
+        self.client.force_login(self.user)
         resp = self.client.get(reverse("education_dashboard", args=[pf.id]))
         self.assertEqual(resp.status_code, 200)
         self.assertContains(resp, "sum to 98")

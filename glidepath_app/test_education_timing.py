@@ -79,9 +79,7 @@ class EducationProjectionTimingTests(TestCase):
 
     def test_starting_this_year_callout_wording(self):
         pf = self._portfolio(0, withdrawal="20000")
-        session = self.client.session
-        session["user_id"] = str(self.user.id)
-        session.save()
+        self.client.force_login(self.user)
         resp = self.client.get(reverse("education_dashboard", args=[pf.id]))
         self.assertContains(resp, "Enrollment starts this year")
         self.assertNotContains(resp, "already enrolled")
@@ -93,9 +91,7 @@ class EducationProjectionTimingTests(TestCase):
 
     def test_dashboard_says_graduated(self):
         pf = self._portfolio(-5)
-        session = self.client.session
-        session["user_id"] = str(self.user.id)
-        session.save()
+        self.client.force_login(self.user)
         resp = self.client.get(reverse("education_dashboard", args=[pf.id]))
         self.assertContains(resp, "Graduated")
         self.assertNotContains(resp, "On track")

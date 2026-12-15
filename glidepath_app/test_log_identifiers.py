@@ -18,6 +18,8 @@ from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.test import TestCase, override_settings
 
+from django.urls import reverse
+
 from glidepath_app import scheduler
 from glidepath_app.models import (
     AccountPosition, AccountUpload, FundProvider, IdentityProvider, User,
@@ -54,6 +56,10 @@ def capture_everything():
     root = logging.getLogger()
     old_level = root.level
     root.addHandler(handler)
+    # LOGGING stops these from propagating to the root logger.
+    own_handlers = [logging.getLogger(name) for name in ("django", "axes")]
+    for logger in own_handlers:
+        logger.addHandler(handler)
     root.setLevel(logging.DEBUG)
     # LOGGING pins glidepath_app at INFO; lower it too so debug calls reach
     # the handler (operators may raise the log level).
@@ -68,6 +74,8 @@ def capture_everything():
             lines.extend(str(w.message) for w in caught)
     finally:
         root.removeHandler(handler)
+        for logger in own_handlers:
+            logger.removeHandler(handler)
         root.setLevel(old_level)
         app_logger.setLevel(old_app_level)
 
@@ -168,8 +176,7 @@ class LogIdentifierTests(TestCase):
     def test_reencrypt_secrets_output(self):
         IdentityProvider.objects.create(
             name="Example IdP", client_id="placeholder-client-id",
-            client_secret="placeholder-secret", authorization_url="https://idp.example.com/a",
-            token_url="https://idp.example.com/t", identity_path="sub",
+            client_secret="placeholder-secret", issuer="https://idp.example.com",
             email_path="email", scopes="openid email")
         self.assertClean(self.call("reencrypt_secrets"), "reencrypt_secrets output and logs")
         # A secret no key reads: the error names the row by pk only.
@@ -274,3 +281,82 @@ class LogIdentifierTests(TestCase):
         self.assertEqual(len(urls), 1)
         self.assertIn("msg=failed+%28ValueError%29", urls[0])
         self.assertClean(urls[0], "push URL")
+
+
+USERINFO_URL = "https://idp.example.com/app/zz-fixture-userinfo"
+
+
+@override_settings(ENCRYPTION_KEYS=[KEY_A], BASE_URL="https://glidepath.example.com")
+class SignInLogTests(TestCase):
+    """Sign-in (local and OIDC) logs internal ids only (#103, #175)."""
+
+    def setUp(self):
+        import requests
+        from glidepath_app.test_auth import (
+            FakeIdP, OIDCClientMixin, PASSWORD, make_provider)
+        self.requests = requests
+        self.password = PASSWORD
+        self.flow = OIDCClientMixin()
+        self.flow.idp = self.idp = FakeIdP()
+        self.idp.discovery["userinfo_endpoint"] = USERINFO_URL
+        running = self.idp.running()
+        running.__enter__()
+        self.addCleanup(running.__exit__, None, None, None)
+        # assertEqual and friends for the mixin's own checks.
+        for name in ("assertEqual", "assertIn"):
+            setattr(self.flow, name, getattr(self, name))
+        self.flow.client = self.client
+        self.provider = make_provider(auto_provision_users=True)
+        self.forbidden = FORBIDDEN + (USERINFO_URL, "zz-fixture-userinfo", "zz-fixture-sub")
+
+    def assertClean(self, text, where):
+        for value in self.forbidden:
+            self.assertNotIn(value, text, f"{value!r} leaked into {where}")
+
+    def claims(self, **extra):
+        claims = {"sub": "zz-fixture-sub", "email": EMAIL, "email_verified": True,
+                  "name": FULL_NAME, "preferred_username": USERNAME}
+        claims.update(extra)
+        return claims
+
+    def test_oidc_and_local_sign_in_logs_carry_ids_only(self):
+        from glidepath_app.models import User
+        flow = self.flow
+        with capture_everything() as logged:
+            # Provisioning: the new user's email, name and username are all
+            # recognizable fixture values. The ID token lacks the email, so
+            # the userinfo endpoint is called too.
+            self.idp.userinfo = {"sub": "zz-fixture-sub", "email": EMAIL, "email_verified": True}
+            flow.sign_in(self.provider, self.claims(email=None, email_verified=None))
+            user = User.objects.get(email=EMAIL)
+            self.client.post(reverse("logout"))
+            # A linked sign-in that syncs the name.
+            flow.sign_in(self.provider, self.claims(name=FULL_NAME + " Jr"))
+            self.client.post(reverse("logout"))
+            # The email belongs to an unlinked account.
+            User.objects.filter(pk=user.pk).update(identity_provider=None, external_provider_id="")
+            flow.sign_in(self.provider, self.claims())
+            # Unverified email, and an ID token for the wrong audience.
+            user.delete()
+            flow.sign_in(self.provider, self.claims(email_verified=False))
+            flow.sign_in(self.provider, self.claims(aud="zz-fixture-audience"))
+            # The provider can't be reached.
+            self.idp.token_error = self.requests.ConnectionError(
+                f"cannot reach {USERINFO_URL} for {EMAIL}")
+            flow.sign_in(self.provider, self.claims())
+            self.idp.token_error = None
+
+            # Local sign-in: success, failures, and a lockout.
+            local = User(username=USERNAME, email=EMAIL, name=FULL_NAME)
+            local.set_password(self.password)
+            local.save()
+            self.client.post(reverse("login"), {"username": USERNAME, "password": self.password})
+            self.client.post(reverse("logout"))
+            for _ in range(6):
+                self.client.post(reverse("login"), {"username": USERNAME, "password": "wrong"})
+        text = "\n".join(logged)
+        self.assertIn("OIDC: provisioned user", text)
+        self.assertIn("OIDC sign-in: user", text)
+        self.assertIn("ConnectionError", text)
+        self.assertIn("Locking out", text)
+        self.assertClean(text, "sign-in logs")

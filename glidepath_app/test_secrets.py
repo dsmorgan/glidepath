@@ -57,8 +57,7 @@ def write_raw_column(model, field_name, pk, value):
 def make_provider(**kwargs):
     fields = dict(
         name='Example IdP', client_id='placeholder-client-id', client_secret=CLIENT_SECRET,
-        authorization_url='https://idp.example.com/authorize', token_url='https://idp.example.com/token',
-        identity_path='sub', email_path='email', scopes='openid email',
+        issuer='https://idp.example.com', email_path='email', scopes='openid email',
     )
     fields.update(kwargs)
     return IdentityProvider.objects.create(**fields)
@@ -213,8 +212,7 @@ class SerializationTests(TestCase):
     def test_typed_value_starting_with_prefix_is_encrypted(self):
         form = IdentityProviderForm(data={
             'name': 'Example IdP', 'type': '0', 'client_id': 'placeholder-client-id',
-            'client_secret': 'enc:placeholder', 'authorization_url': 'https://idp.example.com/authorize',
-            'token_url': 'https://idp.example.com/token', 'identity_path': 'sub',
+            'client_secret': 'enc:placeholder', 'issuer': 'https://idp.example.com',
             'email_path': 'email', 'name_path': '', 'scopes': 'openid email',
         })
         self.assertTrue(form.is_valid(), form.errors)
@@ -379,10 +377,7 @@ class EncryptionKeySettingsTests(SimpleTestCase):
 class SecretFormTests(TestCase):
     def setUp(self):
         self.admin = User.objects.create(username='adm', email='adm@example.com', role=0)
-        session = self.client.session
-        session['user_id'] = str(self.admin.id)
-        session['is_admin'] = True
-        session.save()
+        self.client.force_login(self.admin)
         self.settings_row = APISettings.get_settings()
         self.settings_row.alpha_vantage_api_key = API_KEY
         self.settings_row.save()
@@ -439,8 +434,7 @@ class SecretFormTests(TestCase):
     def _provider_post(self, **overrides):
         data = {
             'name': 'Example IdP', 'type': '0', 'client_id': 'placeholder-client-id',
-            'client_secret': '', 'authorization_url': 'https://idp.example.com/authorize',
-            'token_url': 'https://idp.example.com/token', 'identity_path': 'sub',
+            'client_secret': '', 'issuer': 'https://idp.example.com',
             'email_path': 'email', 'name_path': '', 'scopes': 'openid email',
         }
         data.update(overrides)
@@ -475,7 +469,7 @@ class SecretFormTests(TestCase):
     def test_invalid_identity_provider_post_does_not_echo_secret(self):
         resp = self.client.post(
             reverse('identity_provider_add'),
-            self._provider_post(client_secret='placeholder-typed-secret', token_url='not a url'),
+            self._provider_post(client_secret='placeholder-typed-secret', issuer='not a url'),
         )
         self.assertEqual(resp.status_code, 200)
         self.assertNotContains(resp, 'placeholder-typed-secret')
@@ -512,10 +506,7 @@ class SecretFormTests(TestCase):
 
     def test_non_admin_sees_only_set_state(self):
         member = User.objects.create(username='mem', email='mem@example.com', role=1)
-        session = self.client.session
-        session['user_id'] = str(member.id)
-        session['is_admin'] = False
-        session.save()
+        self.client.force_login(member)
         resp = self.client.get(reverse('settings'))
         self.assertNotContains(resp, API_KEY)
         self.assertNotContains(resp, 'name="alpha_vantage_api_key"')

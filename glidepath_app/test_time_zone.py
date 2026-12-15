@@ -173,8 +173,10 @@ class MigrationTests(TransactionTestCase):
         self.assertEqual(got.astimezone(EASTERN).hour, 11)
 
     def test_every_datetime_column_in_the_registry_is_covered(self):
-        from django.apps import apps
+        # Every datetime column that existed when 0033 ran. Columns added by
+        # later migrations (User.last_login, django-axes) start out aware.
         from django.db import models
+        apps = MigrationExecutor(connection).loader.project_state(self.after).apps
         columns = {
             (m._meta.db_table, f.column)
             for m in apps.get_models() if not m._meta.proxy and m._meta.managed

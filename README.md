@@ -104,13 +104,16 @@ docker-compose run --rm web python manage.py test
 - Set preference rankings for fund recommendations
 
 ### Authentication & Security
-- **OAuth2/OIDC Support**: Integrate with identity providers like Authentik, Okta, Azure AD
-  - Automatic user provisioning
-  - Multi-provider support
-  - Secure token exchange
+- **Django's auth framework** ([ADR-0008](docs/adr/0008-django-auth-authlib-oidc.md)): sessions, password hashing, and per-request account checks
+- **OpenID Connect sign-in** through Authlib with identity providers such as Authentik, Okta, or Azure AD
+  - Verified ID tokens (signature, issuer, audience, nonce, expiry) and PKCE
+  - Users link a provider from Settings; nothing links by email
+  - Optional automatic provisioning for verified email addresses
+  - Several providers at once
 - **Local Authentication**: Internal user accounts with secure password hashing
+- **Login throttling**: five failed attempts for one username from one address lock that pair out for 15 minutes
 - **Role-Based Access**: Administrator and User roles with appropriate permissions
-- **Session Management**: Configurable session timeouts
+- **Session Management**: Configurable session timeouts; a password change signs out your other sessions
 
 ## Configuration
 
@@ -128,6 +131,8 @@ fill it in. Compose reads `.env` and passes the values to the container.
 | `GLIDEPATH_ENCRYPTION_KEY` | public dev-only key | Encrypts stored secrets in the database. Required when `GLIDEPATH_DEBUG=false`. See [Encrypted secrets](#encrypted-secrets). |
 | `GLIDEPATH_ALLOWED_HOSTS` | `localhost,127.0.0.1,[::1]` in development | Comma-separated host names or IPs the app answers to. Required when `GLIDEPATH_DEBUG=false`. |
 | `GLIDEPATH_CSRF_TRUSTED_ORIGINS` | empty | Comma-separated origins, such as `https://glidepath.example.com`. |
+| `GLIDEPATH_BASE_URL` | empty (the request's host in development) | The site's public URL, such as `https://glidepath.example.com`. Builds the OIDC redirect URI and the bookmarklet submit URL. With `GLIDEPATH_DEBUG=false`, OIDC sign-in and the Send bookmarklet stay off until you set it. |
+| `GLIDEPATH_TRUSTED_PROXY_COUNT` | `0` | How many reverse proxies append to `X-Forwarded-For`, usually `1`. Login throttling uses the client address the outermost proxy saw. |
 | `GLIDEPATH_DB_PATH` | `db.sqlite3` in the source tree | SQLite file. `compose.prod.yml` fixes it at `/data/db.sqlite3` on a named volume and ignores the `.env` value. |
 | `GLIDEPATH_HSTS_SECONDS` | `0` | HSTS max-age in seconds. Off by default because the HTTPS proxy usually sends HSTS. |
 | `GLIDEPATH_BIND` | `127.0.0.1` | Host address Compose publishes port 8000 on. |
@@ -157,8 +162,17 @@ GLIDEPATH_BIND=0.0.0.0 GLIDEPATH_ALLOWED_HOSTS=localhost,glidepath.lan,192.168.1
 ```
 
 You can put both variables in `.env` instead. The app never defaults to
-accepting any host: links it builds, such as the bookmarklet submit URL and
-the OIDC redirect URI, come from the request's `Host` header.
+accepting any host. Links that leave the site, the bookmarklet submit URL and
+the OIDC redirect URI, come from `GLIDEPATH_BASE_URL`, never from the `Host`
+header; development without it falls back to the request's host.
+
+Login throttling counts failed sign-ins per username and client IP. Behind a
+proxy, every request arrives from the proxy's address, so set
+`GLIDEPATH_TRUSTED_PROXY_COUNT` to the number of proxies that append to
+`X-Forwarded-For` (`1` for a single HTTPS proxy). Left at `0`, a lockout
+applies to that username from every address. Never set it higher than the
+real count: a client could then choose the address it is counted under. To
+clear a lockout early, run `python manage.py axes_reset_username <username>`.
 
 To check a production configuration, run `python manage.py check --deploy`
 with the production environment set. Expect two warnings, both handled by the
@@ -290,6 +304,26 @@ the old image.
    `https://glidepath.example.com/healthz`.
 
 #### Upgrade
+
+Release note (Django auth, ADR-0008, #103): Glidepath now signs users in with
+Django's auth framework and verifies OIDC ID tokens with Authlib. Migration
+0034 keeps every user, password hash, role, disabled flag, and provider link
+in place, and deletes all sessions, so **everyone signs in once after the
+upgrade**. Before you upgrade:
+
+- Set `GLIDEPATH_BASE_URL` and `GLIDEPATH_TRUSTED_PROXY_COUNT` in `.env` (see
+  [Environment variables](#environment-variables)).
+- Note each identity provider's issuer URL. The migration drops the stored
+  authorization URL, token URL, and identity path; Glidepath reads endpoints
+  from the issuer's discovery document instead. Providers stay off the login
+  page until an admin enters the issuer in Settings → Identity Providers. The
+  callback URL registered with the provider stays the same.
+- Users are now matched only on the provider's `sub` claim. A user whose
+  provider's old identity path was `sub` signs in as before. Anyone else, and
+  anyone who used to be linked by email, signs in with a local password and
+  links the provider from Settings. An admin sets a temporary password for
+  users who have none.
+- The logout link is now a button that sends a POST request.
 
 Release note (time zone, ADR-0011): Glidepath now runs in `America/New_York`
 with aware datetimes stored in UTC. Migration 0033 converts every stored
@@ -680,8 +714,7 @@ Every run logs its start, duration, and outcome (with the job's output and
 error output) to the container's log. The scheduler and the jobs it runs
 write internal IDs (user id, upload id) to logs, job output, and push
 messages, never usernames, email addresses, names, account numbers, or
-filenames. Sign-in logging still records usernames and email addresses; #103
-fixes that. For alerts, create an Uptime Kuma "Push" monitor per job and set
+filenames; sign-in logs carry user and provider ids only. For alerts, create an Uptime Kuma "Push" monitor per job and set
 `GLIDEPATH_JOB_PUSH_URL_<JOB>` (for example `GLIDEPATH_JOB_PUSH_URL_BACKUP_DB`)
 to its push URL. You can paste the URL as
 Kuma shows it, with `?status=up&msg=OK&ping=`: after each run the scheduler
@@ -699,18 +732,33 @@ Leave a job's variable empty to skip pushing for it.
 
 ### OAuth2/OIDC Setup
 
-To enable OAuth authentication:
+Glidepath signs users in with OpenID Connect through Authlib
+([ADR-0008](docs/adr/0008-django-auth-authlib-oidc.md)). It reads the
+provider's endpoints and signing keys from its discovery document, uses PKCE,
+and checks the ID token's signature, issuer, audience, nonce, and expiry.
 
-1. Configure an identity provider (e.g., Authentik)
-2. Create an OAuth2 application with:
-   - Redirect URI: `https://your-domain/auth/idp/{provider-id}/oidc/callback`
-   - Scopes: `openid profile email`
+1. Set `GLIDEPATH_BASE_URL`. The redirect URI is built from it.
+2. In Glidepath, add the provider in Settings → Identity Providers with its
+   issuer URL, client ID and secret, scopes (`openid email profile`), and the
+   claims that hold the email and name (usually `email` and `name`).
+3. Copy the callback URL the provider page shows, for example
+   `https://glidepath.example.com/auth/idp/<provider-id>/oidc/callback`, and
+   register it with your identity provider (for example, an Authentik OAuth2
+   provider).
 
-3. Add the provider in Glidepath Settings → Identity Providers with:
-   - Authorization URL
-   - Token URL
-   - Client ID and Secret
-   - JSON paths for extracting: identity (sub), email, name
+How sign-in finds the account:
+
+- Glidepath matches a user on the provider plus the ID token's `sub` claim.
+- To use a provider with an existing account, sign in with your password and
+  choose **Link** on the Settings page. Glidepath never links an account by
+  email, admins included. Keep at least one admin with a local password in
+  case the provider is down.
+- With **Auto Provision Users** on, a person with no account gets a regular
+  user, if the provider says the email is verified and no account uses it.
+- Admins can remove a link on the user's edit page.
+
+Every failed sign-in shows the same message. The container log records the
+reason with user and provider ids only.
 
 ### API Keys
 
@@ -766,7 +814,8 @@ glidepath/
 │   ├── services.py         # Business logic
 │   ├── forms.py            # Form definitions
 │   ├── tests.py            # Unit tests
-│   ├── middleware.py       # Authentication middleware
+│   ├── auth.py             # Sign-in helpers (throttling, base URL)
+│   ├── oidc.py             # OIDC sign-in and account linking (Authlib)
 │   ├── templates/          # HTML templates
 │   ├── static/             # Static assets
 │   └── management/         # Management commands
@@ -790,11 +839,20 @@ glidepath/
 
 ### OAuth Login Issues
 
-If OAuth login is not working:
-1. Check that the Identity Provider configuration matches your IdP settings
-2. Verify the redirect URI matches exactly (protocol, domain, path)
-3. Ensure `auto_provision_users` is enabled if you want automatic user creation
-4. Check application logs for detailed error messages
+If OIDC sign-in is not working:
+1. Check that `GLIDEPATH_BASE_URL` is set and that the callback URL registered
+   with the provider matches it exactly (scheme, host, and path, with no
+   trailing slash)
+2. Check that the issuer URL matches the `issuer` in the provider's
+   `/.well-known/openid-configuration` document exactly
+3. Read the container log: each failure names the reason, such as "the email
+   belongs to an existing account" (link it from Settings) or "the email is
+   not verified"
+4. Ensure `auto_provision_users` is enabled if you want automatic user creation
+
+If a local sign-in keeps failing with the right password, the account may be
+locked out after five failures. Wait 15 minutes or run
+`python manage.py axes_reset_username <username>`.
 
 ### Database Issues
 

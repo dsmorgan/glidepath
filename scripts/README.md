@@ -74,9 +74,10 @@ To change a user's password, role, or email, simply run the script with the exis
 
 1. **Password Input**: Passwords are entered interactively and are hidden from the terminal display
 2. **Password Confirmation**: Requires password to be entered twice to prevent typos
-3. **Password Hashing**: Passwords are hashed using Django's secure password hashing (PBKDF2)
-4. **Internal Users**: All users created via this script are internal (not linked to OAuth providers)
+3. **Password Hashing**: Passwords are hashed using Django's secure password hashing (PBKDF2) and must pass Django's password validators (at least 8 characters, not common, not all digits, not too close to the username or email)
+4. **Internal Users**: Every user the script creates or updates is internal: updating a user removes any identity-provider link (they can link again from Settings)
 5. **Enabled by Default**: All users are created/updated as enabled accounts
+6. **Sessions End**: Setting a password signs the user out of every session
 
 ### Container Runtime Support
 
