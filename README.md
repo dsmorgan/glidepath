@@ -161,24 +161,153 @@ proxy: `security.W004` (HSTS) and `security.W008` (HTTPS redirect).
 
 The SQLite database runs in write-ahead logging (WAL) mode, so recent writes
 can live in `db.sqlite3-wal` instead of the main file. Copying `db.sqlite3`
-with `cp` while the app runs can produce an incomplete or corrupt backup. Use
-SQLite's online backup instead, which is safe while the app runs:
+with `cp` while the app runs can produce an incomplete or corrupt backup. The
+`backup_db` command uses SQLite's online backup API instead, which is safe
+while the app runs:
 
 ```bash
-sqlite3 db.sqlite3 ".backup /path/to/backup.sqlite3"
+GLIDEPATH_BACKUP_DIR=/backups python manage.py backup_db
+# or: python manage.py backup_db --dest /backups
 ```
+
+Each run writes `glidepath-YYYYMMDDTHHMMSSZ.sqlite3` (UTC) to the directory.
+The command writes to a temporary name, runs `PRAGMA integrity_check` on the
+copy, and only then renames it into place, so the directory never holds a
+half-written backup. It exits non-zero on any failure. Files are mode `0600`
+because they contain your financial data.
+
+Retention runs after every successful backup. It keeps the newest backup of
+each of the last 14 days and of each of the last 12 months, deletes the rest,
+and never deletes the file it just wrote. Set `GLIDEPATH_BACKUP_KEEP_DAILY`
+and `GLIDEPATH_BACKUP_KEEP_MONTHLY` (or `--keep-daily` and `--keep-monthly`)
+to change the counts. The command only touches files named like its own
+backups.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `GLIDEPATH_BACKUP_DIR` | none (required) | Directory for backups. |
+| `GLIDEPATH_BACKUP_KEEP_DAILY` | `14` | Days to keep one backup for. |
+| `GLIDEPATH_BACKUP_KEEP_MONTHLY` | `12` | Months to keep one backup for. |
+
+#### Off-host storage
+
+Point `GLIDEPATH_BACKUP_DIR` at a directory on another machine by mounting it
+into the container. For example, mount an NFS or SMB share from your NAS on
+the host (say at `/mnt/nas/glidepath-backups`), then bind-mount it:
+
+```yaml
+    volumes:
+      - /mnt/nas/glidepath-backups:/backups
+    environment:
+      GLIDEPATH_BACKUP_DIR: /backups
+```
+
+With rootless podman, the container user must be able to write to the share
+(for example, map the share's owner with `userns`/`--userns=keep-id`, or set
+the share's permissions accordingly). Keep the *database* on a local disk,
+not on the share: SQLite WAL locking does not work reliably over NFS or SMB.
+Backups are single, self-contained files, so a network share is fine for
+them. Check that the first scheduled backup appears on the share.
+
+#### Restoring a backup
+
+1. Stop the web container and the scheduler. Restoring over a running app is
+   not safe.
+2. Run the restore, pointing at the backup file:
+
+   ```bash
+   python manage.py restore_db --from /backups/glidepath-20261214T023000Z.sqlite3
+   ```
+
+   The command verifies the backup with `PRAGMA integrity_check`, saves a copy
+   of the current database as `<db>.pre-restore-<time>Z`, removes stale
+   `-wal`/`-shm` files, and replaces the database. It then prints the row count
+   of each table. It refuses to run when the database looks in use; pass
+   `--force` only when you know the app is stopped. An idle app that holds no
+   open connection looks the same as a stopped app, so stopping the containers
+   in step 1 is your safeguard.
+3. Start the containers and sign in. Compare the row counts with what you
+   expect.
+
+To rehearse a restore without touching your real database, restore into a
+scratch file, then inspect it:
+
+```bash
+python manage.py restore_db --from /backups/glidepath-20261214T023000Z.sqlite3 --to /tmp/scratch.sqlite3
+GLIDEPATH_DB_PATH=/tmp/scratch.sqlite3 python manage.py migrate --check
+```
+
+The test suite runs this whole cycle (back up, restore into a fresh path,
+compare row counts) in `glidepath_app/test_backup.py`.
 
 On macOS, don't open the bind-mounted database from the host (with `sqlite3`
 or a GUI tool) while the container runs. WAL relies on shared-memory locking
 that doesn't work across the Docker Desktop file share. Stop the container
-first, or run the backup inside the container (the image has Python but not
-the `sqlite3` command):
-
-```bash
-docker-compose exec web python -c "import sqlite3; sqlite3.connect('db.sqlite3').backup(sqlite3.connect('backup.sqlite3'))"
-```
+first, or run the backup inside the container.
 
 For the same reason, keep `GLIDEPATH_DB_PATH` on a local disk, not on NFS or SMB.
+
+### Scheduled jobs
+
+`python manage.py run_scheduler` runs Glidepath's recurring jobs in a
+long-running process. The container image has no cron, so run the scheduler as
+a second container (a sidecar) from the same image, sharing the database
+volume and the backup mount with the web container.
+
+| Job | Default time | Runs |
+|---|---|---|
+| `BACKUP_DB` | `02:30` | `backup_db` |
+| `CLEARSESSIONS` | `03:30` | `clearsessions` (removes expired sessions) |
+| `CAPTURE_YEAR_END_VALUES` | `04:00` | `capture_year_end_values`, only on January 2 to 15. The command never overwrites an existing value, so the repeat runs only retry a failed one. |
+| `REFRESH_FUND_PRICES` | `06:00` | `refresh_fund_prices` |
+
+Times use the container's local time. Glidepath doesn't set `TIME_ZONE`, so
+Django runs in UTC and the container usually does too; set the container's
+`TZ` variable if you want local clock times. Set
+`GLIDEPATH_SCHEDULE_<JOB>` to `HH:MM` (24-hour) to change a time, or to `off`
+to disable a job, for example `GLIDEPATH_SCHEDULE_BACKUP_DB=01:15`.
+
+The scheduler runs one job at a time and isolates each: a failing job logs the
+exception and the other jobs and the loop keep going. If the scheduler is down
+at a job's time, it doesn't catch up when it restarts; the next day's run
+happens as usual. On SIGTERM (`podman stop`) it finishes the running job and
+exits. Raise the stop timeout (`stop_grace_period`) if a backup of a large
+database needs more than the 10-second default.
+
+Compose sidecar (add it to your production compose file):
+
+```yaml
+  scheduler:
+    image: glidepath:latest          # the same image as the web service
+    command: ["python", "manage.py", "run_scheduler"]
+    restart: unless-stopped
+    environment:
+      GLIDEPATH_DEBUG: ${GLIDEPATH_DEBUG:-}
+      GLIDEPATH_SECRET_KEY: ${GLIDEPATH_SECRET_KEY:-}
+      GLIDEPATH_ALLOWED_HOSTS: ${GLIDEPATH_ALLOWED_HOSTS:-}
+      GLIDEPATH_DB_PATH: ${GLIDEPATH_DB_PATH:-}
+      GLIDEPATH_BACKUP_DIR: /backups
+      GLIDEPATH_JOB_PUSH_URL_BACKUP_DB: ${GLIDEPATH_JOB_PUSH_URL_BACKUP_DB:-}
+      GLIDEPATH_JOB_PUSH_URL_REFRESH_FUND_PRICES: ${GLIDEPATH_JOB_PUSH_URL_REFRESH_FUND_PRICES:-}
+    volumes:
+      - glidepath-data:/data          # the same volume as the web service
+      - /mnt/nas/glidepath-backups:/backups
+```
+
+#### Seeing failures
+
+Every run logs its start, duration, and outcome (with the traceback on
+failure) to the container's output, so `podman logs scheduler` shows it. For
+alerts, create an Uptime Kuma "Push" monitor per job and set
+`GLIDEPATH_JOB_PUSH_URL_<JOB>` (for example
+`GLIDEPATH_JOB_PUSH_URL_BACKUP_DB`) to its push URL. After each run the
+scheduler requests that URL with `?status=up&msg=OK` on success or
+`?status=down&msg=<short error>` on failure, with a 5-second timeout. Set the
+monitor's heartbeat interval to a bit over 24 hours: Kuma then alerts on a
+`down` push and also when a push doesn't arrive at all (for example, when the
+scheduler is not running). A failed push is logged and never stops a job. The
+log omits the URL because it contains a secret token. Leave a job's variable
+empty to skip pushing for it.
 
 ### OAuth2/OIDC Setup
 

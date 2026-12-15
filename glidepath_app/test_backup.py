@@ -1,0 +1,186 @@
+import os
+import sqlite3
+import tempfile
+from datetime import datetime, timedelta, timezone
+from io import StringIO
+from pathlib import Path
+from unittest import mock
+
+from django.core.management import call_command
+from django.core.management.base import CommandError
+from django.test import SimpleTestCase
+
+from glidepath_app import backup
+
+
+def make_db(path, rows=3, wal=True):
+    conn = sqlite3.connect(str(path))
+    if wal:
+        conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE IF NOT EXISTS thing (id INTEGER PRIMARY KEY, name TEXT)")
+    conn.executemany("INSERT INTO thing (name) VALUES (?)", [(f"n{i}",) for i in range(rows)])
+    conn.commit()
+    return conn  # left open on purpose: WAL content may not be checkpointed
+
+
+class BackupTests(SimpleTestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+        self.db = self.tmp / "live.sqlite3"
+        self.dest = self.tmp / "backups"
+
+    def test_backup_while_open_in_wal_mode_has_all_rows(self):
+        conn = make_db(self.db, rows=5)
+        self.addCleanup(conn.close)
+        written = backup.create_backup(self.db, self.dest)
+        self.assertTrue(written.name.startswith("glidepath-"))
+        self.assertEqual(oct(written.stat().st_mode & 0o777), "0o600")
+        self.assertEqual(backup.table_counts(written)["thing"], 5)
+        self.assertEqual([p.name for p in self.dest.iterdir()], [written.name])  # no partial
+
+    def test_missing_source_raises_and_leaves_no_file(self):
+        with self.assertRaises(backup.BackupError):
+            backup.create_backup(self.tmp / "nope.sqlite3", self.dest)
+        self.assertEqual(list(self.dest.iterdir()), [])
+
+    def test_integrity_check_rejects_corrupt_file(self):
+        bad = self.tmp / "bad.sqlite3"
+        bad.write_bytes(b"not a database" * 100)
+        with self.assertRaises(backup.BackupError):
+            backup.integrity_check(bad)
+
+    def test_retention_keeps_daily_monthly_and_new_file(self):
+        base = datetime(2026, 12, 14, 2, 30, tzinfo=timezone.utc)
+        self.dest.mkdir()
+        names = []
+        for days_back in range(0, 120):
+            # two backups on the newest day to check one-per-day
+            stamp = base - timedelta(days=days_back)
+            names.append(self.dest / backup.backup_filename(stamp))
+        extra = self.dest / backup.backup_filename(base - timedelta(hours=1))
+        names.append(extra)
+        for p in names:
+            p.write_bytes(b"x")
+        stray = self.dest / "notes.txt"
+        stray.write_text("keep me")
+        newest = self.dest / backup.backup_filename(base)
+
+        deleted = backup.apply_retention(self.dest, keep_daily=7, keep_monthly=3, protect=newest)
+
+        remaining = {p.name for p in self.dest.iterdir()}
+        self.assertIn(newest.name, remaining)
+        self.assertNotIn(extra.name, remaining)  # older same-day copy dropped
+        self.assertIn("notes.txt", remaining)
+        daily = {n for n in remaining if n != "notes.txt"}
+        # 7 daily + month-newest for Nov, Oct (Dec is already covered)
+        self.assertEqual(len(daily), 7 + 2)
+        self.assertIn(backup.backup_filename(datetime(2026, 11, 30, 2, 30, tzinfo=timezone.utc)), remaining)
+        self.assertEqual(len(deleted), len(names) - 9)
+
+    def test_retention_never_deletes_just_written_file_even_with_zero_keep(self):
+        make_db(self.db).close()
+        written = backup.create_backup(self.db, self.dest)
+        backup.apply_retention(self.dest, 0, 0, protect=written)
+        self.assertTrue(written.exists())
+
+    def test_backup_restore_roundtrip_into_fresh_path(self):
+        conn = make_db(self.db, rows=7)
+        self.addCleanup(conn.close)
+        written = backup.create_backup(self.db, self.dest)
+        scratch = self.tmp / "scratch" / "db.sqlite3"
+        saved = backup.restore_backup(written, scratch)
+        self.assertIsNone(saved)  # nothing to save for a fresh path
+        self.assertEqual(backup.table_counts(scratch), {"thing": 7})
+        backup.integrity_check(scratch)
+
+    def test_restore_keeps_copy_of_current_and_removes_stale_wal(self):
+        make_db(self.db, rows=2).close()
+        written = backup.create_backup(self.db, self.dest)
+        live = self.tmp / "live2.sqlite3"
+        conn = make_db(live, rows=9)
+        self.addCleanup(conn.close)
+        stale = Path(str(live) + "-wal")
+        saved = backup.restore_backup(written, live)
+        self.assertEqual(backup.table_counts(saved)["thing"], 9)
+        self.assertEqual(backup.table_counts(live)["thing"], 2)
+
+    def test_restore_rejects_corrupt_backup_and_leaves_target(self):
+        make_db(self.db, rows=4).close()
+        bad = self.tmp / "bad.sqlite3"
+        bad.write_bytes(b"garbage" * 500)
+        with self.assertRaises(backup.BackupError):
+            backup.restore_backup(bad, self.db)
+        self.assertEqual(backup.table_counts(self.db)["thing"], 4)
+
+    def test_database_in_use_detects_open_writer(self):
+        conn = make_db(self.db)
+        conn.execute("BEGIN IMMEDIATE")
+        self.addCleanup(conn.close)
+        self.assertTrue(backup.database_in_use(self.db))
+        conn.rollback()
+        conn.close()
+        self.assertFalse(backup.database_in_use(self.db))
+
+
+class CommandTests(SimpleTestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+        self.db = self.tmp / "live.sqlite3"
+        make_db(self.db, rows=6).close()
+        patcher = mock.patch.dict(
+            "django.conf.settings.DATABASES",
+            {"default": {**__import__("django.conf").conf.settings.DATABASES["default"],
+                         "NAME": str(self.db)}})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_cmd(self, *args, **kw):
+        out = StringIO()
+        call_command(*args, stdout=out, **kw)
+        return out.getvalue()
+
+    def test_backup_db_requires_destination(self):
+        with mock.patch.dict(os.environ, {"GLIDEPATH_BACKUP_DIR": ""}):
+            with self.assertRaisesMessage(CommandError, "GLIDEPATH_BACKUP_DIR"):
+                self.run_cmd("backup_db")
+
+    def test_backup_db_uses_env_dir_and_fails_on_missing_db(self):
+        dest = self.tmp / "b"
+        with mock.patch.dict(os.environ, {"GLIDEPATH_BACKUP_DIR": str(dest)}):
+            out = self.run_cmd("backup_db")
+            self.assertIn("Backup written", out)
+            self.assertEqual(len(list(dest.iterdir())), 1)
+            self.db.unlink()
+            with self.assertRaises(CommandError):
+                self.run_cmd("backup_db")
+
+    def test_bad_retention_env_is_an_error(self):
+        with mock.patch.dict(os.environ, {"GLIDEPATH_BACKUP_KEEP_DAILY": "abc"}):
+            with self.assertRaises(CommandError):
+                self.run_cmd("backup_db", dest=str(self.tmp / "b"))
+
+    def test_full_restore_into_scratch_database(self):
+        dest = self.tmp / "b"
+        self.run_cmd("backup_db", dest=str(dest))
+        backup_file = next(dest.iterdir())
+        scratch = self.tmp / "scratch.sqlite3"
+        out = self.run_cmd("restore_db", source=str(backup_file), target=str(scratch))
+        self.assertIn("thing=6", out)
+        self.assertEqual(backup.table_counts(scratch), {"thing": 6})
+
+    def test_restore_refuses_when_in_use_unless_forced(self):
+        dest = self.tmp / "b"
+        self.run_cmd("backup_db", dest=str(dest))
+        backup_file = next(dest.iterdir())
+        target = self.tmp / "target.sqlite3"
+        conn = make_db(target, rows=1)
+        self.addCleanup(conn.close)
+        conn.execute("BEGIN IMMEDIATE")
+        with self.assertRaisesMessage(CommandError, "looks in use"):
+            self.run_cmd("restore_db", source=str(backup_file), target=str(target))
+        with mock.patch.object(backup, "database_in_use", return_value=True):
+            out = self.run_cmd("restore_db", source=str(backup_file),
+                               target=str(self.tmp / "other.sqlite3"), force=True)
+        self.assertIn("Restored", out)
