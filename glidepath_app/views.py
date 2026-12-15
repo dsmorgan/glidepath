@@ -209,9 +209,11 @@ def _build_chart_data(rules):
 
 
 def home(request):
-    """Home page view - provides overview and navigation."""
-    is_admin = request.user.is_admin()
-    return render(request, "glidepath_app/home.html", {'is_admin': is_admin})
+    """Home page: the sync status board for the acting user (#127)."""
+    current_user, is_admin = _acting_user(request)
+    from .sync_board import build_board
+    context = {'is_admin': is_admin, **build_board(current_user)}
+    return render(request, "glidepath_app/home.html", context)
 
 
 # Error reports never show these POST values.
