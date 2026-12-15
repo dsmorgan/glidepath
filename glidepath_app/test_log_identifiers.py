@@ -9,7 +9,7 @@ import logging
 import sys
 import tempfile
 import warnings
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timezone as dt_timezone
 from io import StringIO
 from pathlib import Path
 from unittest import mock
@@ -121,7 +121,7 @@ class LogIdentifierTests(TestCase):
     def test_capture_year_end_values_output(self):
         outputs = []
         # Recorded and far from the year end (exits with an error).
-        self.make_upload(datetime(2025, 12, 10, 12), "100")
+        self.make_upload(datetime(2025, 12, 10, 12, tzinfo=dt_timezone.utc), "100")
         outputs.append(self.run_capture("--final"))
         # Unparseable value in the only upload.
         from glidepath_app.models import HistoricalValue
@@ -132,7 +132,7 @@ class LogIdentifierTests(TestCase):
         AccountPosition.objects.update(current_value="100")
         outputs.append(self.run_capture(today=date(2026, 1, 9)))
         # No upload in the window.
-        AccountUpload.objects.update(upload_datetime=datetime(2020, 1, 1))
+        AccountUpload.objects.update(upload_datetime=datetime(2020, 1, 1, tzinfo=dt_timezone.utc))
         outputs.append(self.run_capture())
         joined = "\n".join(outputs)
         self.assertClean(joined, "capture_year_end_values output")
@@ -221,7 +221,7 @@ class LogIdentifierTests(TestCase):
     def test_capture_helper_sees_a_leaking_logger_call(self):
         # Guards the guard: a logger call that formats a model instance
         # (its __str__ holds the username and filename) must be caught.
-        up = self.make_upload(datetime(2025, 12, 30), "10")
+        up = self.make_upload(datetime(2025, 12, 30, 12, tzinfo=dt_timezone.utc), "10")
         with capture_everything() as logged:
             logging.getLogger("glidepath_app.fixture").warning("bad upload %s", up)
         with self.assertRaises(AssertionError):

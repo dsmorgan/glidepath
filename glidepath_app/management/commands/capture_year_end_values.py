@@ -27,7 +27,6 @@ stale value that would then stick forever.
 from datetime import date, datetime
 from decimal import Decimal
 
-from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
@@ -52,8 +51,7 @@ def _year_window(year: int):
     start = datetime(year, 1, 1)
     year_end = datetime(year + 1, 1, 1)
     end = datetime(year + 1, 2, 1)
-    if settings.USE_TZ:
-        start, year_end, end = (timezone.make_aware(d) for d in (start, year_end, end))
+    start, year_end, end = (timezone.make_aware(d) for d in (start, year_end, end))
     return start, year_end, end
 
 
@@ -75,7 +73,7 @@ def _mask(account_number: str) -> str:
 
 
 def _today() -> date:
-    return datetime.now().date()
+    return timezone.localdate()
 
 
 def gap_days(upload, year_end) -> float:
@@ -195,7 +193,7 @@ class Command(BaseCommand):
                     waiting += 1
                     self.stdout.write(
                         f"  user {user.id} {_mask(account_number)}: closest upload "
-                        f"({chosen.upload_datetime:%Y-%m-%d}) is {gap:.1f} days "
+                        f"({timezone.localtime(chosen.upload_datetime):%Y-%m-%d}) is {gap:.1f} days "
                         f"from the year end; waiting for a closer upload (the "
                         f"January {WINDOW_LAST_DAY} run records the best one)."
                     )
@@ -207,7 +205,7 @@ class Command(BaseCommand):
                 created += 1
                 self.stdout.write(
                     f"  user {user.id} {year} {_mask(account_number)}: recorded "
-                    f"(upload of {chosen.upload_datetime:%Y-%m-%d}, "
+                    f"(upload of {timezone.localtime(chosen.upload_datetime):%Y-%m-%d}, "
                     f"{gap:.1f} days from the year end)"
                 )
                 if gap > MAX_GAP_DAYS:

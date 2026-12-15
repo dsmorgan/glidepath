@@ -11,6 +11,7 @@ from unittest import mock
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.test import SimpleTestCase, TestCase
+from django.utils import timezone
 
 from glidepath_app import scheduler
 from glidepath_app.scheduler import Job
@@ -301,7 +302,8 @@ class CaptureYearEndPickTests(TestCase):
                                           upload_type="fidelity", filename="f.csv",
                                           entry_count=len(symbols))
         # upload_datetime is auto_now_add, so set it with update().
-        AccountUpload.objects.filter(id=up.id).update(upload_datetime=when)
+        AccountUpload.objects.filter(id=up.id).update(
+            upload_datetime=timezone.make_aware(when))
         for symbol in symbols:
             AccountPosition.objects.create(upload=up, account_number=account, symbol=symbol,
                                            description="", quantity="1", current_value=value)

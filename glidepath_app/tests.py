@@ -5,6 +5,10 @@ from datetime import date, datetime
 from decimal import Decimal
 from unittest import mock
 
+from django.utils import timezone
+
+from glidepath_app.timeutil import current_calendar_year
+
 
 def _year_born_for(years_to_enrollment, enrollment_age=18):
     """Birth year that yields a given years-to-enrollment for `enrollment_age`.
@@ -12,7 +16,7 @@ def _year_born_for(years_to_enrollment, enrollment_age=18):
     years_to_enrollment = (year_born + enrollment_age) - current_year, so
     year_born = current_year + years_to_enrollment - enrollment_age.
     """
-    return datetime.now().year + years_to_enrollment - enrollment_age
+    return current_calendar_year() + years_to_enrollment - enrollment_age
 
 from django.conf import settings
 from django.test import TestCase
@@ -1504,7 +1508,7 @@ class HistoryTests(TestCase):
         rows = {r["year"]: r for r in history["rows"]}
         self.assertEqual(rows[2020]["value"], 1000.0)
         self.assertEqual(rows[2022]["benchmark"], 990.0)  # 1000 * 99/100, no flows
-        current_year = datetime.now().year
+        current_year = current_calendar_year()
         self.assertIn(current_year, rows)
         self.assertTrue(rows[current_year]["is_live"])
         self.assertEqual(rows[current_year]["value"], 1500.0)
@@ -1684,7 +1688,8 @@ class HistoryTests(TestCase):
         upload = AccountUpload.objects.create(user=self.user, file_datetime="x",
                                               upload_type="fidelity", filename="f.csv", entry_count=2)
         # Place the upload inside the 2025 window (auto_now_add needs an update()).
-        AccountUpload.objects.filter(id=upload.id).update(upload_datetime=datetime(2025, 12, 30))
+        AccountUpload.objects.filter(id=upload.id).update(
+            upload_datetime=timezone.make_aware(datetime(2025, 12, 30)))
         AccountPosition.objects.create(upload=upload, account_number="A1", symbol="VTI",
                                        description="", quantity="10", current_value="$1,500.00")
         AccountPosition.objects.create(upload=upload, account_number="A1", symbol="BND",
@@ -1747,7 +1752,8 @@ class HistoryTests(TestCase):
         from .models import HistoricalValue
         upload = AccountUpload.objects.create(user=self.user, file_datetime="x",
                                               upload_type="fidelity", filename="junk.csv", entry_count=2)
-        AccountUpload.objects.filter(id=upload.id).update(upload_datetime=datetime(2025, 12, 30))
+        AccountUpload.objects.filter(id=upload.id).update(
+            upload_datetime=timezone.make_aware(datetime(2025, 12, 30)))
         AccountPosition.objects.create(upload=upload, account_number="J1", symbol="VTI",
                                        description="", quantity="10", current_value="1500")
         AccountPosition.objects.create(upload=upload, account_number="J1", symbol="XX",
@@ -1765,7 +1771,8 @@ class HistoryTests(TestCase):
         from .models import HistoricalValue
         upload = AccountUpload.objects.create(user=self.user, file_datetime="x",
                                               upload_type="fidelity", filename="old.csv", entry_count=1)
-        AccountUpload.objects.filter(id=upload.id).update(upload_datetime=datetime(2023, 6, 1))
+        AccountUpload.objects.filter(id=upload.id).update(
+            upload_datetime=timezone.make_aware(datetime(2023, 6, 1)))
         AccountPosition.objects.create(upload=upload, account_number="CLOSED-1", symbol="VTI",
                                        description="", quantity="10", current_value="9999")
         call_command("capture_year_end_values", "--year", "2025", "--username", "h")
