@@ -138,3 +138,26 @@ class StaticFilesTests(SimpleTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn("javascript", response["Content-Type"])
         response.close()
+
+
+class StaticFinderSettingsTests(SimpleTestCase):
+    """Finders serve static files unless the image collected them at build time."""
+
+    def test_development_always_uses_finders(self):
+        with mock.patch.object(Path, "is_dir", return_value=True):
+            self.assertTrue(load_settings({})["WHITENOISE_USE_FINDERS"])
+
+    def test_production_checkout_without_collected_files_uses_finders(self):
+        # A bind-mounted checkout running with DEBUG off has no STATIC_ROOT.
+        with mock.patch.object(Path, "is_dir", return_value=False):
+            self.assertTrue(load_settings(PROD_ENV)["WHITENOISE_USE_FINDERS"])
+
+    def test_production_image_serves_only_collected_files(self):
+        with mock.patch.object(Path, "is_dir", return_value=True):
+            self.assertFalse(load_settings(PROD_ENV)["WHITENOISE_USE_FINDERS"])
+
+    def test_collectstatic_writes_compressed_copies(self):
+        self.assertEqual(
+            load_settings({})["STORAGES"]["staticfiles"]["BACKEND"],
+            "whitenoise.storage.CompressedStaticFilesStorage",
+        )
