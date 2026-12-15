@@ -1,16 +1,14 @@
 """Sign-in helpers shared by the views and django-axes (ADR-0008)."""
 
-import hashlib
 import ipaddress
 import logging
 import secrets
 import time
-from datetime import timedelta
 
 from django.conf import settings
 from django.core import signing
 from django.core.exceptions import ImproperlyConfigured, ValidationError
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import F
 from django.shortcuts import render
 from django.utils import timezone
@@ -176,29 +174,34 @@ SIGNED_IN_AT_KEY = 'signed_in_at'
 # database (StepUpFailure), not the session or a cache: gunicorn runs several
 # worker processes, and parallel requests would each read the same session.
 SESSION_PASSWORD_FAILURE_LIMIT = 5
-STEP_UP_FAILURE_RETENTION = timedelta(days=1)
-
-
-def _session_hash(request):
-    if not request.session.session_key:
-        request.session.save()
-    return hashlib.sha256(request.session.session_key.encode()).hexdigest()
 
 
 def reserve_password_attempt(request, user):
     """Count one current-password attempt for this session before checking
-    it, atomically, and return this attempt's number (1 for the first)."""
+    it, atomically, and return this attempt's number (1 for the first).
+
+    The count is a StepUpFailure row tied to the session row, so it ends
+    with the session and never by age."""
+    from django.contrib.sessions.models import Session
     from .models import StepUpFailure
-    now = timezone.now()
-    StepUpFailure.objects.filter(last_attempt__lt=now - STEP_UP_FAILURE_RETENTION).delete()
-    session_hash = _session_hash(request)
-    with transaction.atomic():
-        row, _ = StepUpFailure.objects.get_or_create(session_hash=session_hash,
-                                                     defaults={'user': user})
-        # The UPDATE takes the write lock until commit, so this transaction
-        # reads its own increment and no other.
-        StepUpFailure.objects.filter(pk=row.pk).update(attempts=F('attempts') + 1, last_attempt=now)
-        return StepUpFailure.objects.values_list('attempts', flat=True).get(pk=row.pk)
+    if not request.session.session_key:
+        request.session.save()
+    key = request.session.session_key
+    # A parallel request may already have signed this session out (and its
+    # row went with it): refuse rather than start a fresh count.
+    gone = SESSION_PASSWORD_FAILURE_LIMIT + 1
+    if not Session.objects.filter(session_key=key).exists():
+        return gone
+    try:
+        with transaction.atomic():
+            row, _ = StepUpFailure.objects.get_or_create(session_id=key, defaults={'user': user})
+            # The UPDATE takes the write lock until commit, so this
+            # transaction reads its own increment and no other.
+            StepUpFailure.objects.filter(pk=row.pk).update(
+                attempts=F('attempts') + 1, last_attempt=timezone.now())
+            return StepUpFailure.objects.values_list('attempts', flat=True).get(pk=row.pk)
+    except IntegrityError:  # the session row vanished mid-transaction
+        return gone
 
 
 def _sign_out_after_failures(request, user, attempts):
@@ -229,7 +232,7 @@ def password_matches(request, user, password):
     if password:
         checked = authenticate(request, username=user.get_username(), password=password)
     if checked is not None and checked.pk == user.pk:
-        StepUpFailure.objects.filter(session_hash=_session_hash(request)).delete()
+        StepUpFailure.objects.filter(session_id=request.session.session_key).delete()
         return True
     if attempt >= SESSION_PASSWORD_FAILURE_LIMIT:
         _sign_out_after_failures(request, user, attempt)

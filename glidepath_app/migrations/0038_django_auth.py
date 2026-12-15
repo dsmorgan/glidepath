@@ -106,9 +106,9 @@ class Migration(migrations.Migration):
             name='StepUpFailure',
             fields=[
                 ('id', models.UUIDField(default=uuid.uuid4, editable=False, primary_key=True, serialize=False)),
-                ('session_hash', models.CharField(max_length=64, unique=True)),
                 ('attempts', models.PositiveIntegerField(default=0)),
                 ('last_attempt', models.DateTimeField(db_index=True, default=django.utils.timezone.now)),
+                ('session', models.OneToOneField(on_delete=django.db.models.deletion.CASCADE, related_name='+', to='sessions.session')),
                 ('user', models.ForeignKey(on_delete=django.db.models.deletion.CASCADE, related_name='+', to=settings.AUTH_USER_MODEL)),
             ],
         ),

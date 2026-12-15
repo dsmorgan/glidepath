@@ -369,8 +369,10 @@ class ParallelAttemptTests(TestCase):
                 self.assertLogs("glidepath_app.auth", "WARNING"):
             self.assertFalse(password_matches(requests[0], self.member, "wrong"))
         self.assertEqual(len(checks), SESSION_PASSWORD_FAILURE_LIMIT)
-        self.assertEqual(StepUpFailure.objects.get().attempts, 10)
+        # The fifth failure signed the session out; its counter went with it,
+        # and the later requests were refused without a password check.
         self.assertNotIn(SESSION_KEY, self.client.session)
+        self.assertFalse(StepUpFailure.objects.exists())
 
     def test_the_session_count_is_not_kept_in_the_session(self):
         from .auth import password_matches
@@ -383,6 +385,47 @@ class ParallelAttemptTests(TestCase):
             with self.assertLogs("glidepath_app.auth", "WARNING"):
                 password_matches(self.session_request(key), self.member, "wrong")
         self.assertNotIn(SESSION_KEY, self.client.session)
+
+    def test_an_old_count_for_a_live_session_still_blocks(self):
+        from .auth import password_matches
+        from .models import StepUpFailure
+        self.client.force_login(self.member)
+        key = self.client.session.session_key
+        with mock.patch("django.contrib.auth.authenticate", return_value=None):
+            for _ in range(4):
+                password_matches(self.session_request(key), self.member, "wrong")
+        StepUpFailure.objects.update(last_attempt=timezone.now() - timedelta(days=30))
+        # Another user's attempts don't purge it.
+        other = local_user(username="other", email="other@example.com")
+        other_client = Client()
+        other_client.force_login(other)
+        other_request = self.session_request(other_client.session.session_key)
+        other_request.user = other
+        with mock.patch("django.contrib.auth.authenticate", return_value=None):
+            password_matches(other_request, other, "wrong")
+        self.assertEqual(StepUpFailure.objects.get(session_id=key).attempts, 4)
+        checks = []
+        with mock.patch("django.contrib.auth.authenticate",
+                        side_effect=lambda request, **kw: checks.append(1)), \
+                self.assertLogs("glidepath_app.auth", "WARNING"):
+            password_matches(self.session_request(key), self.member, PASSWORD)
+        # The fifth attempt was checked (and failed), and signed the session out.
+        self.assertEqual(len(checks), 1)
+        self.assertNotIn(SESSION_KEY, self.client.session)
+        # The session is gone, so the stolen cookie reaches nothing.
+        resp = self.client.post(reverse("oidc_unlink"), {"current_password": PASSWORD})
+        self.assertTrue(resp["Location"].startswith(reverse("login")))
+
+    def test_the_count_ends_with_its_session(self):
+        from .auth import password_matches
+        from .models import StepUpFailure
+        self.client.force_login(self.member)
+        key = self.client.session.session_key
+        with mock.patch("django.contrib.auth.authenticate", return_value=None):
+            password_matches(self.session_request(key), self.member, "wrong")
+        self.assertTrue(StepUpFailure.objects.filter(session_id=key).exists())
+        self.client.post(reverse("logout"))
+        self.assertFalse(StepUpFailure.objects.exists())
 
     @override_settings(AXES_USERNAME_FAILURE_LIMIT=10)
     def test_parallel_logins_with_one_cookie_get_one_exemption(self):

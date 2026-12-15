@@ -391,11 +391,13 @@ class StepUpFailure(models.Model):
     """Wrong current passwords entered in one signed-in session (step-up,
     password change). auth.password_matches reserves an attempt here with an
     atomic increment before it checks the password, so parallel requests
-    can't get past SESSION_PASSWORD_FAILURE_LIMIT. Keyed by a SHA-256 of the
-    session key, never the key itself."""
+    can't get past SESSION_PASSWORD_FAILURE_LIMIT. The row lives exactly as
+    long as its session: deleting the session (logout, a password change
+    cycling the key, clearsessions) deletes it, and nothing purges it by age,
+    so a stolen long-lived session never gets fresh guesses."""
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='+')
-    session_hash = models.CharField(max_length=64, unique=True)
+    session = models.OneToOneField('sessions.Session', on_delete=models.CASCADE, related_name='+')
     attempts = models.PositiveIntegerField(default=0)
     last_attempt = models.DateTimeField(default=timezone.now, db_index=True)
 
