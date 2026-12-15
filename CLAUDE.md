@@ -321,9 +321,11 @@ time_window = current_year - year_born - age      # age = retirement_age OR enro
 - **Portfolio create/edit** — an account-type selector toggles retirement (Year Born + Retirement Age) vs education (Year Born + Enrollment Age + funding fields); initial visibility is rendered server-side from `account_type`.
 
 #### Management commands
-- `refresh_fund_prices` — manually refresh virtual-fund prices for active providers (schedulable via cron/queue; no scheduled job ships by default).
+- `refresh_fund_prices` — refresh virtual-fund prices for active providers; exits non-zero when a provider fails or has active funds but updated none. `run_scheduler` runs it nightly.
 - `verify_compositions` — audit that every VirtualFund's composition sums to 100%.
-- `capture_year_end_values` — snapshot each account's latest-upload value into `HistoricalValue` for a year (default: last year; never overwrites). Run in early January or via cron.
+- `capture_year_end_values` — snapshot each account's year-end value into `HistoricalValue` for a year (default: last year; never overwrites). Uploads are position exports valued on the upload day, so per account it uses the usable upload closest to midnight Jan 1 (newest on/before Dec 31, or earliest January one if closer; blank/≤0/unparseable totals fall through to the next-closest). `run_scheduler` runs it Jan 8–21: until Jan 20 it skips accounts whose best upload is >7 days away (waiting); Jan 21, `--final` or `--year` record the best available. Exits non-zero when it recorded a gap over 7 days.
+- `backup_db` / `restore_db` — verified SQLite online backups with retention (snapshot + integrity check in a `.staging` file next to the DB, then a hash-verified byte copy to the backup dir, so SQLite never opens files on the share), and restore (keeps the current DB as `.pre-restore-<time>Z`, raw bytes if it is corrupt). See README "Backing up the database".
+- `run_scheduler` — the sidecar job loop (backup, clearsessions, year-end capture, price refresh); each job runs as a `manage.py` child process with a time limit. See README "Scheduled jobs".
 
 ### History & Benchmarks (year-end series)
 

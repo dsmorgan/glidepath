@@ -4,7 +4,7 @@ Usage:
     python manage.py refresh_fund_prices --provider nysaves
     python manage.py refresh_fund_prices            # all active providers with a scraper
 """
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 
 from glidepath_app.models import FundProvider
 from glidepath_app.scraper_service import refresh_virtual_fund_prices
@@ -30,11 +30,13 @@ class Command(BaseCommand):
                 self.stdout.write("No providers with a configured scraper.")
                 return
 
+        failed = []
         for slug in slugs:
             try:
                 result = refresh_virtual_fund_prices(slug)
             except Exception as exc:  # surface, don't crash the whole run
                 self.stderr.write(self.style.ERROR(f"{slug}: refresh failed: {exc}"))
+                failed.append(slug)
                 continue
 
             self.stdout.write(self.style.SUCCESS(
@@ -51,3 +53,13 @@ class Command(BaseCommand):
                     f"  {len(result['unmatched_scraped'])} scraped row(s) matched no fund: "
                     + ", ".join(result["unmatched_scraped"])
                 )
+            if result["updated"] == 0 and result["not_updated"]:
+                # Active funds exist but the scrape priced none of them: most
+                # likely the provider changed its page layout.
+                self.stderr.write(self.style.ERROR(
+                    f"{slug}: no active fund was updated; the price page may have changed."))
+                failed.append(slug)
+
+        if failed:
+            # Exit non-zero so the scheduler (and Uptime Kuma) see the failure.
+            raise CommandError("Price refresh failed for: " + ", ".join(failed))
