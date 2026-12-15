@@ -4,11 +4,12 @@ A portfolio includes whole accounts (PortfolioAccount, holdings bought later
 included) or single holdings (PortfolioItem). Fixtures are synthetic.
 """
 from decimal import Decimal
+from unittest import mock
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
-from django.test import TestCase, TransactionTestCase
+from django.test import RequestFactory, TestCase, TransactionTestCase
 from django.urls import reverse
 
 from .account_services import (
@@ -23,7 +24,10 @@ from .models import (
     PortfolioItem, User,
 )
 from .services import import_glidepath_rules
-from .views import _provider_for_education_portfolio
+from .account_services import Membership
+from .views import (
+    _posted_membership, _provider_for_education_portfolio, _save_membership,
+)
 
 RULES = (
     "gt-retire-age,lt-retire-age,Stocks,Bonds,Stocks:Large Cap,Bonds:Govt\n"
@@ -261,6 +265,18 @@ class MembershipAnalysisTests(TestCase):
         content = self.client.get(reverse("portfolios")).content.decode()
         self.assertNotIn('id="unassigned-accounts"', content)
 
+    def test_unassigned_list_ignores_a_row_crossing_owners(self):
+        stranger = User.objects.create(username="s", email="s@example.com")
+        import_fidelity_csv(fidelity_csv([("A2", "Theirs", "GV", "1.00")]), stranger, "s.csv")
+        pf = self._portfolio()
+        self._whole(pf, "A1")
+        # A stray row pointing at the stranger's A2 must not hide the user's A2.
+        PortfolioAccount.objects.create(
+            portfolio=pf, account=Account.objects.get(user=stranger, account_number="A2"))
+        login(self.client, self.user)
+        content = self.client.get(reverse("portfolios")).content.decode()
+        self.assertIn("1 account(s) with holdings are in no portfolio", content)
+
     def test_warning_shows_when_nothing_chosen_is_still_held(self):
         # The only chosen holding was sold; the new fund is all that's left.
         pf = self._portfolio()
@@ -436,13 +452,56 @@ class MembershipEditTests(TestCase):
         self.assertEqual(groups["A1"]["mode"], "whole")
         self.assertEqual(groups["A2"]["mode"], "symbols")
 
-    def test_missing_account_rows_are_created_for_the_picker(self):
+    def test_positions_without_an_account_row_get_a_group_without_writing(self):
         upload = AccountUpload.objects.create(user=self.user, file_datetime="x",
                                               upload_type="fidelity", filename="x.csv")
         AccountPosition.objects.create(upload=upload, account_number="A3", symbol="LC",
                                        description="", current_value="1")
         groups = self._groups(self.client.get(reverse("portfolio_create")))
-        self.assertIsNotNone(groups["A3"]["account"])
+        self.assertIsNone(groups["A3"]["account"])
+        self.assertEqual([h["symbol"] for h in groups["A3"]["holdings"]], ["LC"])
+        self.assertFalse(Account.objects.filter(account_number="A3").exists())
+
+    def _stranger_with_a1(self):
+        """Another user whose account shares the number A1."""
+        stranger = User.objects.create(username="s2", email="s2@example.com")
+        import_fidelity_csv(fidelity_csv([("A1", "Theirs", "LC", "999.00")]),
+                            stranger, "s.csv")
+        return Account.objects.get(user=stranger, account_number="A1")
+
+    def test_posted_membership_ignores_another_users_account_uuid(self):
+        theirs = self._stranger_with_a1()
+        request = RequestFactory().post("/", {
+            f"mode-{theirs.id}": "whole", f"mode-{self.a2.id}": "whole"})
+        membership = _posted_membership(request, self.user, self.pf)
+        self.assertEqual(membership.whole, {"A2"})
+
+    def test_save_membership_takes_only_the_owners_account(self):
+        theirs = self._stranger_with_a1()
+        _save_membership(self.pf, Membership(whole={"A1"}))
+        rows = list(PortfolioAccount.objects.all())
+        self.assertEqual([r.account_id for r in rows], [self.a1.id])
+        self.assertNotEqual(rows[0].account_id, theirs.id)
+
+    def test_failed_edit_save_changes_nothing(self):
+        PortfolioItem.objects.create(portfolio=self.pf, account_number="A1", symbol="LC")
+        with mock.patch.object(PortfolioAccount.objects, "bulk_create",
+                               side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                self.client.post(reverse("edit_portfolio", args=[self.pf.id]), self._form(**{
+                    "name": "renamed", f"mode-{self.a2.id}": "whole"}))
+        self.pf.refresh_from_db()
+        self.assertEqual(self.pf.name, "pf")
+        self.assertEqual(list(self.pf.items.values_list("account_number", "symbol")),
+                         [("A1", "LC")])
+
+    def test_failed_create_leaves_no_portfolio(self):
+        with mock.patch.object(PortfolioAccount.objects, "bulk_create",
+                               side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                self.client.post(reverse("portfolio_create"), self._form(**{
+                    "name": "new", f"mode-{self.a1.id}": "whole"}))
+        self.assertFalse(Portfolio.objects.filter(name="new").exists())
 
     def test_picker_binds_no_inline_handlers(self):
         content = self.client.get(reverse("edit_portfolio", args=[self.pf.id])).content.decode()

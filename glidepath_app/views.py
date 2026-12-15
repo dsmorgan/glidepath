@@ -1003,7 +1003,8 @@ def portfolios_view(request):
         in_a_portfolio = (
             set(PortfolioItem.objects.filter(portfolio__user=current_user)
                 .values_list('account_number', flat=True))
-            | set(PortfolioAccount.objects.filter(portfolio__user=current_user)
+            | set(PortfolioAccount.objects.filter(portfolio__user=current_user,
+                                                  account__user=current_user)
                   .values_list('account__account_number', flat=True)))
         unassigned_accounts = [
             a for a in Account.objects.filter(user=current_user, last_as_of__isnull=False)
@@ -1497,16 +1498,14 @@ def _membership_groups(owner, membership: Membership) -> list:
     """
     from .file_dates import is_stale
 
+    # Account numbers with positions but no Account row (positions written
+    # outside the importers) still get a group, with chosen holdings only:
+    # GET never writes, so the row appears with the next import.
     held_numbers = set(AccountPosition.objects.filter(upload__user=owner)
                        .values_list('account_number', flat=True).distinct())
     accounts = {a.account_number: a for a in Account.objects.filter(user=owner)}
-    if held_numbers - set(accounts):
-        # Positions whose Account row is missing (written outside the
-        # importers): create the rows so the account can be taken whole.
-        sync_accounts(owner)
-        accounts = {a.account_number: a for a in Account.objects.filter(user=owner)}
 
-    numbers = set(accounts) | membership.accounts
+    numbers = set(accounts) | held_numbers | membership.accounts
     snapshots = current_uploads(owner, numbers)
     current = {}
     if snapshots:

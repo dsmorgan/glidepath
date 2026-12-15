@@ -43,6 +43,8 @@ the script below binds listeners and reads data-* attributes.
                     </label>
                 </div>
             </fieldset>
+            {% elif group.as_of %}
+            <p class="mt-2 text-xs text-gray-500">This account has no account record yet, so you can include chosen holdings only. Upload it again to include it whole.</p>
             {% else %}
             <p class="mt-2 text-xs text-gray-500">No upload holds this account any more. Its chosen holdings stay in the portfolio until you uncheck them.</p>
             {% endif %}
