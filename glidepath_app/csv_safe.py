@@ -19,3 +19,11 @@ def csv_safe(value):
     if isinstance(value, str) and value.startswith(FORMULA_PREFIXES):
         return "'" + value
     return value
+
+
+def csv_unsafe(value):
+    """Exact inverse of csv_safe(): strip one leading ``'`` only when the next
+    character is one csv_safe() guards, so export then re-import round-trips."""
+    if isinstance(value, str) and value.startswith("'") and value[1:].startswith(FORMULA_PREFIXES):
+        return value[1:]
+    return value

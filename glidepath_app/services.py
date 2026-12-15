@@ -197,6 +197,7 @@ def export_glidepath_rules(ruleset: RuleSet) -> str:
     )
 
     # Class and category names are user-derived header cells, so guard them
+    # (a no-op for the four real class names; it matters for custom ones)
     # (the row keys below use the same guarded names).
     headers = ["gt-retire-age", "lt-retire-age"]
     headers += [csv_safe(ac.name) for ac in asset_classes]

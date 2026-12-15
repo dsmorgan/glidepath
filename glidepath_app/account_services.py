@@ -389,6 +389,9 @@ def _parse_money(value: str):
 # is older than this many days (or has no recorded date).
 NYSAVES_STALE_PRICE_DAYS = 7
 
+# Ends the row error for a computed value that cannot be stored.
+NYSAVES_UNSTORABLE_SUFFIX = "value is too large or invalid to store"
+
 NYSAVES_CSV_COLUMNS = [
     "Account Number", "Account Name", "Portfolio Name",
     "Units", "Unit Price", "Current Value",
@@ -514,7 +517,7 @@ def ingest_nysaves_rows(rows, user: User, filename: str,
                 raw_value = str(row.get('Current Value') or '').strip()
                 if raw_value:
                     warnings.append(
-                        f"{fund.slug}: Current Value could not be read, so the "
+                        f"{fund.slug} (acct {account_number}): Current Value could not be read, so the "
                         "holding was valued at units \u00d7 price "
                         f"({units} \u00d7 {unit_price})."
                     )
@@ -528,7 +531,7 @@ def ingest_nysaves_rows(rows, user: User, filename: str,
         # A computed value (units x price) can reach the storage limit; reject it
         # like any other value that can't be stored, rather than saving NULL.
         if parse_amount(str(current_value)) is None:
-            errors.append(f"{label}: value is too large or invalid to store")
+            errors.append(f"{label}: {NYSAVES_UNSTORABLE_SUFFIX}")
             continue
 
         matched_positions.append({
