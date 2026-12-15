@@ -2459,3 +2459,93 @@ class RebalanceRoundingTests(TestCase):
         buys = [r for r in rb["recommendations"] if r["action"] == "Buy"]
         self.assertEqual(round(sum(r["amount"] for r in sells), 2), rb["total_sells"])
         self.assertEqual(round(sum(r["amount"] for r in buys), 2), rb["total_buys"])
+
+
+class VersionInfoTests(TestCase):
+    """Running version + build commit: env var, .git parsing, and where it shows."""
+
+    SHA = "0123456789abcdef0123456789abcdef01234567"
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.git = self.root / ".git"
+
+    def _commit(self, env=None):
+        from .version_info import resolve_commit
+        with mock.patch.dict("os.environ", {"GLIDEPATH_BUILD_COMMIT": env or ""}):
+            return resolve_commit(self.root)
+
+    def test_env_var_wins(self):
+        self.git.mkdir()
+        (self.git / "HEAD").write_text(self.SHA + "\n")
+        self.assertEqual(self._commit(env="fedcba9876543210"), "fedcba9")
+
+    def test_empty_env_falls_back_to_git(self):
+        self.git.mkdir()
+        (self.git / "HEAD").write_text(self.SHA + "\n")
+        self.assertEqual(self._commit(env="  "), "0123456")
+
+    def test_loose_ref(self):
+        (self.git / "refs" / "heads").mkdir(parents=True)
+        (self.git / "HEAD").write_text("ref: refs/heads/main\n")
+        (self.git / "refs" / "heads" / "main").write_text(self.SHA + "\n")
+        self.assertEqual(self._commit(), "0123456")
+
+    def test_packed_refs(self):
+        self.git.mkdir()
+        (self.git / "HEAD").write_text("ref: refs/heads/main\n")
+        (self.git / "packed-refs").write_text(
+            "# pack-refs with: peeled\n"
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/heads/other\n"
+            f"{self.SHA} refs/heads/main\n")
+        self.assertEqual(self._commit(), "0123456")
+
+    def test_detached_head(self):
+        self.git.mkdir()
+        (self.git / "HEAD").write_text(self.SHA + "\n")
+        self.assertEqual(self._commit(), "0123456")
+
+    def test_gitdir_pointer_file(self):
+        real = self.root / "elsewhere"
+        real.mkdir()
+        (real / "HEAD").write_text(self.SHA + "\n")
+        self.git.write_text(f"gitdir: {real}\n")
+        self.assertEqual(self._commit(), "0123456")
+
+    def test_missing_or_garbage_git_gives_no_commit(self):
+        self.assertIsNone(self._commit())
+        self.git.mkdir()
+        (self.git / "HEAD").write_text("ref: refs/heads/nope\n")
+        self.assertIsNone(self._commit())
+        (self.git / "HEAD").write_text("not a sha\n")
+        self.assertIsNone(self._commit())
+
+    def test_format(self):
+        from .version_info import format_version
+        self.assertEqual(format_version("0.1.0", "abc1234"), "0.1.0 (abc1234)")
+        self.assertEqual(format_version("0.1.0", None), "0.1.0")
+
+    def test_nav_title_and_settings_line_for_signed_in_user(self):
+        user = User.objects.create(username="vmember", email="v@example.com", role=1)
+        session = self.client.session
+        session["user_id"] = str(user.id)
+        session["is_admin"] = False
+        session.save()
+        with mock.patch("glidepath_app.context_processors.version_string",
+                        return_value="9.9.9 (abc1234)"):
+            home = self.client.get(reverse("home"))
+            self.assertContains(home, 'title="Glidepath 9.9.9 (abc1234)"')
+            resp = self.client.get(reverse("settings"))
+            self.assertContains(resp, "Version 9.9.9 (abc1234)")
+
+    def test_login_page_hides_version(self):
+        with mock.patch("glidepath_app.context_processors.version_string",
+                        return_value="9.9.9 (abc1234)"):
+            resp = self.client.get(reverse("login"))
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotContains(resp, "9.9.9")
+        self.assertNotContains(resp, "abc1234")

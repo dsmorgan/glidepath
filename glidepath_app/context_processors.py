@@ -1,6 +1,7 @@
 """Context processors for Glidepath application."""
 
 from .models import User
+from .version_info import version_string
 
 
 def users_context(request):
@@ -49,4 +50,6 @@ def users_context(request):
         # identity dropdown binds to this so it always shows who you're logged in as.
         'logged_in_user': current_user,
         'is_admin': is_admin,
+        # Only for signed-in users; never expose the version to anonymous visitors.
+        'glidepath_version': version_string() if current_user else '',
     }
