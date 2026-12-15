@@ -36,6 +36,10 @@ jobs:
     # runs it: DEBUG off, a throwaway secret key, the database on a volume,
     # migrations as a separate step.
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        # GitHub runs an explicit `shell: bash` with -eo pipefail.
+        shell: bash
     steps:
       - uses: actions/checkout@v7
 
@@ -47,7 +51,7 @@ jobs:
 
       - name: Check the image runs as non-root without compilers
         run: |
-          set -eu
+          set -euo pipefail
           docker run --rm glidepath:ci sh -c '
             set -eu
             test "$(id -u)" != 0
@@ -55,11 +59,12 @@ jobs:
               if command -v "$tool"; then echo "found $tool in the final image"; exit 1; fi
             done
             test "$GLIDEPATH_BUILD_COMMIT" = "'"${GITHUB_SHA::7}"'"
+            test "$GLIDEPATH_STATIC_COLLECTED" = 1
           '
 
       - name: Migrate, start, and smoke-test
         run: |
-          set -eu
+          set -euo pipefail
           {
             echo GLIDEPATH_DEBUG=false
             echo "GLIDEPATH_SECRET_KEY=$(openssl rand -hex 32)"
@@ -69,27 +74,36 @@ jobs:
 
           $run --rm glidepath:ci python manage.py migrate --noinput
           $run -d --name smoke -p 127.0.0.1:8000:8000 glidepath:ci
+          ./.github/scripts/smoke-test.sh http://127.0.0.1:8000
 
-          get() { curl -fsS -H 'Host: localhost' "http://127.0.0.1:8000$1"; }
-          for _ in $(seq 30); do
-            if get /healthz >/dev/null 2>&1; then break; fi
-            sleep 1
-          done
-          test "$(get /healthz)" = ok
+      - name: Show container logs
+        if: always()
+        run: docker logs smoke || true
 
-          # A static file the base template always loads...
-          get /static/glidepath_app/chart.min.js >/dev/null
-          # ...and every CSS/JS file the login page links to (none yet; the
-          # compiled CSS from #107 will be).
-          assets=$(get /login/ | { grep -oE '/static/[^"]+\.(css|js)' || true; } | sort -u)
-          for asset in $assets; do
-            echo "GET $asset"
-            get "$asset" >/dev/null
-          done
+  dev-image:
+    # The dev stage is what docker-compose.yml builds, and what production runs
+    # until the move to compose.prod.yml. Run it the way that deployment does:
+    # DEBUG off, migrate on start, static files served through the finders.
+    # The image's own copy of the code stands in for the bind mount.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
 
-          # ALLOWED_HOSTS still applies to the public health check.
-          code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: evil.example' http://127.0.0.1:8000/healthz)
-          test "$code" = 400
+      - name: Build the dev image
+        run: docker build --target dev --tag glidepath-dev:ci .
+
+      - name: Start and smoke-test
+        run: |
+          set -euo pipefail
+          docker run -d --name smoke -p 127.0.0.1:8000:8000 \
+            -e GLIDEPATH_DEBUG=false \
+            -e "GLIDEPATH_SECRET_KEY=$(openssl rand -hex 32)" \
+            -e GLIDEPATH_ALLOWED_HOSTS=localhost \
+            glidepath-dev:ci
+          ./.github/scripts/smoke-test.sh http://127.0.0.1:8000
 
       - name: Show container logs
         if: always()
