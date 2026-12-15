@@ -255,16 +255,18 @@
                     return JSON.parse(document.getElementById(id).textContent);
                 }
 
-                // Format large numbers with commas
-                function formatNumber(num) {
-                    return parseFloat(num).toLocaleString('en-US', {
-                        minimumFractionDigits: 2,
-                        maximumFractionDigits: 2
-                    });
+                // Format a number with thousands separators. Commas go in the integer
+                // part only. Pass `decimals` to fix the fraction digits (dollars use 2);
+                // omit it to keep the fraction as is (529 unit counts).
+                function formatNumber(num, decimals) {
+                    const text = decimals === undefined ? String(num) : Number(num).toFixed(decimals);
+                    const parts = text.split('.');
+                    parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+                    return parts.join('.');
                 }
 
                 // Initialize total value display
-                document.getElementById('totalValue').textContent = '$' + formatNumber(readJsonScript('analysis-total-value'));
+                document.getElementById('totalValue').textContent = '$' + formatNumber(readJsonScript('analysis-total-value'), 2);
 
                 // Initialize accordion header metrics and table values
                 document.addEventListener('DOMContentLoaded', function() {
@@ -277,7 +279,7 @@
                         const diffSpan = document.getElementById(`diff-${idx}`);
 
                         if (currentSpan) {
-                            currentSpan.textContent = `$${formatNumber(category.subtotal)}`;
+                            currentSpan.textContent = `$${formatNumber(category.subtotal, 2)}`;
                         }
                         if (currentPctSpan) {
                             currentPctSpan.textContent = `Actual: ${parseFloat(category.current_pct || 0).toFixed(2)}%`;
@@ -287,7 +289,7 @@
                         }
                         if (diffSpan) {
                             const diff = category.difference || 0;
-                            const diffText = diff > 0 ? `+$${formatNumber(diff)}` : `-$${formatNumber(Math.abs(diff))}`;
+                            const diffText = diff > 0 ? `+$${formatNumber(diff, 2)}` : `-$${formatNumber(Math.abs(diff), 2)}`;
                             const diffClass = diff > 0 ? 'text-green-600' : diff < 0 ? 'text-red-600' : 'text-gray-600';
 
                             // Calculate percentage difference (target - current)
@@ -306,7 +308,7 @@
                     valueCells.forEach(cell => {
                         const value = parseFloat(cell.dataset.value);
                         if (!isNaN(value)) {
-                            cell.textContent = '$' + formatNumber(value);
+                            cell.textContent = '$' + formatNumber(value, 2);
                         }
                     });
 
@@ -349,11 +351,6 @@
                     // Rotate arrow icon
                     const arrow = button.querySelector('svg');
                     arrow.classList.toggle('rotate-180');
-                }
-
-                // Format large numbers with commas
-                function formatNumber(num) {
-                    return num.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
                 }
 
                 // Calculate percentages from dollar breakdown
