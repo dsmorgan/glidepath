@@ -45,6 +45,9 @@ from .models import (
 )
 
 ZERO = Decimal("0")
+# An upload counts as evidence of what an account held at a year end only
+# within this many days of it; capture's January window is wider (#114).
+YEAR_END_EVIDENCE_DAYS = 31
 CENT = Decimal("0.01")
 
 
@@ -127,12 +130,16 @@ class _Uploads:
 
     def year_end(self, account, year):
         """The account's usable upload closest to midnight on January 1 after
-        ``year`` (within the year or January of the next), or None."""
+        ``year``, within YEAR_END_EVIDENCE_DAYS of it, or None. An upload
+        from earlier in the year says nothing about what the account held
+        at the year end."""
         key = (account, year)
         if key not in self._year_end:
-            start, year_end, end = _year_bounds(year)
+            _start, year_end, _end = _year_bounds(year)
+            limit = YEAR_END_EVIDENCE_DAYS * 86400
             usable = [s for s in self.by_account.get(account, {}).values()
-                      if start <= s.as_of < end and s.total > 0]
+                      if abs((s.as_of - year_end).total_seconds()) <= limit
+                      and s.total > 0]
             usable.sort(key=lambda s: (abs((s.as_of - year_end).total_seconds()),
                                        s.as_of >= year_end))
             self._year_end[key] = usable[0] if usable else None
@@ -331,10 +338,11 @@ def _portfolio_series(portfolio: Portfolio) -> dict:
                 if cover == "approximate":
                     result["approximate"].setdefault(year, []).append(account)
                 continue
-            if account_value is not None:
-                result["hidden"].setdefault(year, []).append(account)
             held = entries.holdings.get((year, account), {})
             complete = _complete(entries, uploads, account, year)
+            if account_value is not None and not complete:
+                # Unused and not replaced by a complete holding list: say so.
+                result["hidden"].setdefault(year, []).append(account)
             snapshot = uploads.year_end(account, year)
             for symbol in sorted(symbols):
                 member = symbol_by_pair[(account, symbol)]
@@ -351,9 +359,12 @@ def _portfolio_series(portfolio: Portfolio) -> dict:
                     if symbol not in funds_counted:
                         total += entries.fund[(year, symbol)]
                         funds_counted.add(symbol)
-                elif account_value is not None or held:
+                elif (account_value is not None or held
+                      or (year, symbol) in entries.fund):
                     # The account has a value or some holding values that
-                    # year, so it existed; this member's part is unknown.
+                    # year, or the symbol has a fund value left uncounted
+                    # because a holding value covers it: it existed, and this
+                    # member's part is unknown.
                     member.evidence.add(year)
         # A year whose total is zero (every member not held, say) shows no
         # value and can't start the benchmark.

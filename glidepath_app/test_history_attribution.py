@@ -172,6 +172,54 @@ class AttributionTests(HistoryFixture):
         self.assertEqual(row["value"], 1500.0)
         self.assertEqual(row["approximate"], [])
 
+    def test_upload_far_from_the_year_end_is_no_evidence(self):
+        # A March upload says nothing about what A1 held on Dec 31 (GV was
+        # bought later), so 2024 counts as approximate, not as held whole.
+        self.export([("A1", "Brokerage", "LC", "900.00")], "Mar-08-2024")
+        value(self.user, 2024, "1000", account="A1")
+        flow(self.user, 2024, "400", "A1")
+        pf = self.portfolio(items=[("A1", "LC")])
+        row = self.rows(self.history(pf))[2024]
+        self.assertEqual(row["approximate"], ["A1"])
+
+    def test_upload_totaling_zero_is_no_year_end_evidence(self):
+        self.export([("A1", "Brokerage", "LC", "0.00")], "Dec-30-2024")
+        value(self.user, 2024, "900", account="A1")
+        pf = self.portfolio(items=[("A1", "LC"), ("A1", "GV")])
+        self.assertEqual(self.rows(self.history(pf))[2024]["approximate"], ["A1"])
+
+    def test_a_zero_balance_holding_is_no_evidence_it_was_held(self):
+        # A 2023 export lists LC at $0: LC didn't exist then, so 2023 isn't
+        # flagged for it.
+        self.export([("A1", "Brokerage", "LC", "0.00"),
+                     ("A1", "Brokerage", "GV", "500.00")], "Nov-08-2023")
+        value(self.user, 2023, "50", account="A2")
+        pf = self.portfolio(items=[("A1", "LC")], whole=["A2"])
+        rows = self.rows(self.history(pf))
+        self.assertNotIn("A1 (LC)", rows[2023]["missing"])
+
+    def test_complete_holdings_with_pending_and_blank_leftovers_need_no_note(self):
+        # The account value includes pending activity and a blank-symbol row
+        # that capture leaves out of the holdings: the list is still complete,
+        # so the unused account value isn't reported.
+        upload = AccountUpload.objects.create(user=self.user, file_datetime="x",
+                                              upload_type="fidelity", filename="x.csv",
+                                              entry_count=4)
+        AccountUpload.objects.filter(id=upload.id).update(
+            as_of=timezone.make_aware(datetime(2024, 12, 31, 12)))
+        for symbol, amount in (("LC", "600"), ("GV", "400"), ("", "10"),
+                               ("Pending activity", "20")):
+            AccountPosition.objects.create(upload=upload, account_number="A1", symbol=symbol,
+                                           description="", quantity="1", current_value=amount)
+        value(self.user, 2024, "1030", account="A1")
+        value(self.user, 2024, "600", account="A1", symbol="LC")
+        value(self.user, 2024, "400", account="A1", symbol="GV")
+        pf = self.portfolio(items=[("A1", "LC")])
+        row = self.rows(self.history(pf))[2024]
+        self.assertEqual(row["value"], 600.0)
+        self.assertEqual(row["hidden"], [])
+        self.assertEqual(row["missing"], [])
+
     def test_account_value_is_hidden_and_reported_when_the_year_held_more(self):
         value(self.user, 2022, "1030", account="A1")
         self.export([("A1", "Brokerage", "LC", "600.00"),
@@ -256,6 +304,8 @@ class AttributionTests(HistoryFixture):
         value(self.user, 2024, "400", symbol="GV")
         pf = self.portfolio(items=[("A1", "GV"), ("A2", "GV")])
         self.assertEqual(portfolio_year_end_values(pf)[2024], Decimal("450"))
+        # A2's share of the uncounted GV fund value shows as missing.
+        self.assertEqual(self.rows(self.history(pf))[2024]["missing"], ["A2 (GV)"])
         household = household_year_end_totals(self.user)[2024]
         self.assertEqual(household["total"], Decimal("1050"))
         self.assertEqual(household["fund_overlaps"], ["GV"])
@@ -541,11 +591,31 @@ class CaptureTests(HistoryFixture):
                      ("A2", "Other", "GV", "50.00")], "Dec-31-2025")
         value(self.user, 2025, "1000", account="A1")
         value(self.user, 2025, "605", account="A1", symbol="LC")   # entered by hand
-        self.capture(today=date(2026, 1, 10))
+        out = self.capture(today=date(2026, 1, 10))
         self.assertEqual(dict(HistoricalValue.objects.filter(
             user=self.user, year=2025, account_number="A1").exclude(symbol="")
             .values_list("symbol", "value")),
             {"LC": Decimal("605"), "GV": Decimal("390.00")})
+        self.assertIn("1 existing holding value(s) differ from upload", out)
+        self.assertNotIn("A1:", out)
+
+    def test_top_up_never_mixes_two_uploads(self):
+        # Jan 8 records A1 from the Dec 28 export; a later Dec 31 export with
+        # another total must not add its NEW holding to those values.
+        self.export([("A1", "Brokerage", "LC", "600.00"),
+                     ("A1", "Brokerage", "GV", "400.00"),
+                     ("A2", "Other", "GV", "50.00")], "Dec-28-2025")
+        self.capture(today=date(2026, 1, 8))
+        dec31 = self.export([("A1", "Brokerage", "LC", "650.00"),
+                             ("A1", "Brokerage", "GV", "300.00"),
+                             ("A1", "Brokerage", "NEW", "90.00"),
+                             ("A2", "Other", "GV", "50.00")], "Dec-31-2025")
+        out = self.capture(today=date(2026, 1, 9))
+        self.assertEqual(set(HistoricalValue.objects.filter(
+            user=self.user, year=2025, account_number="A1").exclude(symbol="")
+            .values_list("symbol", flat=True)), {"LC", "GV"})
+        self.assertIn(f"****: upload {dec31.id} totals differ from the recorded "
+                      "account value; not adding its holdings", out)
 
     def test_existing_account_value_with_a_far_upload_stays_quiet(self):
         value(self.user, 2025, "999", account="A1")

@@ -24,8 +24,9 @@ pending activity and symbols totaling zero or less get no holding entry; when
 the holding entries don't add up to the account entry, the output says by how
 much. The account entry and its holding entries are written in one
 transaction. An account that already has its account
-entry but no holding entries gets its holding entries only, and only from an
-upload within 7 days of the year end that a newer export didn't leave out
+entry gets its missing holding entries only, and only from an upload within 7
+days of the year end that a newer export didn't leave out; once it has holding
+entries, only from an upload whose total matches the account entry
 (``--year <year> --holdings-only`` backfills them for a past year while the
 uploads are still there, and records nothing else).
 
@@ -188,9 +189,16 @@ class Command(BaseCommand):
         creates any, says by how much the upload's holdings fall short of (or
         exceed) the account ``total``."""
         holdings = self.holding_totals(account_number, upload)
-        existing = set(HistoricalValue.objects.filter(
-            user=user, year=year, account_number=account_number,
-        ).exclude(symbol="").values_list("symbol", flat=True))
+        existing = self.existing_holdings(user, year, account_number)
+        differing = sum(1 for symbol, value in existing.items()
+                        if symbol in holdings
+                        and holdings[symbol].quantize(Decimal("0.01")) != value)
+        if differing:
+            self.stdout.write(
+                f"  user {user.id} {year} {_mask(account_number)}: {differing} "
+                f"existing holding value(s) differ from upload {upload.id}; "
+                f"kept them."
+            )
         rows = [
             HistoricalValue(user=user, year=year, account_number=account_number,
                             symbol=symbol, value=value.quantize(Decimal("0.01")))
@@ -207,12 +215,23 @@ class Command(BaseCommand):
             )
         return len(rows)
 
+    @staticmethod
+    def existing_holdings(user, year, account_number) -> dict:
+        return dict(HistoricalValue.objects.filter(
+            user=user, year=year, account_number=account_number,
+        ).exclude(symbol="").values_list("symbol", "value"))
+
     def _holdings_only(self, user, year, account_number, candidates,
                        year_end, window_end) -> int:
         """Holding entries for an account that already has its account entry,
         from the closest usable upload if it is within MAX_GAP_DAYS of the
-        year end and no newer export left the account out. Returns how many
-        were created."""
+        year end and no newer export left the account out. Once the account
+        has holding entries, only an upload whose total matches the recorded
+        account value may add more, so one year's holdings never mix two
+        uploads. Returns how many were created."""
+        recorded = HistoricalValue.objects.get(
+            user=user, year=year, account_number=account_number, symbol="").value
+        existing = self.existing_holdings(user, year, account_number)
         for upload in candidates:
             if gap_days(upload, year_end) > MAX_GAP_DAYS:
                 return 0
@@ -222,6 +241,15 @@ class Command(BaseCommand):
             if missing_from_newer_exports(
                     user, {account_number: upload}, before=window_end
             ).get(account_number) is not None:
+                return 0
+            if not set(self.holding_totals(account_number, upload)) - set(existing):
+                return 0  # nothing to add
+            if existing and abs(total - recorded) > Decimal("0.01"):
+                self.stdout.write(
+                    f"  user {user.id} {year} {_mask(account_number)}: upload "
+                    f"{upload.id} totals differ from the recorded account value; "
+                    f"not adding its holdings to the existing ones."
+                )
                 return 0
             added = self.record_holdings(user, year, account_number, upload, total)
             if added:

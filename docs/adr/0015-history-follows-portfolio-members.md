@@ -21,7 +21,7 @@ single holdings. Issue #114 lists what goes wrong:
 - A year where one member has no value is summed as if complete, and the
   flow-adjusted benchmark can start from that understated total.
 
-A fund-only value can't fix the first two: it names no account.
+A fund-only value names no account, so it can't fix the first two.
 
 ## Decision
 
@@ -36,7 +36,8 @@ A fund-only value can't fix the first two: it names no account.
   and the output gives the difference when the holdings don't add up to the
   account value. An account that already has its account entry gets only
   its missing holding entries, from an upload within 7 days of the year end
-  that no newer export left out. Nothing is overwritten.
+  that no newer export left out and, once it has some, whose total matches
+  the account entry. Nothing is overwritten.
 - **Holding entries are parts, never a stand-in.** A year's holding entries
   are the account's *complete* list only when the account entry exists and
   they add up to it, apart from what capture leaves out. Holding entries
@@ -47,7 +48,7 @@ A fund-only value can't fix the first two: it names no account.
   - A symbol-level member account counts its account entry in a year the
     portfolio held every holding of the account. That is judged from the
     year's own evidence: the complete holding list, else the account's
-    upload closest to that year end. Cash-like, pending and $0 positions
+    upload closest to that year end, within 31 days of it. Cash-like, pending and $0 positions
     don't count as holdings. With no evidence for the year, the account
     entry counts and the year is marked *approximate*, so portfolios built
     before ADR-0013 keep their history.
@@ -92,12 +93,11 @@ A fund-only value can't fix the first two: it names no account.
   `capture_year_end_values --year <year> --holdings-only` adds them from
   uploads still near that year end; older years need holding values
   entered by hand or by CSV.
-- An approximate year can still overstate a partial portfolio; the badge
-  says so.
+- An approximate year can overstate a partial portfolio; it is badged.
 - A partial portfolio's benchmark is hidden when it would miss
   contributions.
-- Fund-only entries keep some ambiguity: the household total still adds them
-  to account entries when no holding entry exists for the symbol.
+- The household total still adds a fund-only entry to account entries when
+  no holding entry covers it.
 
 ## Alternatives considered
 
@@ -105,8 +105,8 @@ A fund-only value can't fix the first two: it names no account.
   what a holding entry stores directly, and contributions often go to one
   fund, so a prorated flow would be wrong unseen.
 - **Record holding entries only for symbol-level members.** Membership
-  changes later, and every holding costs only a few rows a year.
+  changes later; every holding costs a few rows a year.
 - **Judge "every holding" by today's snapshot.** One new fund or $0 cash
   row would wipe a legacy portfolio's history.
-- **Drop the benchmark when any year is partial.** Loses the comparison for
-  every complete year after a gap.
+- **Drop the benchmark when any year is partial.** Loses every complete
+  year after a gap.
