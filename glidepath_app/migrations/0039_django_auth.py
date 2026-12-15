@@ -48,7 +48,7 @@ def delete_sessions(apps, schema_editor):
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('glidepath_app', '0037_backfill_upload_as_of_and_accounts'),
+        ('glidepath_app', '0038_portfolioaccount'),
         ('sessions', '0001_initial'),
     ]
 

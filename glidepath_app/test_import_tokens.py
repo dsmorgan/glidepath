@@ -494,10 +494,10 @@ class PasswordChangeRevokesTests(TestCase):
 
 
 class LegacyTokenMigrationTests(TransactionTestCase):
-    """0039 drops the plaintext User.import_token: old tokens stop working."""
+    """0040 drops the plaintext User.import_token: old tokens stop working."""
 
-    before = [("glidepath_app", "0038_django_auth")]
-    after = [("glidepath_app", "0039_import_tokens")]
+    before = [("glidepath_app", "0039_django_auth")]
+    after = [("glidepath_app", "0040_import_tokens")]
 
     def tearDown(self):
         executor = MigrationExecutor(connection)

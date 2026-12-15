@@ -2,7 +2,7 @@
 
 Covers: password fields masked in axes' stored POST data, IPv6 /64 folding
 and the per-username limit, password change counted by axes, replayed link
-callbacks, the 0038 reverse migration with a provider row, OAuth error codes
+callbacks, the 0039 reverse migration with a provider row, OAuth error codes
 in logs, the link-state comparison, and admins not setting a link in the user
 form. Every value here is a made-up placeholder.
 """
@@ -597,10 +597,10 @@ class UserFormLinkTests(TestCase):
 
 
 class MigrationReverseTests(TransactionTestCase):
-    """0038 unapplies with identity provider rows present, and keeps users."""
+    """0039 unapplies with identity provider rows present, and keeps users."""
 
-    before = [("glidepath_app", "0037_backfill_upload_as_of_and_accounts")]
-    after = [("glidepath_app", "0038_django_auth")]
+    before = [("glidepath_app", "0038_portfolioaccount")]
+    after = [("glidepath_app", "0039_django_auth")]
 
     def tearDown(self):
         executor = MigrationExecutor(connection)

@@ -18,7 +18,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('glidepath_app', '0038_django_auth'),
+        ('glidepath_app', '0039_django_auth'),
     ]
 
     operations = [

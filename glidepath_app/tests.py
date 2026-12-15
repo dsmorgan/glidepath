@@ -1909,10 +1909,9 @@ class InlineHandlerXssTests(TestCase):
         self._upload_position()
         content = self.client.get(reverse("portfolio_create")).content.decode()
         self.assertIn(f'data-account="{self.ESCAPED}"', content)
-        self.assertNotIn(f"toggleSymbols('{self.ESCAPED}", content)
-        self.assertNotIn(f"updateAccountCheckbox('{self.ESCAPED}", content)
-        self.assertIn('onclick="toggleSymbols(this.dataset.account)"', content)
-        self.assertIn('onchange="updateAccountCheckbox(this.dataset.account)"', content)
+        # The membership picker binds its listeners in a script (#113).
+        self.assertNotIn("toggleSymbols(", content)
+        self.assertNotIn("updateAccountCheckbox(", content)
         self._assert_only_in_data_attributes(content, self.ESCAPED)
 
     def test_account_number_not_interpolated_on_portfolio_edit(self):
@@ -1923,8 +1922,8 @@ class InlineHandlerXssTests(TestCase):
         self.assertEqual(resp.status_code, 200)
         content = resp.content.decode()
         self.assertIn(f'data-account="{self.ESCAPED}"', content)
-        self.assertNotIn(f"toggleSymbols('{self.ESCAPED}", content)
-        self.assertNotIn(f"updateAccountCheckbox('{self.ESCAPED}", content)
+        self.assertNotIn("toggleSymbols(", content)
+        self.assertNotIn("updateAccountCheckbox(", content)
         self._assert_only_in_data_attributes(content, self.ESCAPED)
 
     def test_fund_ticker_not_interpolated_on_funds_page(self):

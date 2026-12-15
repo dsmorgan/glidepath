@@ -330,7 +330,7 @@ the old image.
 #### Upgrade
 
 Release note (bookmarklet import tokens, #104): **create a new import token
-and drag the Send bookmarklet again.** Migration 0039 deletes the old import
+and drag the Send bookmarklet again.** Migration 0040 deletes the old import
 tokens instead of carrying them over: they were stored in plaintext, so
 database backups taken before this release hold them, and they must stop
 working. Until you replace it, an old Send bookmarklet gets "Import token not
@@ -345,7 +345,7 @@ discovery document lists a non-https endpoint.
 
 Release note (Django auth, ADR-0008, #103): Glidepath now signs users in with
 Django's auth framework and verifies OIDC ID tokens with Authlib. Migration
-0038 keeps every user, password hash, role, disabled flag, and provider link
+0039 keeps every user, password hash, role, disabled flag, and provider link
 in place, and deletes all sessions, so **everyone signs in once after the
 upgrade**. Before you upgrade:
 
