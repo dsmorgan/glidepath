@@ -332,6 +332,82 @@ class SessionPasswordLimitTests(TestCase):
         self.assertNotIn(SESSION_KEY, self.client.session)
 
 
+class ParallelAttemptTests(TestCase):
+    """Counters that must hold across parallel requests (several gunicorn
+    workers) live in the database and are reserved before the password check.
+    Each test runs the "parallel" requests while the first one is still
+    inside its password check, each with its own copy of the session."""
+
+    def setUp(self):
+        self.member = local_user()
+
+    def session_request(self, session_key):
+        from django.contrib.sessions.backends.db import SessionStore
+        request = RequestFactory().post("/settings/", REMOTE_ADDR="192.0.2.30")
+        request.session = SessionStore(session_key=session_key)
+        request.session.load()
+        request.user = self.member
+        return request
+
+    def test_parallel_step_ups_get_at_most_five_password_checks(self):
+        from .auth import SESSION_PASSWORD_FAILURE_LIMIT, password_matches
+        from .models import StepUpFailure
+        self.client.force_login(self.member)
+        key = self.client.session.session_key
+        requests = [self.session_request(key) for _ in range(10)]
+        checks = []
+
+        def fake_authenticate(request, **credentials):
+            checks.append(request)
+            if len(checks) == 1:
+                # The other nine arrive while this one is being checked.
+                for other in requests[1:]:
+                    password_matches(other, self.member, "wrong")
+            return None
+
+        with mock.patch("django.contrib.auth.authenticate", side_effect=fake_authenticate), \
+                self.assertLogs("glidepath_app.auth", "WARNING"):
+            self.assertFalse(password_matches(requests[0], self.member, "wrong"))
+        self.assertEqual(len(checks), SESSION_PASSWORD_FAILURE_LIMIT)
+        self.assertEqual(StepUpFailure.objects.get().attempts, 10)
+        self.assertNotIn(SESSION_KEY, self.client.session)
+
+    def test_the_session_count_is_not_kept_in_the_session(self):
+        from .auth import password_matches
+        self.client.force_login(self.member)
+        key = self.client.session.session_key
+        with mock.patch("django.contrib.auth.authenticate", return_value=None):
+            for _ in range(4):
+                # A fresh copy of the session each time, as another worker would load.
+                password_matches(self.session_request(key), self.member, "wrong")
+            with self.assertLogs("glidepath_app.auth", "WARNING"):
+                password_matches(self.session_request(key), self.member, "wrong")
+        self.assertNotIn(SESSION_KEY, self.client.session)
+
+    @override_settings(AXES_USERNAME_FAILURE_LIMIT=10)
+    def test_parallel_logins_with_one_cookie_get_one_exemption(self):
+        from django.contrib.auth.models import AnonymousUser
+        from .models import SignInDeviceFailure
+        from .throttle import DEVICE_FAILURE_LIMIT, is_exempt
+        browser = Client()
+        login(browser, ip="192.0.2.31")
+        browser.post(reverse("logout"))
+        cookie = browser.cookies[DEVICE_COOKIE].value
+        for n in range(DEVICE_FAILURE_LIMIT - 1):
+            login(browser, password="wrong", ip=f"203.0.115.{n // 4 + 1}")
+        self.assertEqual(SignInDeviceFailure.objects.count(), DEVICE_FAILURE_LIMIT - 1)
+
+        def attempt():
+            request = RequestFactory().post("/login/", REMOTE_ADDR="203.0.113.40")
+            request.COOKIES[DEVICE_COOKIE] = cookie
+            request.user = AnonymousUser()
+            return request
+
+        # Three requests check the exemption before any of them fails.
+        results = [is_exempt(r, "member") for r in (attempt(), attempt(), attempt())]
+        self.assertEqual(results, [True, False, False])
+
+
 class PasswordChangeThrottleTests(TestCase):
     def setUp(self):
         self.member = local_user()

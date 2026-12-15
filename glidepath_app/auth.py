@@ -1,14 +1,19 @@
 """Sign-in helpers shared by the views and django-axes (ADR-0008)."""
 
+import hashlib
 import ipaddress
 import logging
 import secrets
 import time
+from datetime import timedelta
 
 from django.conf import settings
 from django.core import signing
 from django.core.exceptions import ImproperlyConfigured, ValidationError
+from django.db import transaction
+from django.db.models import F
 from django.shortcuts import render
+from django.utils import timezone
 from django.utils.crypto import constant_time_compare, salted_hmac
 
 logger = logging.getLogger(__name__)
@@ -167,9 +172,40 @@ SIGNED_IN_AT_KEY = 'signed_in_at'
 
 # Wrong current passwords one signed-in session may enter (step-up, password
 # change) before it is signed out. The per-(username, IP) lock applies too;
-# the username-wide lock doesn't (throttle.is_exempt).
+# the username-wide lock doesn't (throttle.is_exempt). The count lives in the
+# database (StepUpFailure), not the session or a cache: gunicorn runs several
+# worker processes, and parallel requests would each read the same session.
 SESSION_PASSWORD_FAILURE_LIMIT = 5
-SESSION_PASSWORD_FAILURES_KEY = 'reauth_failures'
+STEP_UP_FAILURE_RETENTION = timedelta(days=1)
+
+
+def _session_hash(request):
+    if not request.session.session_key:
+        request.session.save()
+    return hashlib.sha256(request.session.session_key.encode()).hexdigest()
+
+
+def reserve_password_attempt(request, user):
+    """Count one current-password attempt for this session before checking
+    it, atomically, and return this attempt's number (1 for the first)."""
+    from .models import StepUpFailure
+    now = timezone.now()
+    StepUpFailure.objects.filter(last_attempt__lt=now - STEP_UP_FAILURE_RETENTION).delete()
+    session_hash = _session_hash(request)
+    with transaction.atomic():
+        row, _ = StepUpFailure.objects.get_or_create(session_hash=session_hash,
+                                                     defaults={'user': user})
+        # The UPDATE takes the write lock until commit, so this transaction
+        # reads its own increment and no other.
+        StepUpFailure.objects.filter(pk=row.pk).update(attempts=F('attempts') + 1, last_attempt=now)
+        return StepUpFailure.objects.values_list('attempts', flat=True).get(pk=row.pk)
+
+
+def _sign_out_after_failures(request, user, attempts):
+    from django.contrib.auth import logout
+    logger.warning('Signed out user %s after %d wrong current passwords in one session',
+                   user.pk, attempts)
+    logout(request)
 
 
 def password_matches(request, user, password):
@@ -177,23 +213,26 @@ def password_matches(request, user, password):
     signed in as ``user`` (step-up, password change).
 
     Checked through authenticate(), not check_password(), so django-axes
-    counts wrong guesses and its lockouts apply. After
-    SESSION_PASSWORD_FAILURE_LIMIT wrong passwords the session is signed out
-    (request.user becomes anonymous; callers redirect to the login page).
+    counts wrong guesses and its lockouts apply. Each attempt is reserved
+    first (reserve_password_attempt); once a session has used
+    SESSION_PASSWORD_FAILURE_LIMIT attempts without a success, it is signed
+    out and further attempts never reach authenticate(). Callers redirect to
+    the login page when request.user is no longer signed in.
     """
-    from django.contrib.auth import authenticate, logout
+    from django.contrib.auth import authenticate
+    from .models import StepUpFailure
+    attempt = reserve_password_attempt(request, user)
+    if attempt > SESSION_PASSWORD_FAILURE_LIMIT:
+        _sign_out_after_failures(request, user, attempt - 1)
+        return False
     checked = None
     if password:
         checked = authenticate(request, username=user.get_username(), password=password)
     if checked is not None and checked.pk == user.pk:
-        request.session.pop(SESSION_PASSWORD_FAILURES_KEY, None)
+        StepUpFailure.objects.filter(session_hash=_session_hash(request)).delete()
         return True
-    failures = request.session.get(SESSION_PASSWORD_FAILURES_KEY, 0) + 1
-    request.session[SESSION_PASSWORD_FAILURES_KEY] = failures
-    if failures >= SESSION_PASSWORD_FAILURE_LIMIT:
-        logger.warning('Signed out user %s after %d wrong current passwords in one session',
-                       user.pk, failures)
-        logout(request)
+    if attempt >= SESSION_PASSWORD_FAILURE_LIMIT:
+        _sign_out_after_failures(request, user, attempt)
     return False
 
 

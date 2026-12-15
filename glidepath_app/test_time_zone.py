@@ -200,6 +200,7 @@ class MigrationTests(TransactionTestCase):
             # 0038 (ADR-0008) and the django-axes tables.
             ('glidepath_app_user', 'last_login'),
             ('glidepath_app_signindevicefailure', 'attempt_time'),
+            ('glidepath_app_stepupfailure', 'last_attempt'),
             ('axes_accessattempt', 'attempt_time'),
             ('axes_accessattemptexpiration', 'expires_at'),
             ('axes_accessfailurelog', 'attempt_time'),

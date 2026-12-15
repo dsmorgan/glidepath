@@ -387,6 +387,19 @@ class User(AbstractBaseUser):
 
 
 
+class StepUpFailure(models.Model):
+    """Wrong current passwords entered in one signed-in session (step-up,
+    password change). auth.password_matches reserves an attempt here with an
+    atomic increment before it checks the password, so parallel requests
+    can't get past SESSION_PASSWORD_FAILURE_LIMIT. Keyed by a SHA-256 of the
+    session key, never the key itself."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='+')
+    session_hash = models.CharField(max_length=64, unique=True)
+    attempts = models.PositiveIntegerField(default=0)
+    last_attempt = models.DateTimeField(default=timezone.now, db_index=True)
+
+
 class SignInDeviceFailure(models.Model):
     """A failed local sign-in that carried a valid device cookie
     (auth.DEVICE_COOKIE). throttle.py stops exempting a cookie from the

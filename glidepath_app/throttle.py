@@ -54,9 +54,35 @@ def username_failures(username):
 DEVICE_FAILURE_LIMIT = 10
 
 
-def device_failures(nonce):
-    return SignInDeviceFailure.objects.filter(
+def _signed_in_as(request, username):
+    user = getattr(request, 'user', None)
+    return user is not None and user.is_authenticated and user.get_username() == username
+
+
+def device_attempt(request, username):
+    """For a sign-in carrying a valid device cookie for ``username``: count
+    this attempt against the cookie first, and return how many attempts the
+    cookie has in the window, this one included. None without a cookie.
+
+    The row is written before the password is checked, so parallel requests
+    each see the others' rows and at most DEVICE_FAILURE_LIMIT of them get
+    the exemption. A successful sign-in deletes its row (user_logged_in);
+    a failed one keeps it as the failure record. Memoized per request.
+    """
+    memo = getattr(request, '_glidepath_device_attempt', None)
+    if memo is not None and memo[0] == username:
+        return memo[2]
+    if not username or _signed_in_as(request, username):
+        return None
+    device = device_for(request, username)
+    if device is None:
+        return None
+    user, nonce = device
+    row = SignInDeviceFailure.objects.create(user=user, nonce=nonce)
+    count = SignInDeviceFailure.objects.filter(
         nonce=nonce, attempt_time__gte=_window_start()).count()
+    request._glidepath_device_attempt = (username, row.pk, count)
+    return count
 
 
 def username_locked(username):
@@ -65,22 +91,31 @@ def username_locked(username):
 
 def is_exempt(request, username):
     """True if this attempt comes from somewhere the user already proved
-    control: their own signed-in session, or a device cookie for them."""
+    control: their own signed-in session, or a device cookie for them that
+    hasn't used up its attempts."""
     if not username:
         return False
-    user = getattr(request, 'user', None)
-    if user is not None and user.is_authenticated and user.get_username() == username:
+    if _signed_in_as(request, username):
         return True
-    device = device_for(request, username)
-    return device is not None and device_failures(device[1]) < DEVICE_FAILURE_LIMIT
+    count = device_attempt(request, username)
+    return count is not None and count <= DEVICE_FAILURE_LIMIT
 
 
 class ThrottleHandler(AxesDatabaseHandler):
     def is_locked(self, request, credentials=None):
+        username = get_client_username(request, credentials)
+        # Reserve the device-cookie attempt before anything checks the
+        # password, even when no lock applies yet.
+        device_attempt(request, username)
         if super().is_locked(request, credentials):
             return True
-        username = get_client_username(request, credentials)
         return username_locked(username) and not is_exempt(request, username)
+
+    def user_logged_in(self, sender, request, user, **kwargs):
+        super().user_logged_in(sender, request, user, **kwargs)
+        memo = getattr(request, '_glidepath_device_attempt', None)
+        if memo is not None:
+            SignInDeviceFailure.objects.filter(pk=memo[1]).delete()
 
     def user_login_failed(self, sender, credentials, request=None, **kwargs):
         # The failure log row the parent writes records whether this attempt
@@ -92,9 +127,7 @@ class ThrottleHandler(AxesDatabaseHandler):
         username = get_client_username(request, credentials)
         AccessFailureLog.objects.filter(attempt_time__lt=_window_start()).delete()
         SignInDeviceFailure.objects.filter(attempt_time__lt=_window_start()).delete()
-        device = device_for(request, username)
-        if device is not None:
-            SignInDeviceFailure.objects.create(user=device[0], nonce=device[1])
+        device_attempt(request, username)  # no-op if is_locked already counted it
         if (not getattr(request, 'axes_locked_out', False) and username_locked(username)
                 and not is_exempt(request, username)):
             user_id = get_user_model().objects.filter(username=username).values_list(
