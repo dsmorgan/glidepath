@@ -92,7 +92,9 @@ class ExpectedBalanceAtRetirementTests(TestCase):
     def test_card_subtitle_names_the_start_of_the_first_withdrawal_year(self):
         html = self._post_modeling(current_age=60)
         self.assertIn("Expected Balance at Retirement", html)
-        self.assertIn("start of first withdrawal year (age 65)", html)
+        # The balance is read at the chart point for age 64: the end of the last
+        # pre-retirement year, which is the start of the first withdrawal year.
+        self.assertIn("start of first withdrawal year (age 64)", html)
 
     def test_already_retired_card_has_no_subtitle(self):
         html = self._post_modeling(current_age=70)

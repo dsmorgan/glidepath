@@ -214,6 +214,9 @@ def run_monte_carlo_simulation(
         'percentile_optimistic': percentile_optimistic,
         'probability_of_success': (successful_runs / num_simulations) * 100,
         'expected_balance_at_retirement': median_retirement_balance,
+        # Age of the chart point that balance is read from (path entries are
+        # (age, balance)); for someone not yet retired this is retirement_age - 1.
+        'expected_balance_at_retirement_age': all_paths[0][balance_index][0],
         'expected_balance_at_end': np.median(end_balances),
         'starting_balance': starting_balance,
         'current_age': current_age,
