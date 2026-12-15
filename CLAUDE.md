@@ -263,7 +263,7 @@ glidepath/
 - `cost_basis_total`: Total cost basis (string)
 - `average_cost_basis`: Average cost per share (string)
 - `type`: Position type (string)
-- `quantity_decimal`, `last_price_decimal`, `current_value_decimal`: Decimal (20 digits, 6 places) parsed from the three text columns by `money.parse_amount` in `save()` (migration 0034 filled existing rows). NULL means blank or unreadable text (`--`, `n/a`), never 0. Analysis reads only these; the text columns stay as the brokerage's display/audit copy. `bulk_create()`/`update()` skip `save()`, so set both there.
+- `quantity_decimal`, `last_price_decimal`, `current_value_decimal`: Decimal (20 digits, 6 places) parsed from the three text columns by `money.parse_amount` in `save()` (migration 0034 filled existing rows). On SQLite they are stored as REAL and keep only 15 significant digits, so `parse_amount` accepts only amounts below 10^12 (`money.AMOUNT_LIMIT`); anything larger, like NaN or infinity, is treated as unreadable. NULL means blank or unreadable text (`--`, `n/a`), never 0. Analysis reads only these; the text columns stay as the brokerage's display/audit copy. `bulk_create()`/`update()` skip `save()`, so set both there.
 - Related to: AccountUpload (many:1)
 
 **Portfolio** - Stores portfolio configurations for grouping account positions
@@ -567,7 +567,7 @@ Multi-account-type / 529 coverage (same file):
 - **ModelingViewTests** — unmapped positions warn without blocking the simulation; retiree labels render with the `json_script` chart payload; a lifespan before retirement age is a form error
 - **RuleImportAtomicityTests** — failed rule imports leave no RuleSet; bad percent (including NaN/Infinity) or age cells give a friendly error, not a 500
 - **RebalanceRoundingTests** — rebalance totals are summed in whole cents so a netted plan reports balanced
-- **Decimal money** (`test_decimal_money.py`) — `parse_amount` formats (`$`, commas, parentheses, `--`, `n/a`, NaN, overflow), `AccountPosition.save()` fills the Decimal columns, all three importers, unvalued holdings excluded and warned on the portfolio/529/modeling pages and in rebalance notes, and the 0034 data migration (MigrationExecutor, synthetic rows across batches)
+- **Decimal money** (`test_decimal_money.py`) — `parse_amount` formats (`$`, commas, parentheses, `--`, `n/a`, NaN, the 10^12 limit, `1e1000000` overflow), boundary values surviving a save and reload, `AccountPosition.save()` fills the Decimal columns, all three importers, unvalued holdings excluded and warned on the portfolio/529/modeling pages, in rebalance notes and in the analysis CSV, and the 0034 data migration (MigrationExecutor, synthetic rows across batches)
 - **HistoryTests** — year-end value XOR constraint and account-beats-symbol precedence, cash-flow attribution, flow-adjusted benchmark math, History page CRUD + admin-only benchmark gating, `capture_year_end_values` window/idempotency, chart-payload XSS hardening
 - **ChartPayloadXssTests** — every chart payload (portfolios, rules, assumptions, modeling, 529 dashboard) renders via `|json_script`; a `</script>` account number cannot break out
 - **InlineHandlerXssTests** — user data reaches inline `on*=` handlers only through `data-*` attributes (portfolio create/edit account numbers, fund tickers, benchmark names), and the funds sort/order query params are whitelisted

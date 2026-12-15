@@ -45,13 +45,24 @@ class ParseAmountTests(TestCase):
     def test_unreadable_text_is_none_not_zero(self):
         for text in (None, "", "   ", "--", "-", "n/a", "N/A", "$", "()", "abc",
                      "1.2.3", "NaN", "nan", "Infinity", "-inf", "sNaN", "(-5)",
-                     "1e14", "-100000000000000"):
+                     "1e12", "-1000000000000", "(1,000,000,000,000)",
+                     "99999999999999.99", "1e14"):
             with self.subTest(text=text):
                 self.assertIsNone(parse_amount(text))
 
-    def test_largest_value_that_fits(self):
-        self.assertEqual(parse_amount("99999999999999.999999"),
-                         Decimal("99999999999999.999999"))
+    def test_huge_exponents_are_none_not_overflow(self):
+        # Decimal("1e1000000") builds, but abs() or negation raises Overflow.
+        for text in ("1e1000000", "-1e1000000", "(1e1000000)", "($1e1000000)",
+                     "1E+999999999", "0e1000000"):
+            with self.subTest(text=text):
+                self.assertIsNone(parse_amount(text))
+        self.assertIsNone(parse_amount(Decimal("1e1000000")))
+        self.assertIsNone(parse_amount(Decimal("-1e1000000")))
+
+    def test_largest_amount_below_the_limit(self):
+        self.assertEqual(parse_amount("999,999,999,999.999999"),
+                         Decimal("999999999999.999999"))
+        self.assertEqual(parse_amount("(999999999999.99)"), Decimal("-999999999999.99"))
 
     def test_decimal_passes_through(self):
         self.assertEqual(parse_amount(Decimal("5.5")), Decimal("5.5"))
@@ -97,6 +108,30 @@ class PositionSaveTests(TestCase):
         p.save(update_fields=["current_value"])
         p.refresh_from_db()
         self.assertIsNone(p.current_value_decimal)
+
+    def test_boundary_values_save_and_read_back(self):
+        # SQLite keeps 15 significant digits; values just under the limit must
+        # still read back (a too-large value used to save, then fail every read).
+        for text, expected in (("999999999999.999999", Decimal("1000000000000")),
+                               ("-999999999999.999999", Decimal("-1000000000000")),
+                               ("999999999999.99", Decimal("999999999999.99")),
+                               ("1e-1000000", Decimal("0"))):
+            with self.subTest(text=text):
+                p = self._position(quantity=text, last_price=text, current_value=text)
+                p.refresh_from_db()
+                for field in ("quantity_decimal", "last_price_decimal",
+                              "current_value_decimal"):
+                    self.assertEqual(getattr(p, field), expected)
+                list(AccountPosition.objects.filter(pk=p.pk).values())  # reads cleanly
+
+    def test_values_over_the_limit_store_null_and_read_back(self):
+        for text in ("99999999999999.99", "1000000000000", "1e1000000", "(1e1000000)"):
+            with self.subTest(text=text):
+                p = self._position(quantity=text, last_price=text, current_value=text)
+                p.refresh_from_db()
+                self.assertIsNone(p.current_value_decimal)
+                self.assertIsNone(p.quantity_decimal)
+                self.assertEqual(p.current_value, text)
 
     def test_sub_cent_precision_survives_storage(self):
         p = self._position(current_value="10.005", quantity="123.456789")
@@ -158,6 +193,39 @@ class ImportTests(TestCase):
         self.assertEqual(pos.quantity_decimal, Decimal("12.5"))
         self.assertEqual(pos.last_price_decimal, Decimal("20"))
         self.assertEqual(pos.current_value_decimal, Decimal("250"))
+
+    def test_bookmarklet_rejects_overflowing_units_without_a_500(self):
+        token = self.user.ensure_import_token()
+        resp = self.client.post(reverse("nysaves_import_submit"), content_type="text/plain",
+                                data=json.dumps({
+                                    "token": token, "account_number": "NYS-8",
+                                    "account_name": "Kid",
+                                    "positions": [{"portfolio_name": "Moderate Growth Portfolio",
+                                                   "units": "1e1000000", "unit_price": "20",
+                                                   "current_value": "(1e1000000)"}]}))
+        self.assertEqual(resp.status_code, 422)
+        self.assertIn("invalid Units", resp.json()["error"])
+        self.assertFalse(AccountUpload.objects.filter(user=self.user).exists())
+
+    def test_bookmarklet_overflowing_value_falls_back_to_units_times_price(self):
+        token = self.user.ensure_import_token()
+        resp = self.client.post(reverse("nysaves_import_submit"), content_type="text/plain",
+                                data=json.dumps({
+                                    "token": token, "account_number": "NYS-8",
+                                    "account_name": "Kid",
+                                    "positions": [{"portfolio_name": "Moderate Growth Portfolio",
+                                                   "units": "10", "unit_price": "20",
+                                                   "current_value": "-1e1000000"}]}))
+        self.assertEqual(resp.status_code, 200)
+        pos = AccountPosition.objects.get(upload__user=self.user)
+        self.assertEqual(pos.current_value_decimal, Decimal("200"))
+
+    def test_history_csv_rejects_overflowing_amount_without_crashing(self):
+        from .history_service import import_history_csv
+        text = ("Year,Type,Account Number,Symbol,Label,Amount\n"
+                "2024,value,H1,,,1e1000000\n")
+        with self.assertRaises(ValueError):
+            import_history_csv(BytesIO(text.encode()), self.user)
 
     def test_accounts_page_warns_about_unreadable_values(self):
         _login(self.client, self.user)
@@ -228,6 +296,15 @@ class UnvaluedAnalysisTests(TestCase):
         resp = self.client.get(reverse("modeling"), {"portfolio": str(self.pf.id)})
         self.assertContains(resp, "1 holding(s) could not be valued")
 
+    def test_csv_export_lists_unvalued_holdings(self):
+        import csv
+        from io import StringIO
+        resp = self.client.get(reverse("download_portfolio_csv", args=[self.pf.id]))
+        rows = list(csv.reader(StringIO(resp.content.decode())))
+        self.assertIn(["Unvalued", "ACC1", "XX", "n/a", "", ""], rows)
+        totals = {r[0]: r for r in rows if r}
+        self.assertEqual(totals["Total Portfolio Value"][2], "$8000.00")
+
     def test_nan_tolerance_does_not_crash_the_page(self):
         resp = self.client.get(reverse("portfolios"),
                                {"portfolio": str(self.pf.id), "tolerance": "nan"})
@@ -292,6 +369,8 @@ class DataMigrationTests(TransactionTestCase):
             "E": ("10", "", "-$20.00"),
             "F": ("1", "N/A", "NaN"),
             "G": ("1", "", "1e20"),
+            "H": ("1e1000000", "(1e1000000)", "-1e1000000"),
+            "I": ("999999999999.99", "", "99999999999999.99"),
         }
         # More than one batch, to exercise the keyset paging.
         for i in range(1203):
@@ -316,6 +395,8 @@ class DataMigrationTests(TransactionTestCase):
         self.assertEqual(got["E"], (Decimal("10"), None, Decimal("-20")))
         self.assertEqual(got["F"], (Decimal("1"), None, None))
         self.assertEqual(got["G"], (Decimal("1"), None, None))
+        self.assertEqual(got["H"], (None, None, None))  # Overflow must not abort 0034
+        self.assertEqual(got["I"], (Decimal("999999999999.99"), None, None))
         self.assertEqual(got["bulk1202"][2], Decimal("1202000.10"))
         self.assertEqual(
             sum(1 for k, v in got.items() if k.startswith("bulk") and v[2] is not None), 1203)

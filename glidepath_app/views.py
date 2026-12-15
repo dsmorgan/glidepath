@@ -1560,6 +1560,16 @@ def download_portfolio_csv(request, portfolio_id):
     writer.writerow([
         'Total Portfolio Value', '', money(float(analysis_data.get('total_value', 0))), '', '', ''])
 
+    # Holdings with a blank or unreadable value are in none of the totals above.
+    unvalued = analysis_data.get('unvalued') or []
+    if unvalued:
+        writer.writerow([])
+        writer.writerow(['Unvalued Holdings (not in any total)', 'Account', 'Symbol',
+                         'Value in Upload', '', ''])
+        for item in unvalued:
+            writer.writerow(['Unvalued', item['account_number'], item['ticker'],
+                             (item['text'] or '').strip() or '(blank)', '', ''])
+
     response = HttpResponse(output.getvalue(), content_type='text/csv')
     filename = f"{portfolio.name}_analysis.csv"
     response['Content-Disposition'] = f'attachment; filename="{filename}"'

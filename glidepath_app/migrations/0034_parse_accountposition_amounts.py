@@ -10,36 +10,40 @@ rows with at least one parseable amount, so memory stays flat on a large
 database.
 """
 
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 
 from django.db import migrations
 
 BATCH_SIZE = 1000
-_LIMIT = Decimal(10) ** 14  # max_digits=20, decimal_places=6
+# Amounts must be below 10**12 (money.AMOUNT_LIMIT_EXPONENT): SQLite keeps 15
+# significant digits, and larger values would fail when read back.
+_LIMIT_EXPONENT = 12
 
 
 def _parse(text):
     if text is None:
         return None
-    s = str(text).strip()
-    negative = False
-    if s.startswith('(') and s.endswith(')'):
-        negative = True
-        s = s[1:-1]
-    s = s.replace('−', '-').replace('$', '').replace(',', '').replace(' ', '')
-    if not s:
-        return None
     try:
-        value = Decimal(s)
-    except InvalidOperation:
-        return None
-    if negative:
-        if value < 0:
+        s = str(text).strip()
+        negative = False
+        if s.startswith('(') and s.endswith(')'):
+            negative = True
+            s = s[1:-1]
+        s = s.replace('−', '-').replace('$', '').replace(',', '').replace(' ', '')
+        if not s:
             return None
-        value = -value
-    if not value.is_finite() or abs(value) >= _LIMIT:
+        value = Decimal(s)
+        # adjusted() before any arithmetic: abs() or negation of 1e1000000
+        # raises Overflow.
+        if not value.is_finite() or value.adjusted() >= _LIMIT_EXPONENT:
+            return None
+        if negative:
+            if value < 0:
+                return None
+            value = -value
+        return value
+    except ArithmeticError:  # InvalidOperation, Overflow
         return None
-    return value
 
 
 def fill_amounts(apps, schema_editor):

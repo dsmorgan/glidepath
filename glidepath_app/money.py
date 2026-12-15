@@ -8,13 +8,17 @@ a number parses to ``None``, never to zero, so analysis can flag the row
 instead of counting it as $0.
 """
 
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 
-# Matches the AccountPosition Decimal columns (max_digits=20, decimal_places=6):
-# anything at or above this magnitude does not fit and is treated as unreadable.
+# The AccountPosition Decimal columns (max_digits=20, decimal_places=6).
 AMOUNT_MAX_DIGITS = 20
 AMOUNT_DECIMAL_PLACES = 6
-AMOUNT_LIMIT = Decimal(10) ** (AMOUNT_MAX_DIGITS - AMOUNT_DECIMAL_PLACES)
+# Amounts must be below 10**12. SQLite stores these columns as REAL (15
+# significant digits); Django reads them back rounded to 15 digits and then
+# quantizes to 6 places within 20 digits, so a value near 10**14 saves but
+# fails on every later read. 10**12 leaves room for that rounding.
+AMOUNT_LIMIT_EXPONENT = 12
+AMOUNT_LIMIT = Decimal(10) ** AMOUNT_LIMIT_EXPONENT
 
 
 def parse_amount(text):
@@ -22,16 +26,24 @@ def parse_amount(text):
 
     Accepts ``$`` signs, thousands separators, a leading ``+`` or ``-`` (before
     or after the ``$``), a Unicode minus sign, and accounting-style parentheses
-    for negatives. Rejects NaN, infinity, and values too large for the
-    AccountPosition columns.
+    for negatives. Rejects NaN, infinity, and amounts of AMOUNT_LIMIT or more
+    in either sign.
     """
     if text is None:
         return None
+    try:
+        return _parse(text)
+    except ArithmeticError:
+        # Decimal signals (InvalidOperation, Overflow) on bad or extreme input.
+        return None
+
+
+def _parse(text):
+    negative = False
     if isinstance(text, Decimal):
         value = text
     else:
         s = str(text).strip()
-        negative = False
         if s.startswith('(') and s.endswith(')'):
             negative = True
             s = s[1:-1]
@@ -39,14 +51,13 @@ def parse_amount(text):
              .replace(' ', ''))
         if not s:
             return None
-        try:
-            value = Decimal(s)
-        except InvalidOperation:
-            return None
-        if negative:
-            if value < 0:
-                return None  # "(-5)" is ambiguous
-            value = -value
-    if not value.is_finite() or abs(value) >= AMOUNT_LIMIT:
+        value = Decimal(s)  # InvalidOperation for non-numbers
+    # Check the magnitude with adjusted() before any arithmetic: abs() or
+    # negation of a huge exponent such as 1e1000000 raises Overflow.
+    if not value.is_finite() or value.adjusted() >= AMOUNT_LIMIT_EXPONENT:
         return None
+    if negative:
+        if value < 0:
+            return None  # "(-5)" is ambiguous
+        value = -value
     return value
