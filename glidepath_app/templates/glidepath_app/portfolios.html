@@ -241,7 +241,6 @@
             </div>
 
             <!-- Chart.js Scripts -->
-            <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
             {# Payloads go through |json_script (never |safe): account numbers and tickers #}
             {# come from user uploads and must not be able to break out of a <script>. #}
             {{ analysis_data.total_value|json_script:"analysis-total-value" }}
