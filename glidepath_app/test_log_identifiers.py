@@ -10,6 +10,7 @@ import sys
 import tempfile
 import warnings
 from datetime import date, datetime, time, timezone as dt_timezone
+from decimal import Decimal
 from io import StringIO
 from pathlib import Path
 from unittest import mock
@@ -126,10 +127,10 @@ class LogIdentifierTests(TestCase):
         # Unparseable value in the only upload.
         from glidepath_app.models import HistoricalValue
         HistoricalValue.objects.all().delete()
-        AccountPosition.objects.update(current_value="n/a")
+        AccountPosition.objects.update(current_value="n/a", current_value_decimal=None)
         outputs.append(self.run_capture())
         # Waiting for a closer upload.
-        AccountPosition.objects.update(current_value="100")
+        AccountPosition.objects.update(current_value="100", current_value_decimal=Decimal("100"))
         outputs.append(self.run_capture(today=date(2026, 1, 9)))
         # No upload in the window.
         AccountUpload.objects.update(upload_datetime=datetime(2020, 1, 1, tzinfo=dt_timezone.utc))

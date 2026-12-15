@@ -5,12 +5,13 @@ import logging
 from datetime import date
 import re
 from io import StringIO
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, ROUND_FLOOR
+from decimal import Decimal, ROUND_HALF_UP, ROUND_FLOOR
 from django.db import transaction
 from django.utils import timezone
 from .timeutil import current_calendar_year
 from django.db.models import Sum, DecimalField
 from django.db.models.functions import Coalesce
+from .money import parse_amount
 from .models import (
     AccountUpload, AccountPosition, User, Portfolio, Fund,
     FundProvider, VirtualFund,
@@ -380,16 +381,8 @@ def import_etrade_csv(file_obj, user: User, filename: str) -> AccountUpload:
 
 
 def _parse_money(value: str):
-    """Parse a money/number string (stripping $ and commas) into a Decimal, or None."""
-    if value is None:
-        return None
-    cleaned = value.replace('$', '').replace(',', '').strip()
-    if not cleaned:
-        return None
-    try:
-        return Decimal(cleaned)
-    except Exception:
-        return None
+    """Parse a money/number string into a Decimal, or None (see money.parse_amount)."""
+    return parse_amount(value)
 
 
 # A units-only import is valued at the fund's stored price; warn when that price
@@ -658,10 +651,13 @@ def resolve_position_asset_categories(position) -> list:
     Returns a list of (AssetCategory, effective_percentage, effective_value):
     - virtual-fund (529) positions explode via VirtualFundComposition
     - real-ticker positions map to their Fund.category at 100%
-    - unmapped positions return an empty list
+    - unmapped positions, and positions with no readable value, return an
+      empty list (get_portfolio_analysis reports the latter as a warning)
     """
-    value = _parse_money(position.current_value) or Decimal('0')
-    quantity = _parse_money(position.quantity) or Decimal('0')
+    value = position.current_value_decimal
+    if value is None:
+        return []
+    quantity = position.quantity_decimal or Decimal('0')
 
     if position.virtual_fund_id:
         return [
@@ -676,9 +672,68 @@ def resolve_position_asset_categories(position) -> list:
     return []
 
 
+CENT = Decimal('0.01')
+# Unvalued holdings listed by name in the warning before "and N more".
+UNVALUED_LIST_LIMIT = 10
+
+
+def _cents(amount: Decimal) -> Decimal:
+    return amount.quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+def describe_unvalued(unvalued: list) -> str:
+    """List unvalued holdings as "ACCT · SYMBOL (value "--")", capped at
+    UNVALUED_LIST_LIMIT entries."""
+    shown = []
+    for item in unvalued[:UNVALUED_LIST_LIMIT]:
+        text = (item['text'] or '').strip()
+        detail = f'value "{text}"' if text else 'no value'
+        shown.append(f"{item['account_number']} · {item['ticker']} ({detail})")
+    listed = '; '.join(shown)
+    if len(unvalued) > UNVALUED_LIST_LIMIT:
+        listed += f"; and {len(unvalued) - UNVALUED_LIST_LIMIT} more"
+    return listed
+
+
+def unvalued_warning(unvalued: list):
+    """One warning line for holdings whose value is blank or not a number."""
+    if not unvalued:
+        return None
+    return (
+        f"{len(unvalued)} holding(s) could not be valued and are left out of every "
+        f"total, allocation, and projection: {describe_unvalued(unvalued)}. "
+        "Upload a newer file that has a value for each holding."
+    )
+
+
+def float_payload(value):
+    """Copy an analysis structure with every Decimal turned into a float.
+
+    The analysis is computed in Decimal (analyze_portfolio). This is the one
+    place it becomes float, for the consumers that need plain numbers: the
+    Chart.js payloads the templates emit with |json_script, and the Monte Carlo
+    simulation (via Portfolio.get_balance_info).
+    """
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, dict):
+        return {k: float_payload(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [float_payload(v) for v in value]
+    return value
+
+
 def get_portfolio_analysis(portfolio: Portfolio) -> dict:
+    """analyze_portfolio() with money and percentages as floats (float_payload)."""
+    return float_payload(analyze_portfolio(portfolio))
+
+
+def analyze_portfolio(portfolio: Portfolio) -> dict:
     """
     Analyze a portfolio and generate breakdown data for charts and tables.
+
+    All money and percentages are Decimal; get_portfolio_analysis() is the
+    float version for charts and templates.
 
     Returns a dict with:
     - class_breakdown: Class-level allocation (current)
@@ -687,8 +742,9 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
     - target_category_breakdown: Target category allocation from glidepath rule
     - category_details: Detailed breakdown by category with symbols and subtotals
     - total_value: Total portfolio value
+    - unvalued: holdings whose stored value is blank or not a number; they
+      are left out of every total and reported in warnings
     """
-    from decimal import Decimal, ROUND_HALF_UP
     from datetime import datetime
 
     # Get portfolio items
@@ -701,10 +757,11 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
             'category_details': [],
             'total_value': Decimal('0.00'),
             'pending_activity': [],
-            'pending_total': 0.0,
+            'pending_total': Decimal('0'),
             'unmapped_negative': [],
-            'unmapped_negative_total': 0.0,
-            'invested_total': 0.0,
+            'unmapped_negative_total': Decimal('0'),
+            'invested_total': Decimal('0'),
+            'unvalued': [],
             'warnings': [],
         }
 
@@ -728,6 +785,9 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
     # Fidelity "Pending activity" rows are not holdings: keep them out of the
     # allocation and rebalance math, but report them so the UI can show them.
     pending_activity = []
+    # Rows whose value was blank or unreadable at import (NULL Decimal): not
+    # counted as $0, but reported.
+    unvalued = []
     for account_number, symbol in account_symbols:
         upload = latest_uploads.get(account_number)
         if not upload:
@@ -737,28 +797,24 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
             upload=upload,
             account_number=account_number,
             symbol=symbol
-        )
+        ).select_related('virtual_fund')
 
         for position in positions:
-            # Parse current value, handling $ and commas
-            current_value_str = position.current_value.replace('$', '').replace(',', '').strip()
-            try:
-                current_value = Decimal(current_value_str) if current_value_str else Decimal('0')
-            except (InvalidOperation, AttributeError):
-                current_value = Decimal('0')
-
-            # Parse quantity, handling commas
-            quantity_str = position.quantity.replace(',', '').strip()
-            try:
-                quantity = Decimal(quantity_str) if quantity_str else Decimal('0')
-            except (InvalidOperation, AttributeError):
-                quantity = Decimal('0')
+            current_value = position.current_value_decimal
+            if current_value is None:
+                unvalued.append({
+                    'account_number': account_number,
+                    'ticker': symbol,
+                    'text': position.current_value or '',
+                })
+                continue
+            quantity = position.quantity_decimal or Decimal('0')
 
             if is_pending_activity_symbol(symbol):
                 pending_activity.append({
                     'account_number': account_number,
                     'ticker': symbol,
-                    'value': float(current_value),
+                    'value': current_value,
                 })
                 continue
 
@@ -774,6 +830,9 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
 
     warnings = []
     warned_funds = set()
+    unvalued_message = unvalued_warning(unvalued)
+    if unvalued_message:
+        warnings.append(unvalued_message)
 
     # Build breakdowns by looking up fund information
     class_breakdown = {}  # class_name -> total value
@@ -788,7 +847,7 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
     for (account_number, symbol), account_data in symbol_account_data.items():
         # Round each holding to whole cents once, so the parts shown and the
         # total are built from the same figure.
-        value = account_data['value'].quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        value = _cents(account_data['value'])
         quantity = account_data['quantity']
 
         # Update total value tracking for ticker
@@ -849,7 +908,7 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
             unmapped_negative.append({
                 'account_number': account_number,
                 'ticker': symbol,
-                'value': float(value),
+                'value': value,
                 'category': 'Other' if fund else 'Unknown',
             })
             continue
@@ -947,10 +1006,9 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
     # `invested_total` (no pending activity, no unmapped negative positions) is
     # the base for allocation percentages and rebalancing; `total_value` also
     # includes both so it matches the brokerage's account total.
-    invested_total = sum(ticker_breakdown.values()) if ticker_breakdown else Decimal('0')
-    pending_total = sum((Decimal(str(p['value'])) for p in pending_activity), Decimal('0'))
-    unmapped_negative_total = sum(
-        (Decimal(str(p['value'])) for p in unmapped_negative), Decimal('0'))
+    invested_total = sum(ticker_breakdown.values(), Decimal('0'))
+    pending_total = sum((p['value'] for p in pending_activity), Decimal('0'))
+    unmapped_negative_total = sum((p['value'] for p in unmapped_negative), Decimal('0'))
     total_value = invested_total + pending_total + unmapped_negative_total
 
     # Calculate target allocations from glidepath rule if available
@@ -989,13 +1047,13 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
         if matching_rule:
             # Get class allocations
             for class_alloc in matching_rule.class_allocations.all():
-                target_class_breakdown[class_alloc.asset_class.name] = float(class_alloc.percentage)
+                target_class_breakdown[class_alloc.asset_class.name] = class_alloc.percentage
 
             # Get category allocations
             for cat_alloc in matching_rule.category_allocations.all():
                 # Use composite key to distinguish categories with same name in different asset classes
                 category_key = f"{cat_alloc.asset_category.asset_class.name}:{cat_alloc.asset_category.name}"
-                target_category_breakdown[category_key] = float(cat_alloc.percentage)
+                target_category_breakdown[category_key] = cat_alloc.percentage
 
                 # Ensure all categories from glidepath rule are in category_details
                 # even if they have no actual holdings
@@ -1011,55 +1069,53 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
     formatted_category_details = []
     for category_key in sorted(category_details.keys()):
         details = category_details[category_key]
-        subtotal_float = float(details['total'])
+        subtotal = _cents(details['total'])
 
         # Calculate current percentage (always, even without glidepath rule)
-        current_pct = (subtotal_float / float(invested_total) * 100) if invested_total > 0 else 0
+        current_pct = (
+            (subtotal / invested_total * 100).quantize(CENT, rounding=ROUND_HALF_UP)
+            if invested_total > 0 else Decimal('0')
+        )
+
+        symbols = []
+        for symbol_data in sorted(details['symbols'],
+                                  key=lambda x: (x.get('account_number', ''), x.get('ticker', ''))):
+            symbol_value = _cents(symbol_data.get('value', Decimal('0')))
+            symbol_quantity = symbol_data.get('quantity', Decimal('0'))
+            symbols.append({
+                'account_number': symbol_data.get('account_number'),
+                'ticker': symbol_data.get('ticker'),
+                'value': symbol_value,
+                'quantity': symbol_quantity,
+                'price': (_cents(symbol_value / symbol_quantity)
+                          if symbol_quantity > 0 else Decimal('0')),
+                'fund_name': symbol_data.get('fund_name'),
+                'preference': symbol_data.get('preference'),
+                'is_recommended': symbol_data.get('is_recommended', False),
+                'is_virtual': symbol_data.get('is_virtual', False),
+            })
 
         formatted_category_details.append({
             'category': details.get('category_name', category_key),  # Use category_name for display
             'asset_class': details['asset_class'],
-            'subtotal': round(subtotal_float, 2),  # Convert Decimal to float and round to 2 decimal places
-            'current_pct': round(current_pct, 2),  # Always include current percentage
-            'symbols': [
-                {
-                    'account_number': symbol_data.get('account_number'),
-                    'ticker': symbol_data.get('ticker'),
-                    'value': round(float(symbol_data.get('value', 0)), 2),  # Convert to float and round to 2 decimal places
-                    'quantity': float(symbol_data.get('quantity', 0)),  # Convert to float
-                    'price': round((float(symbol_data.get('value', 0)) / float(symbol_data.get('quantity', 0))) if symbol_data.get('quantity', 0) > 0 else 0, 2),  # Calculate price and round to 2 decimal places
-                    'fund_name': symbol_data.get('fund_name'),
-                    'preference': symbol_data.get('preference'),
-                    'is_recommended': symbol_data.get('is_recommended', False),
-                    'is_virtual': symbol_data.get('is_virtual', False),
-                }
-                for symbol_data in sorted(details['symbols'], key=lambda x: (x.get('account_number', ''), x.get('ticker', '')))
-            ]
+            'subtotal': subtotal,
+            'current_pct': current_pct,  # Always include current percentage
+            'symbols': symbols,
         })
 
     # Add target and difference information to category details if we have a matching rule
     if matching_rule:
-        # Convert total_value to float for calculations to avoid Decimal/float type issues
-        total_value_float = float(invested_total)
-
         for category_item in formatted_category_details:
-            category_name = category_item['category']
-            asset_class_name = category_item['asset_class']
             # Use composite key to look up target percentage
-            category_key = f"{asset_class_name}:{category_name}"
-            target_pct = target_category_breakdown.get(category_key, 0)
-            current_value = float(category_item['subtotal'])
+            category_key = f"{category_item['asset_class']}:{category_item['category']}"
+            target_pct = target_category_breakdown.get(category_key, Decimal('0'))
+            target_dollar = (invested_total * target_pct / 100) if target_pct > 0 else Decimal('0')
 
-            # Calculate target dollar amount
-            target_dollar = (total_value_float * target_pct / 100) if target_pct > 0 else 0
-
-            # Calculate difference (positive = under target, negative = over target)
-            difference = target_dollar - current_value
-
-            category_item['target_pct'] = round(target_pct, 2)
+            category_item['target_pct'] = _cents(target_pct)
             # current_pct is already calculated above, no need to recalculate
-            category_item['target_dollar'] = round(target_dollar, 2)
-            category_item['difference'] = round(difference, 2)
+            category_item['target_dollar'] = _cents(target_dollar)
+            # Positive = under target, negative = over target
+            category_item['difference'] = _cents(target_dollar - category_item['subtotal'])
 
     # Calculate retirement status display text
     retirement_status = None
@@ -1082,20 +1138,18 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
         else:
             enrollment_status = f"{abs(yte)} years into college"
 
-    # Calculate rebalance recommendations if tolerance is provided
-    rebalance_data = None
 
     return {
-        'class_breakdown': {k: float(v) for k, v in class_breakdown.items()},
-        'category_breakdown': {k: float(v) for k, v in category_breakdown.items()},
+        'class_breakdown': class_breakdown,
+        'category_breakdown': category_breakdown,
         'target_class_breakdown': target_class_breakdown,
         'target_category_breakdown': target_category_breakdown,
         'category_details': formatted_category_details,
         'warnings': warnings,
-        'total_value': float(total_value),
-        'invested_total': float(invested_total),
-        'pending_total': float(pending_total),
-        'unmapped_negative_total': float(unmapped_negative_total),
+        'total_value': total_value,
+        'invested_total': invested_total,
+        'pending_total': pending_total,
+        'unmapped_negative_total': unmapped_negative_total,
         'current_year': current_year,
         'year_born': portfolio.year_born,
         'retirement_age': portfolio.retirement_age,
@@ -1107,9 +1161,9 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
         'years_to_enrollment': portfolio.years_to_enrollment,
         'enrollment_age': portfolio.enrollment_age,
         'enrollment_status': enrollment_status,
-        'rebalance_data': rebalance_data,
         'pending_activity': pending_activity,
         'unmapped_negative': unmapped_negative,
+        'unvalued': unvalued,
     }
 
 
@@ -1201,6 +1255,11 @@ def _recommended_funds_for_category(portfolio: Portfolio, asset_class_name: str,
     ]
 
 
+def _dec(amount) -> Decimal:
+    """An analysis number as Decimal (floats go through str, so 0.1 stays 0.1)."""
+    return amount if isinstance(amount, Decimal) else Decimal(str(amount))
+
+
 def _to_cents(amount) -> int:
     """Dollar amount (float or Decimal) -> whole cents, rounded half-up."""
     return int(Decimal(str(amount)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP) * 100)
@@ -1251,7 +1310,8 @@ def _plan_sell(category_details: list, category_name: str, asset_class_name: str
     return allocations, funds, amount_cents - remaining
 
 
-def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) -> dict:
+def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance,
+                                        analysis: dict | None = None) -> dict:
     """
     Calculate rebalance recommendations based on tolerance threshold with account-aware allocation.
 
@@ -1261,6 +1321,7 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
     Args:
         portfolio: Portfolio instance
         tolerance: Tolerance threshold as percentage (e.g., 2.0 for 2%)
+        analysis: analyze_portfolio(portfolio), if the caller already has it
 
     Returns:
         dict with:
@@ -1271,10 +1332,15 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
 
     Trade amounts are computed in whole cents, so every reported amount is the
     exact sum of its account allocations and net_balanced compares the totals
-    the user sees, not unrounded floats.
+    the user sees, not unrounded floats. Holdings with no readable value are
+    left out and listed in `notes`.
     """
-    # Get portfolio analysis data
-    analysis_data = get_portfolio_analysis(portfolio)
+    # Decimal analysis: every amount below stays Decimal until it becomes
+    # whole cents, and the returned amounts become floats only via _from_cents.
+    analysis_data = analysis if analysis is not None else analyze_portfolio(portfolio)
+    tolerance = Decimal(str(tolerance))
+    if tolerance.is_nan():
+        raise ValueError("tolerance must be a number")
 
     if not analysis_data.get('target_category_breakdown'):
         return {
@@ -1285,37 +1351,42 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
             'message': 'No glidepath rule assigned or retirement age not set'
         }
 
-    # Pending activity and unmapped negative positions are excluded from
-    # rebalance math (see get_portfolio_analysis).
-    total_value = analysis_data.get('invested_total', analysis_data['total_value'])
+    notes = []
+    if analysis_data.get('unvalued'):
+        notes.append(
+            f"{len(analysis_data['unvalued'])} holding(s) could not be valued and are "
+            "not part of this plan.")
+    for label, key in (('pending activity', 'pending_total'),
+                       ('unmapped negative balance', 'unmapped_negative_total')):
+        amount = _dec(analysis_data.get(key, 0))
+        if amount:
+            sign = '-' if amount < 0 else ''
+            notes.append(f"{sign}${abs(amount):,.2f} {label} is not part of this plan.")
+
+    # Pending activity, unmapped negative positions, and unvalued holdings are
+    # excluded from rebalance math (see analyze_portfolio).
+    total_value = _dec(analysis_data.get('invested_total', analysis_data['total_value']))
     if total_value <= 0:
         return {
             'recommendations': [],
             'total_buys': 0,
             'total_sells': 0,
             'net_balanced': True,
-            'message': 'Portfolio has no value'
+            'message': 'Portfolio has no value',
+            'notes': notes,
         }
 
     # Build list of all categories with their metrics
     all_categories = []
     any_category_exceeded = False
 
-    notes = []
-    for label, key in (('pending activity', 'pending_total'),
-                       ('unmapped negative balance', 'unmapped_negative_total')):
-        amount = analysis_data.get(key, 0)
-        if amount:
-            sign = '-' if amount < 0 else ''
-            notes.append(f"{sign}${abs(amount):,.2f} {label} is not part of this plan.")
-
     for category_item in analysis_data['category_details']:
         category_name = category_item['category']
         asset_class = category_item['asset_class']
-        actual_pct = category_item.get('current_pct', 0)
-        target_pct = category_item.get('target_pct', 0)
-        actual_dollar = category_item['subtotal']
-        target_dollar = (total_value * target_pct / 100) if target_pct > 0 else 0
+        actual_pct = _dec(category_item.get('current_pct', 0))
+        target_pct = _dec(category_item.get('target_pct', 0))
+        actual_dollar = _dec(category_item['subtotal'])
+        target_dollar = (total_value * target_pct / 100) if target_pct > 0 else Decimal('0')
 
         # Calculate percentage difference (target - actual)
         pct_diff = target_pct - actual_pct
@@ -1398,7 +1469,7 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
                 'asset_class': asset_class_name,
                 'tagged': True,
                 'account_allocations': account_allocations,
-                'funds': category_funds
+                'funds': float_payload(category_funds)
             })
 
     # Process BUYS with account-aware allocation
@@ -1459,7 +1530,7 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
                     'asset_class': cat['asset_class'],
                     'tagged': False,
                     'account_allocations': account_allocations,
-                    'funds': category_funds
+                    'funds': float_payload(category_funds)
                 })
                 remaining -= sold
 

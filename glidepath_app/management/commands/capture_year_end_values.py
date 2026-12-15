@@ -30,7 +30,6 @@ from decimal import Decimal
 from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
-from glidepath_app.account_services import _parse_money
 from glidepath_app.models import (
     AccountPosition, AccountUpload, HistoricalValue, User,
 )
@@ -113,7 +112,7 @@ class Command(BaseCommand):
         unparseable = 0
         for position in AccountPosition.objects.filter(
                 upload=upload, account_number=account_number):
-            parsed = _parse_money(position.current_value)
+            parsed = position.current_value_decimal  # parsed at import
             if parsed is None and (position.current_value or "").strip():
                 unparseable += 1  # junk like '--' or 'n/a', not just blank
             else:
