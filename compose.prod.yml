@@ -1,0 +1,62 @@
+# Production: the Dockerfile's prod stage (gunicorn, non-root, static files
+# built in), no source mount, and the SQLite database on a named volume.
+# Reads the same .env as docker-compose.yml (see .env.example); set
+# GLIDEPATH_DEBUG=false, GLIDEPATH_SECRET_KEY, and GLIDEPATH_ALLOWED_HOSTS there.
+#
+# A project name of its own keeps this stack apart from docker-compose.yml,
+# which runs as the checkout directory's project: separate containers, and a
+# volume always named glidepath-prod_glidepath-data. Both publish port 8000, so
+# starting one while the other runs fails on the port. podman-compose before
+# 1.0.6 ignores `name:`; check `podman compose version`.
+#
+# Every command names this file:
+#
+#   GLIDEPATH_BUILD_COMMIT=$(git rev-parse --short HEAD) \
+#     podman compose -f compose.prod.yml build
+#   podman compose -f compose.prod.yml run --rm web python manage.py migrate
+#   podman compose -f compose.prod.yml up -d --force-recreate
+#
+# --force-recreate matters: podman-compose recreates a container only when the
+# compose file changes, so without it `up -d` restarts the old image.
+#
+# Migrations never run on start: back up the database, then run the migrate
+# command above as a release step. README.md has the full upgrade steps.
+name: glidepath-prod
+
+services:
+  web:
+    build:
+      context: .
+      target: prod
+      args:
+        # Shown in the app (#150). Empty when you build without setting it.
+        GLIDEPATH_BUILD_COMMIT: ${GLIDEPATH_BUILD_COMMIT:-}
+    # A name of its own, so the production image never overwrites the dev image
+    # that docker-compose.yml and scripts/manage_user.sh use.
+    image: glidepath:latest
+    restart: unless-stopped
+    # Loopback only by default: Django trusts X-Forwarded-Proto from whoever
+    # connects, so only the HTTPS proxy on this host may reach the port.
+    ports:
+      - "${GLIDEPATH_BIND:-127.0.0.1}:8000:8000"
+    volumes:
+      # A new named volume takes the ownership of /data in the image (the
+      # non-root glidepath user, UID 10001), under Docker and rootless Podman
+      # alike, and Podman labels it for SELinux itself, so no :Z here. If you
+      # swap it for a host directory, use `/srv/glidepath:/data:Z,U` on Podman
+      # (U hands the directory to the container user), or chown it to 10001 on
+      # Docker.
+      - glidepath-data:/data
+    environment:
+      # Defaults to false here, so a missing .env fails fast instead of
+      # running production in development mode.
+      GLIDEPATH_DEBUG: ${GLIDEPATH_DEBUG:-false}
+      GLIDEPATH_SECRET_KEY: ${GLIDEPATH_SECRET_KEY:-}
+      GLIDEPATH_ALLOWED_HOSTS: ${GLIDEPATH_ALLOWED_HOSTS:-}
+      GLIDEPATH_CSRF_TRUSTED_ORIGINS: ${GLIDEPATH_CSRF_TRUSTED_ORIGINS:-}
+      GLIDEPATH_HSTS_SECONDS: ${GLIDEPATH_HSTS_SECONDS:-}
+      # Fixed, not read from .env: the database always lives on the volume.
+      GLIDEPATH_DB_PATH: /data/db.sqlite3
+
+volumes:
+  glidepath-data:

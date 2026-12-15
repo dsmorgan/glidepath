@@ -161,6 +161,12 @@
                 </div>
             </div>
 
+            {% if analysis_data.warnings %}
+            <div class="mb-6 bg-amber-50 border border-amber-300 rounded-lg p-4 text-sm text-amber-900">
+                {% for w in analysis_data.warnings %}<p>{{ w }}</p>{% endfor %}
+            </div>
+            {% endif %}
+
             <!-- Breakdown Accordion -->
             <div class="mb-8">
                 <h3 class="text-2xl font-semibold text-gray-900 mb-6">Detailed Breakdown by Category</h3>
@@ -245,7 +251,6 @@
             </div>
 
             <!-- Chart.js Scripts -->
-            <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
             {# Payloads go through |json_script (never |safe): account numbers and tickers #}
             {# come from user uploads and must not be able to break out of a <script>. #}
             {{ analysis_data.invested_total|json_script:"analysis-invested-total" }}
@@ -261,19 +266,21 @@
                     return JSON.parse(document.getElementById(id).textContent);
                 }
 
-                // Format large numbers with commas
-                function formatNumber(num) {
-                    return parseFloat(num).toLocaleString('en-US', {
-                        minimumFractionDigits: 2,
-                        maximumFractionDigits: 2
-                    });
+                // Format a number with thousands separators. Commas go in the integer
+                // part only. Pass `decimals` to fix the fraction digits (dollars use 2);
+                // omit it to keep the fraction as is (529 unit counts).
+                function formatNumber(num, decimals) {
+                    const text = decimals === undefined ? String(num) : Number(num).toFixed(decimals);
+                    const parts = text.split('.');
+                    parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+                    return parts.join('.');
                 }
 
                 // Initialize total value display
                 // The account total can be negative (margin debit, pending activity).
                 const accountTotal = readJsonScript('analysis-account-total');
                 document.getElementById('totalValue').textContent =
-                    (accountTotal < 0 ? '-$' : '$') + formatNumber(Math.abs(accountTotal));
+                    (accountTotal < 0 ? '-$' : '$') + formatNumber(Math.abs(accountTotal), 2);
 
                 // Initialize accordion header metrics and table values
                 document.addEventListener('DOMContentLoaded', function() {
@@ -286,7 +293,7 @@
                         const diffSpan = document.getElementById(`diff-${idx}`);
 
                         if (currentSpan) {
-                            currentSpan.textContent = `$${formatNumber(category.subtotal)}`;
+                            currentSpan.textContent = `$${formatNumber(category.subtotal, 2)}`;
                         }
                         if (currentPctSpan) {
                             currentPctSpan.textContent = `Actual: ${parseFloat(category.current_pct || 0).toFixed(2)}%`;
@@ -296,7 +303,7 @@
                         }
                         if (diffSpan) {
                             const diff = category.difference || 0;
-                            const diffText = diff > 0 ? `+$${formatNumber(diff)}` : `-$${formatNumber(Math.abs(diff))}`;
+                            const diffText = diff > 0 ? `+$${formatNumber(diff, 2)}` : `-$${formatNumber(Math.abs(diff), 2)}`;
                             const diffClass = diff > 0 ? 'text-green-600' : diff < 0 ? 'text-red-600' : 'text-gray-600';
 
                             // Calculate percentage difference (target - current)
@@ -315,7 +322,7 @@
                     valueCells.forEach(cell => {
                         const value = parseFloat(cell.dataset.value);
                         if (!isNaN(value)) {
-                            cell.textContent = '$' + formatNumber(value);
+                            cell.textContent = '$' + formatNumber(value, 2);
                         }
                     });
 
@@ -358,11 +365,6 @@
                     // Rotate arrow icon
                     const arrow = button.querySelector('svg');
                     arrow.classList.toggle('rotate-180');
-                }
-
-                // Format large numbers with commas
-                function formatNumber(num) {
-                    return num.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
                 }
 
                 // Calculate percentages from dollar breakdown

@@ -1,3 +1,7 @@
+# Development (and the original bind-mount deployment): builds the Dockerfile's
+# dev stage, mounts this checkout at /app, and applies migrations on every
+# start. For production, use compose.prod.yml instead (see README.md).
+#
 # Run with podman-compose (or `podman compose`); also works with Docker.
 # The `:Z` on the app volume is an SELinux relabel, required on SELinux hosts
 # (Fedora/RHEL/CentOS) for podman to access the bind mount. It is a no-op on
@@ -7,7 +11,9 @@
 # .env the app runs in development mode.
 services:
   web:
-    build: .
+    build:
+      context: .
+      target: dev
     # Published on loopback by default. Behind an HTTPS reverse proxy, keep it
     # that way: Django trusts the proxy's X-Forwarded-Proto header. Set
     # GLIDEPATH_BIND=0.0.0.0 only for plain-http LAN access in development, and

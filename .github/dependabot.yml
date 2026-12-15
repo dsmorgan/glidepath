@@ -9,3 +9,14 @@ updates:
     directory: /
     schedule:
       interval: weekly
+
+  # Bumps the python:3.12-slim digest pinned in the Dockerfile. Moving to a new
+  # Python minor version is a deliberate change (CI tests on 3.12 too), so only
+  # digest updates of the 3.12 tag come through here.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]

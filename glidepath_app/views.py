@@ -507,6 +507,7 @@ def accounts_view(request):
                             f"skipped: {'; '.join(result['errors'])}. Refresh prices or supply "
                             "Unit Price/Current Value, then re-upload."
                         )
+                    warnings.extend(result.get('warnings') or [])
                     if warnings:
                         warning = " ".join(warnings)
                 else:
@@ -823,23 +824,9 @@ def view_assumption_upload(request, upload_id):
 @require_POST
 def delete_assumption_upload(request, upload_id):
     """Delete an assumption upload and all its data rows (admin only)."""
-    # Determine current user
-    selected_user_id = request.session.get('selected_user_id')
-    if selected_user_id:
-        try:
-            current_user = User.objects.get(id=selected_user_id)
-        except User.DoesNotExist:
-            current_user = User.objects.first()
-    else:
-        current_user = User.objects.first()
-
-    # Check if user is admin
-    if current_user and current_user.is_admin():
-        try:
-            upload = AssumptionUpload.objects.get(id=upload_id)
-            upload.delete()
-        except AssumptionUpload.DoesNotExist:
-            pass
+    # @admin_required has already checked the logged-in user's role; the
+    # selected (acting) user is irrelevant to this global action.
+    AssumptionUpload.objects.filter(id=upload_id).delete()
 
     return redirect('assumptions')
 
@@ -2809,5 +2796,6 @@ def nysaves_import_submit(request):
         'matched': result['matched'],
         'unmatched': result['unmatched'],
         'errors': result['errors'],
+        'warnings': result.get('warnings', []),
         'upload_id': str(result['upload'].id),
     }))

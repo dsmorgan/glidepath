@@ -4,8 +4,8 @@
 <head>
     <meta charset="utf-8">
     <title>{% block title %}Glidepath{% endblock %}</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script src="https://unpkg.com/htmx.org@1.9.9"></script>
+    <link rel="stylesheet" href="{% static 'glidepath_app/tailwind.css' %}">
+    <script src="{% static 'glidepath_app/htmx.min.js' %}"></script>
     <script src="{% static 'glidepath_app/chart.min.js' %}"></script>
     <script src="{% static 'glidepath_app/chartAdapter.js' %}"></script>
 </head>
@@ -17,7 +17,7 @@
                 <div class="flex">
                     <!-- Logo -->
                     <div class="flex-shrink-0 flex items-center">
-                        <a href="{% url 'home' %}" class="flex items-center">
+                        <a href="{% url 'home' %}" class="flex items-center"{% if glidepath_version %} title="Glidepath {{ glidepath_version }}"{% endif %}>
                             <img class="h-10 w-auto" src="{% static 'glidepath_app/glidepath.png' %}" alt="Glidepath Logo">
                             <span class="ml-3 text-xl font-semibold text-gray-800">Glidepath</span>
                         </a>

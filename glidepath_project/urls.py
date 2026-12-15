@@ -1,4 +1,5 @@
 from django.urls import path
+from glidepath_app.health import healthz
 from glidepath_app.views import (
     home,
     rules_view,
@@ -50,6 +51,8 @@ from glidepath_app.views import (
 )
 
 urlpatterns = [
+    # Public, no data: uptime monitors and the image smoke test.
+    path('healthz', healthz, name='healthz'),
     path('login/', login_view, name='login'),
     path('logout/', logout_view, name='logout'),
     path('auth/idp/<uuid:provider_id>/oidc/login/', oauth_login, name='oauth_login'),

@@ -16,9 +16,9 @@ Glidepath allows users to:
 ## Architecture
 
 - **Backend**: Django 5.2 LTS with SQLite database
-- **Frontend**: HTML/Tailwind CSS with HTMX for dynamic interactions
+- **Frontend**: HTML with Tailwind CSS (compiled by `scripts/build_css.sh`) and vendored HTMX; no third-party assets load at runtime
 - **Authentication**: OAuth2/OIDC or local authentication
-- **Deployment**: Docker/Podman with docker-compose
+- **Deployment**: Docker/Podman. `docker-compose.yml` for development, `compose.prod.yml` (gunicorn, non-root) for production
 
 ## Quick Start
 
@@ -37,12 +37,18 @@ Glidepath allows users to:
 
 2. **Start the application**:
    ```bash
-   docker-compose up --build
+   docker-compose up --build --force-recreate
    ```
 
    The application will be available at `http://localhost:8000/`
 
-   Database migrations apply automatically on startup.
+   Keep `--force-recreate` whenever you rebuild. podman-compose recreates a
+   container only when the compose file changes, so without it a rebuilt image
+   doesn't replace the running container.
+
+   This is the development setup: it mounts your checkout into the container
+   and applies database migrations automatically on every start. For a
+   production deployment, see [Running in production](#running-in-production).
 
 3. **Create a user** (for internal authentication):
    ```bash
@@ -117,11 +123,11 @@ fill it in. Compose reads `.env` and passes the values to the container.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `GLIDEPATH_DEBUG` | `true` | Set `false` in production. Makes the secret key and allowed hosts required and marks cookies Secure. |
+| `GLIDEPATH_DEBUG` | `true` (`false` in `compose.prod.yml`) | Set `false` in production. Makes the secret key and allowed hosts required and marks cookies Secure. |
 | `GLIDEPATH_SECRET_KEY` | dev-only key | Django secret key. Required when `GLIDEPATH_DEBUG=false`. |
 | `GLIDEPATH_ALLOWED_HOSTS` | `localhost,127.0.0.1,[::1]` in development | Comma-separated host names or IPs the app answers to. Required when `GLIDEPATH_DEBUG=false`. |
 | `GLIDEPATH_CSRF_TRUSTED_ORIGINS` | empty | Comma-separated origins, such as `https://glidepath.example.com`. |
-| `GLIDEPATH_DB_PATH` | `db.sqlite3` in the source tree | SQLite file. In production, put it on a volume outside the source tree. |
+| `GLIDEPATH_DB_PATH` | `db.sqlite3` in the source tree | SQLite file. `compose.prod.yml` fixes it at `/data/db.sqlite3` on a named volume and ignores the `.env` value. |
 | `GLIDEPATH_HSTS_SECONDS` | `0` | HSTS max-age in seconds. Off by default because the HTTPS proxy usually sends HSTS. |
 | `GLIDEPATH_BIND` | `127.0.0.1` | Host address Compose publishes port 8000 on. |
 
@@ -156,6 +162,115 @@ the OIDC redirect URI, come from the request's `Host` header.
 To check a production configuration, run `python manage.py check --deploy`
 with the production environment set. Expect two warnings, both handled by the
 proxy: `security.W004` (HSTS) and `security.W008` (HTTPS redirect).
+
+### Running in production
+
+`compose.prod.yml` runs the production image: the `prod` stage of the
+`Dockerfile`. Compared with the development setup, it:
+
+- Runs gunicorn (2 worker processes with 4 threads each, sized for SQLite; see
+  `gunicorn.conf.py`) as the non-root user `glidepath` (UID 10001).
+- Carries the code and the collected, compressed static files in the image. It
+  mounts no source.
+- Keeps the database at `/data/db.sqlite3` on the named volume
+  `glidepath-prod_glidepath-data`.
+- Never runs migrations on start. You run them as a release step, after a
+  backup.
+- Reads the same `.env` file, and treats an unset `GLIDEPATH_DEBUG` as `false`.
+
+`compose.prod.yml` runs as its own compose project, `glidepath-prod`, so its
+commands never touch a container that `docker-compose.yml` started. Both
+publish port 8000, so you can't run both at once: starting one while the other
+runs fails with a port conflict.
+
+> **Warning:** podman-compose before 1.0.6 ignores the project name. With an
+> older version, `compose.prod.yml` takes over the development stack's `web`
+> container and replaces it with one on an empty database volume, and
+> `/healthz` still reports `ok` once you migrate. Run `podman compose version`
+> and upgrade podman-compose before you use `compose.prod.yml`.
+
+An existing deployment that runs `docker-compose.yml` keeps its database in the
+checkout (`db.sqlite3`), which `compose.prod.yml` doesn't see. Moving an
+existing deployment over needs its own steps, which aren't covered here.
+
+The examples use `podman compose`; `docker compose` works the same way. Always
+start with `up -d --force-recreate`: podman-compose recreates a container only
+when the compose file changes, so a plain `up -d` after a build keeps running
+the old image.
+
+#### First start
+
+1. Fill in `.env` as described in [Environment variables](#environment-variables).
+2. Build the image. `GLIDEPATH_BUILD_COMMIT` records the commit in the image,
+   so the app can show what it runs:
+
+   ```bash
+   GLIDEPATH_BUILD_COMMIT=$(git rev-parse --short HEAD) podman compose -f compose.prod.yml build
+   ```
+
+3. Create the database schema and your first administrator:
+
+   ```bash
+   podman compose -f compose.prod.yml run --rm web python manage.py migrate
+   podman compose -f compose.prod.yml run --rm web python manage.py manage_user \
+     --username admin --email admin@example.com --role admin
+   ```
+
+4. Start the app and check that it answers. Use a host name from
+   `GLIDEPATH_ALLOWED_HOSTS`; any other `Host` header gets HTTP 400:
+
+   ```bash
+   podman compose -f compose.prod.yml up -d --force-recreate
+   curl -H 'Host: glidepath.example.com' http://127.0.0.1:8000/healthz
+   ```
+
+   `/healthz` needs no login and returns `ok` with HTTP 200 when the app can
+   read its database. It returns HTTP 503 when it can't, including before the
+   first `migrate`. Point an uptime monitor at it through the proxy:
+   `https://glidepath.example.com/healthz`.
+
+#### Upgrade
+
+```bash
+git pull
+GLIDEPATH_BUILD_COMMIT=$(git rev-parse --short HEAD) podman compose -f compose.prod.yml build
+
+# Stop the app, then back up the database before migrating.
+podman compose -f compose.prod.yml stop web
+podman compose -f compose.prod.yml run --rm web python -c \
+  "import sqlite3, time; sqlite3.connect('file:/data/db.sqlite3?mode=ro', uri=True).backup(sqlite3.connect(time.strftime('/data/pre-upgrade-%Y%m%d-%H%M%S.sqlite3')))"
+podman compose -f compose.prod.yml run --rm web python manage.py migrate
+
+# --force-recreate starts the new image, not the old one.
+podman compose -f compose.prod.yml up -d --force-recreate
+curl -H 'Host: glidepath.example.com' http://127.0.0.1:8000/healthz
+```
+
+The backup opens the database read-only (`mode=ro`), so a wrong path fails
+with an error instead of backing up a new, empty database. The copy lands next
+to the database on the volume, so you can restore it if a migration goes
+wrong. It doesn't replace off-host backups, and the copies accumulate: one per
+upgrade. Delete old ones by hand for now.
+
+#### Database volume
+
+A new named volume takes the ownership of `/data` in the image, so the non-root
+`glidepath` user can write to it. That holds under Docker and under rootless
+Podman, and Podman applies the SELinux label to named volumes itself. You don't
+need `:Z` or `U` options.
+
+If you replace the named volume with a host directory, the container user
+needs write access to it. With Podman, mount it as
+`/srv/glidepath:/data:Z,U`: `Z` relabels it for SELinux and `U` changes its
+owner to the container user. With Docker, run `chown 10001:10001` on the
+directory.
+
+#### Tuning gunicorn
+
+Override any setting in `gunicorn.conf.py` without a rebuild through
+`GUNICORN_CMD_ARGS`, for example `GUNICORN_CMD_ARGS="--workers 1 --threads 8"`.
+Add it under `environment:` in `compose.prod.yml`. Keep the total number of
+concurrent requests small: SQLite allows only one writer at a time.
 
 ### Backing up the database
 
@@ -254,8 +369,10 @@ glidepath/
 │   └── management/         # Management commands
 ├── scripts/                # Administration scripts
 ├── db.sqlite3             # SQLite database (local development)
-├── docker-compose.yml     # Docker compose configuration
-├── Dockerfile             # Container definition
+├── docker-compose.yml     # Development compose file (source mounted, auto-migrate)
+├── compose.prod.yml       # Production compose file (prod image, named volume)
+├── Dockerfile             # Image stages: build, dev, prod
+├── gunicorn.conf.py       # gunicorn settings for the prod image
 └── manage.py              # Django management script
 ```
 
@@ -281,7 +398,7 @@ If you encounter database errors:
 ```bash
 # Reset database (loses all data)
 rm -f db.sqlite3 db.sqlite3-wal db.sqlite3-shm
-docker-compose up --build
+docker-compose up --build --force-recreate
 ```
 
 ## Support
