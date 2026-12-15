@@ -18,6 +18,7 @@ never usernames, email addresses, names, claims, or provider URLs (CLAUDE.md,
 
 import logging
 import re
+import time
 
 import requests
 from authlib.integrations.base_client.errors import OAuthError
@@ -34,6 +35,8 @@ logger = logging.getLogger(__name__)
 
 HTTP_TIMEOUT = 15
 LINK_SESSION_KEY = 'oidc_link'
+# A link flow must finish this many seconds after the user confirmed it.
+LINK_FLOW_SECONDS = 10 * 60
 
 
 class SignInError(Exception):
@@ -94,7 +97,9 @@ def start(request, provider, link_user=None):
     rv = client.create_authorization_url(uri)
     client.save_authorize_data(request, redirect_uri=uri, **rv)
     if link_user is not None:
-        request.session[LINK_SESSION_KEY] = {'state': rv['state'], 'user_id': str(link_user.pk)}
+        request.session[LINK_SESSION_KEY] = {
+            'state': rv['state'], 'user_id': str(link_user.pk), 'started': time.time(),
+        }
     else:
         request.session.pop(LINK_SESSION_KEY, None)
     return HttpResponseRedirect(rv['url'])
@@ -223,11 +228,16 @@ def link_user(user, provider, claims):
 
 
 def pending_link(request):
-    """The user id a link flow started for, if this callback finishes one."""
+    """The link flow this callback finishes, if any: ``(True, user_id)``,
+    or ``(True, None)`` when the flow is older than LINK_FLOW_SECONDS, or
+    ``(False, None)`` for a sign-in."""
     data = request.session.pop(LINK_SESSION_KEY, None)
     if not isinstance(data, dict) or data.get('state') != request.GET.get('state'):
-        return None
-    return data.get('user_id')
+        return False, None
+    started = data.get('started')
+    if not isinstance(started, (int, float)) or time.time() - started > LINK_FLOW_SECONDS:
+        return True, None
+    return True, data.get('user_id')
 
 
 def enabled_provider(provider_id):

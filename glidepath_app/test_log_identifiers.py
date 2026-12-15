@@ -354,10 +354,19 @@ class SignInLogTests(TestCase):
             local.set_password(self.password)
             local.save()
             self.client.post(reverse("login"), {"username": USERNAME, "password": self.password})
+            # Linking from Settings: a failed step-up, a link, an unlink.
+            self.client.post(reverse("oidc_link", args=[self.provider.id]),
+                             {"current_password": "wrong"})
+            flow.finish(self.provider, flow.start(self.provider, link=True, password=self.password),
+                        self.claims())
+            self.client.post(reverse("oidc_unlink"), {"current_password": self.password})
             self.client.post(reverse("logout"))
             for _ in range(6):
                 self.client.post(reverse("login"), {"username": USERNAME, "password": "wrong"})
         text = "\n".join(logged)
+        self.assertRegex(text, r"OIDC link: user \S+ linked provider")
+        self.assertIn("step-up failed", text)
+        self.assertIn("OIDC unlink: user", text)
         self.assertIn("OIDC: provisioned user", text)
         self.assertIn("OIDC sign-in: user", text)
         self.assertIn("ConnectionError", text)

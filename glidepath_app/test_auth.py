@@ -20,7 +20,10 @@ from joserfc import jwt
 from joserfc.jwk import KeySet, RSAKey
 from requests.adapters import HTTPAdapter
 
-from .auth import LOGIN_FAILED_MESSAGE, OIDC_FAILED_MESSAGE, client_ip
+from axes.models import AccessAttempt
+
+from .auth import LOGIN_FAILED_MESSAGE, OIDC_FAILED_MESSAGE, SIGNED_IN_AT_KEY, STEP_UP_SECONDS, client_ip
+from .oidc import LINK_FLOW_SECONDS, LINK_SESSION_KEY
 from .models import FundProvider, IdentityProvider, SessionSettings, User
 
 BASE_URL = "https://glidepath.example.com"
@@ -115,10 +118,11 @@ def local_user(username="member", email="member@example.com", role=User.ROLE_USE
 class OIDCClientMixin:
     """Drive the browser side of the code flow."""
 
-    def start(self, provider, client=None, link=False):
+    def start(self, provider, client=None, link=False, password=PASSWORD):
         client = client or self.client
         if link:
-            resp = client.post(reverse("oidc_link", args=[provider.id]))
+            resp = client.post(reverse("oidc_link", args=[provider.id]),
+                               {"current_password": password})
         else:
             resp = client.get(reverse("oauth_login", args=[provider.id]))
         self.assertEqual(resp.status_code, 302, resp.content[:500])
@@ -417,6 +421,171 @@ class OIDCLinkTests(OIDCClientMixin, TestCase):
         self.admin.refresh_from_db()
         self.assertIsNone(member.identity_provider)
         self.assertIsNone(self.admin.identity_provider)
+
+    # Step-up (re-authentication) before a link changes.
+
+    def post_link(self, provider, password=None, client=None):
+        data = {} if password is None else {"current_password": password}
+        return (client or self.client).post(reverse("oidc_link", args=[provider.id]), data)
+
+    def assertRefused(self, resp, client=None):
+        """Sent back to Settings with a message, and no flow started."""
+        client = client or self.client
+        self.assertRedirects(resp, reverse("settings"), fetch_redirect_response=False)
+        self.assertNotIn(LINK_SESSION_KEY, client.session)
+        self.assertFalse(any(k.startswith("_state_") for k in client.session.keys()))
+        self.assertContains(client.get(reverse("settings")), "Confirm it&#x27;s you first")
+
+    def assertStartsFlow(self, resp):
+        self.assertEqual(resp.status_code, 302)
+        self.assertTrue(resp["Location"].startswith(ISSUER), resp["Location"])
+
+    def test_link_without_step_up_is_refused(self):
+        self.client.force_login(self.admin)
+        with self.assertLogs("glidepath_app.views", "WARNING"):
+            self.assertRefused(self.post_link(self.provider))
+        with self.assertLogs("glidepath_app.views", "WARNING"):
+            self.assertRefused(self.post_link(self.provider, "not-the-password"))
+        self.admin.refresh_from_db()
+        self.assertIsNone(self.admin.identity_provider)
+
+    def test_link_with_step_up_starts_the_flow(self):
+        self.client.force_login(self.admin)
+        self.assertStartsFlow(self.post_link(self.provider, PASSWORD))
+        self.assertIn(LINK_SESSION_KEY, self.client.session)
+
+    def test_wrong_step_up_passwords_count_toward_the_lockout(self):
+        self.client.force_login(self.admin)
+        with self.assertLogs("glidepath_app.views", "WARNING"):
+            self.post_link(self.provider, "not-the-password")
+        self.assertEqual(AccessAttempt.objects.get().failures_since_start, 1)
+
+    def test_replacing_an_existing_link_requires_step_up(self):
+        other = make_provider(name="Other IdP")
+        self.admin.identity_provider = other
+        self.admin.external_provider_id = "sub-old"
+        self.admin.save()
+        self.client.force_login(self.admin)
+        with self.assertLogs("glidepath_app.views", "WARNING"):
+            self.assertRefused(self.post_link(self.provider))
+        self.admin.refresh_from_db()
+        self.assertEqual((self.admin.identity_provider, self.admin.external_provider_id),
+                         (other, "sub-old"))
+
+        resp = self.finish(self.provider, self.start(self.provider, link=True))
+        self.assertRedirects(resp, reverse("settings"), fetch_redirect_response=False)
+        self.admin.refresh_from_db()
+        self.assertEqual((self.admin.identity_provider, self.admin.external_provider_id),
+                         (self.provider, "sub-1"))
+
+    def test_another_users_step_up_cannot_link_this_account(self):
+        # The member proves their own password; the flow links only the member.
+        member = local_user()
+        member_client = Client()
+        member_client.force_login(member)
+        resp = self.finish(self.provider, self.start(self.provider, member_client, link=True),
+                           client=member_client)
+        self.assertRedirects(resp, reverse("settings"), fetch_redirect_response=False)
+        member.refresh_from_db()
+        self.admin.refresh_from_db()
+        self.assertEqual(member.identity_provider, self.provider)
+        self.assertIsNone(self.admin.identity_provider)
+
+    def test_someone_elses_password_is_not_a_step_up(self):
+        local_user()  # the member's password is PASSWORD; the admin's is not
+        self.admin.set_password("Admin-only-pw-4471")
+        self.admin.save()
+        self.client.force_login(self.admin)
+        with self.assertLogs("glidepath_app.views", "WARNING"):
+            self.assertRefused(self.post_link(self.provider, PASSWORD))
+
+    def oidc_only_user(self):
+        user = User.objects.create_user("idp-only", "idp-only@example.com", None,
+                                        identity_provider=self.provider,
+                                        external_provider_id="sub-1")
+        self.assertFalse(user.has_usable_password())
+        return user
+
+    def test_oidc_only_user_needs_a_recent_sign_in(self):
+        user = self.oidc_only_user()
+        self.sign_in(self.provider)
+        self.assertEqual(self.signed_in_user_id(), str(user.pk))
+        self.assertStartsFlow(self.post_link(self.provider))
+
+        session = self.client.session
+        for key in [k for k in session.keys() if k.startswith("_state_") or k == LINK_SESSION_KEY]:
+            del session[key]  # the flow just started; check the next one only
+        session[SIGNED_IN_AT_KEY] = time.time() - STEP_UP_SECONDS - 5
+        session.save()
+        with self.assertLogs("glidepath_app.views", "WARNING"):
+            self.assertRefused(self.post_link(self.provider))
+
+    def test_oidc_only_session_without_a_sign_in_time_is_refused(self):
+        self.client.force_login(self.oidc_only_user())
+        with self.assertLogs("glidepath_app.views", "WARNING"):
+            self.assertRefused(self.post_link(self.provider))
+
+    def test_password_sign_in_does_not_replace_the_password_step_up(self):
+        self.client.post(reverse("login"), {"username": "boss", "password": PASSWORD})
+        self.assertIn(SIGNED_IN_AT_KEY, self.client.session)
+        with self.assertLogs("glidepath_app.views", "WARNING"):
+            self.assertRefused(self.post_link(self.provider))
+
+    def test_an_expired_link_flow_links_nothing_and_signs_nobody_in(self):
+        self.client.force_login(self.admin)
+        start = self.start(self.provider, link=True)
+        session = self.client.session
+        session[LINK_SESSION_KEY]["started"] -= LINK_FLOW_SECONDS + 5
+        session.save()
+        with self.assertLogs("glidepath_app.views", "WARNING"):
+            resp = self.finish(self.provider, start)
+        self.assertRedirects(resp, reverse("settings"), fetch_redirect_response=False)
+        self.assertEqual(self.signed_in_user_id(), str(self.admin.pk))
+        self.admin.refresh_from_db()
+        self.assertIsNone(self.admin.identity_provider)
+        self.assertContains(self.client.get(reverse("settings")), "Linking took too long")
+
+    def test_settings_shows_the_link_with_an_unlink_action(self):
+        self.admin.identity_provider = self.provider
+        self.admin.external_provider_id = "sub-1"
+        self.admin.save()
+        self.client.force_login(self.admin)
+        page = self.client.get(reverse("settings"))
+        self.assertContains(page, "Linked provider: <strong>Example IdP</strong>")
+        self.assertContains(page, f'formaction="{reverse("oidc_unlink")}"')
+        self.assertContains(page, 'name="current_password"')
+
+    def test_unlink_requires_step_up(self):
+        self.admin.identity_provider = self.provider
+        self.admin.external_provider_id = "sub-1"
+        self.admin.save()
+        self.client.force_login(self.admin)
+        with self.assertLogs("glidepath_app.views", "WARNING"):
+            resp = self.client.post(reverse("oidc_unlink"), {"current_password": "wrong"})
+        self.assertRedirects(resp, reverse("settings"), fetch_redirect_response=False)
+        self.admin.refresh_from_db()
+        self.assertEqual(self.admin.identity_provider, self.provider)
+
+        with self.assertLogs("glidepath_app.views", "INFO"):
+            self.client.post(reverse("oidc_unlink"), {"current_password": PASSWORD})
+        self.admin.refresh_from_db()
+        self.assertIsNone(self.admin.identity_provider)
+        self.assertEqual(self.admin.external_provider_id, "")
+        self.assertContains(self.client.get(reverse("settings")), "Removed.")
+
+    def test_oidc_only_user_cannot_unlink_their_only_sign_in(self):
+        user = self.oidc_only_user()
+        self.sign_in(self.provider)
+        self.assertNotContains(self.client.get(reverse("settings")),
+                               f'formaction="{reverse("oidc_unlink")}"')
+        self.client.post(reverse("oidc_unlink"))
+        user.refresh_from_db()
+        self.assertEqual(user.identity_provider, self.provider)
+
+    def test_unlink_needs_post_and_sign_in(self):
+        self.assertEqual(self.client.post(reverse("oidc_unlink")).status_code, 302)
+        self.client.force_login(self.admin)
+        self.assertEqual(self.client.get(reverse("oidc_unlink")).status_code, 405)
 
     def test_admin_can_unlink_in_the_user_form(self):
         member = local_user(identity_provider=self.provider, external_provider_id="sub-1")

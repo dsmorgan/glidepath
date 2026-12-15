@@ -32,7 +32,9 @@ from .account_services import import_fidelity_csv, import_etrade_csv, parse_nysa
 from .scraper_service import refresh_virtual_fund_prices
 from .decorators import admin_required
 from . import oidc
-from .auth import LOGIN_FAILED_MESSAGE, OIDC_FAILED_MESSAGE, login_page, site_url
+from .auth import (
+    LOGIN_FAILED_MESSAGE, OIDC_FAILED_MESSAGE, login_page, mark_signed_in, site_url, step_up_ok,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -281,6 +283,7 @@ def settings_view(request):
         "password_form": password_form,
         "link_message": link_message,
         "link_providers": IdentityProvider.objects.filter(disabled=False).exclude(issuer='').order_by('name'),
+        "has_password": request.user.has_usable_password(),
         "users": users,
         "identity_providers": identity_providers,
         "funds_upload_success": funds_upload_success,
@@ -1634,6 +1637,7 @@ def _safe_next(request, value):
 def _start_session(request, user, *, remember):
     """Sign ``user`` in (new session key) and set the session lifetime."""
     login(request, user, backend='django.contrib.auth.backends.ModelBackend')
+    mark_signed_in(request)
     if remember:
         request.session.set_expiry(SessionSettings.get_settings().session_timeout_minutes * 60)
     else:
@@ -1690,20 +1694,66 @@ def oauth_login(request, provider_id):
     return login_page(request, OIDC_FAILED_MESSAGE)
 
 
+STEP_UP_FAILED_MESSAGE = (
+    "Confirm it's you first: enter your current password, or sign in again if you "
+    "don't have one."
+)
+
+
 @require_POST
+@sensitive_post_parameters('current_password')
 def oidc_link(request, provider_id):
-    """Start linking a provider login to the signed-in user (Settings)."""
+    """Start linking a provider login to the signed-in user (Settings).
+
+    Needs step-up (auth.step_up_ok): a hijacked or unattended session must not
+    be able to attach someone else's provider login, or replace the link.
+    """
     provider = oidc.enabled_provider(provider_id)
-    if provider is not None:
-        try:
-            return oidc.start(request, provider, link_user=request.user)
-        except oidc.SignInError as exc:
-            logger.warning('OIDC link: user %s, provider %s: %s', request.user.pk, provider.pk, exc.reason)
-        except ImproperlyConfigured as exc:
-            logger.error('OIDC link: provider %s: %s', provider.pk, exc)
-        except Exception as exc:  # discovery fetch failed
-            logger.warning('OIDC link: provider %s: discovery failed (%s)', provider.pk, type(exc).__name__)
+    if provider is None:
+        request.session['oidc_link_message'] = 'Linking failed. Try again or ask an administrator.'
+        return redirect('settings')
+    if not step_up_ok(request, request.POST.get('current_password', '')):
+        logger.warning('OIDC link: user %s, provider %s: step-up failed', request.user.pk, provider.pk)
+        request.session['oidc_link_message'] = STEP_UP_FAILED_MESSAGE
+        return redirect('settings')
+    try:
+        return oidc.start(request, provider, link_user=request.user)
+    except oidc.SignInError as exc:
+        logger.warning('OIDC link: user %s, provider %s: %s', request.user.pk, provider.pk, exc.reason)
+    except ImproperlyConfigured as exc:
+        logger.error('OIDC link: provider %s: %s', provider.pk, exc)
+    except Exception as exc:  # discovery fetch failed
+        logger.warning('OIDC link: provider %s: discovery failed (%s)', provider.pk, type(exc).__name__)
     request.session['oidc_link_message'] = 'Linking failed. Try again or ask an administrator.'
+    return redirect('settings')
+
+
+@require_POST
+@sensitive_post_parameters('current_password')
+def oidc_unlink(request):
+    """Remove the signed-in user's provider link (Settings), with step-up.
+
+    Refused for users without a local password: they would lock themselves
+    out. An admin can remove that link in the user form.
+    """
+    user = request.user
+    if user.identity_provider_id is None:
+        return redirect('settings')
+    if not user.has_usable_password():
+        request.session['oidc_link_message'] = (
+            "You sign in only with this provider, so you can't remove it. "
+            "Ask an administrator to set a password first.")
+        return redirect('settings')
+    if not step_up_ok(request, request.POST.get('current_password', '')):
+        logger.warning('OIDC unlink: user %s: step-up failed', user.pk)
+        request.session['oidc_link_message'] = STEP_UP_FAILED_MESSAGE
+        return redirect('settings')
+    provider_id = user.identity_provider_id
+    user.identity_provider = None
+    user.external_provider_id = ''
+    user.save(update_fields=['identity_provider', 'external_provider_id', 'updated_at'])
+    logger.info('OIDC unlink: user %s removed provider %s', user.pk, provider_id)
+    request.session['oidc_link_message'] = 'Removed. You no longer sign in with that provider.'
     return redirect('settings')
 
 
@@ -1711,13 +1761,17 @@ def oidc_link(request, provider_id):
 def oauth_callback(request, provider_id):
     """Finish an OIDC sign-in or link: Authlib verifies the ID token, then the
     rules in oidc.py decide which account it belongs to."""
-    link_user_id = oidc.pending_link(request)
+    is_link, link_user_id = oidc.pending_link(request)
     provider = oidc.enabled_provider(provider_id)
     if provider is None:
         logger.warning('OIDC callback: provider %s not found or disabled', provider_id)
         return login_page(request, OIDC_FAILED_MESSAGE)
 
-    if link_user_id is not None:
+    if is_link:
+        if link_user_id is None:
+            logger.warning('OIDC link: provider %s: the link flow expired', provider.pk)
+            request.session['oidc_link_message'] = 'Linking took too long. Try again.'
+            return redirect('settings')
         if not request.user.is_authenticated or str(request.user.pk) != link_user_id:
             logger.warning('OIDC link: provider %s: the signed-in user changed mid-flow', provider.pk)
             return redirect('login')
@@ -1729,7 +1783,9 @@ def oauth_callback(request, provider_id):
             request.session['oidc_link_message'] = 'Linking failed. Try again or ask an administrator.'
             return redirect('settings')
         logger.info('OIDC link: user %s linked provider %s', request.user.pk, provider.pk)
-        request.session['oidc_link_message'] = f'Linked. You can now sign in with {provider.name}.'
+        request.session['oidc_link_message'] = (
+            f'Linked {provider.name} to your account. If you didn\'t do this, remove the link '
+            'below and change your password.')
         return redirect('settings')
 
     try:

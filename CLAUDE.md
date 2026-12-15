@@ -582,7 +582,7 @@ Multi-account-type / 529 coverage (same file):
 - **ChartPayloadXssTests** — every chart payload (portfolios, rules, assumptions, modeling, 529 dashboard) renders via `|json_script`; a `</script>` account number cannot break out
 - **InlineHandlerXssTests** — user data reaches inline `on*=` handlers only through `data-*` attributes (portfolio create/edit account numbers, fund tickers, benchmark names), and the funds sort/order query params are whitelisted
 - **HealthzTests** (`test_health.py`) — `/healthz` is public, returns only `ok`, works with DEBUG off, still enforces ALLOWED_HOSTS, and returns 503 without detail when the database is unreadable or unmigrated
-- **test_auth.py** (ADR-0008) — `OIDCSignInTests`/`OIDCLinkTests` run Authlib against a fake provider at the HTTP adapter (forged signature, wrong `iss`/`aud`/`nonce`, expired, missing ID token, state mismatch, no email linking for users or admins, verified-email provisioning, linking from Settings); `SessionHardeningTests` (session-key cycling, disabled/deleted users signed out, demoted admins get 403, one user query, act-as and `select_user`); `LoginFailureTests` (one message, axes lockouts per username + IP, proxy count); `PasswordChangeTests` (current password, other sessions end)
+- **test_auth.py** (ADR-0008) — `OIDCSignInTests`/`OIDCLinkTests` run Authlib against a fake provider at the HTTP adapter (forged signature, wrong `iss`/`aud`/`nonce`, expired, missing ID token, state mismatch, no email linking for users or admins, verified-email provisioning, linking and unlinking from Settings with step-up, expired link flows); `SessionHardeningTests` (session-key cycling, disabled/deleted users signed out, demoted admins get 403, one user query, act-as and `select_user`); `LoginFailureTests` (one message, axes lockouts per username + IP, proxy count); `PasswordChangeTests` (current password, other sessions end)
 - **Account as-of tests** (`test_account_as_of.py`) — file-date parsing (Fidelity, E-Trade, numeric, zones, unrecognized and future dates), storage under USE_TZ on/off, importers stamp `as_of`, ordering by file date (older export uploaded later, same-date ties, account missing from a newer export), stale flags, Account sync and the 0037 backfill, as-of display on Accounts/upload detail/portfolio/CSV/529 dashboard, year-end capture by file date
 - **VersionInfoTests** — `GLIDEPATH_BUILD_COMMIT` wins, `.git` HEAD parsing (loose ref, packed-refs, detached, gitdir pointer) without running git, nav title + Settings line for signed-in users only, none on the login page
 
@@ -678,10 +678,18 @@ Glidepath uses `django.contrib.auth` with `glidepath_app.User` as
   included. Otherwise auto-provision a regular user only if the provider
   allows it and `email_verified` is true. Matched users get the name synced,
   and the email only when verified and unused.
-- Linking: Settings → **Link** (`oidc_link`, POST, signed in) runs the same
-  flow with `session['oidc_link']`; the callback links the verified `sub` to
-  the signed-in user if it isn't linked to another account. Admins can remove
-  a link in the user form; they can't set one.
+- Linking: Settings → **Link** (`oidc_link`, POST, signed in) needs step-up
+  (`auth.step_up_ok`): the current password through `authenticate()` (axes
+  counts failures), or for users without one a sign-in to this session within
+  `auth.STEP_UP_SECONDS` (10 minutes, `session['signed_in_at']`, set by
+  `_start_session`). Then it runs the same flow with `session['oidc_link']`
+  (user id + start time); the callback links the verified `sub` to the
+  signed-in user if it isn't linked to another account. A link flow older
+  than `oidc.LINK_FLOW_SECONDS` links nothing and never falls through to
+  sign-in. **Unlink** (`oidc_unlink`) needs the same step-up and is refused
+  for users without a usable password. Settings shows the linked provider and
+  a message after each change. Admins can remove a link in the user form;
+  they can't set one.
 - Failures render the login page with `auth.OIDC_FAILED_MESSAGE` and log a
   fixed reason with user and provider ids (`oidc.SignInError`).
 
@@ -713,7 +721,7 @@ Glidepath uses `django.contrib.auth` with `glidepath_app.User` as
    - May conflict with some OAuth provider setups
 
 5. **Account Linking**: One IdP per user
-   - Linking another provider from Settings replaces the link
+   - Linking another provider from Settings replaces the link (step-up required)
 
 ### Operational Considerations
 1. **Session Storage**: Uses database-backed sessions (required for multi-container setups)
@@ -808,7 +816,8 @@ The `external_provider_id` field ensures:
 ### Why no email linking?
 An email claim proves nothing about who controls a Glidepath account, so OIDC
 never links by email (ADR-0008). Linking happens from Settings while signed in,
-which proves control of both.
+which proves control of both; step-up (current password or a sign-in within 10
+minutes) keeps an unattended or stolen session from attaching another login.
 
 ### Session Storage
 Database-backed sessions enable:

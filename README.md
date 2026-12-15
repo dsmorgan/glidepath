@@ -107,7 +107,7 @@ docker-compose run --rm web python manage.py test
 - **Django's auth framework** ([ADR-0008](docs/adr/0008-django-auth-authlib-oidc.md)): sessions, password hashing, and per-request account checks
 - **OpenID Connect sign-in** through Authlib with identity providers such as Authentik, Okta, or Azure AD
   - Verified ID tokens (signature, issuer, audience, nonce, expiry) and PKCE
-  - Users link a provider from Settings; nothing links by email
+  - Users link a provider from Settings after confirming it's them; nothing links by email
   - Optional automatic provisioning for verified email addresses
   - Several providers at once
 - **Local Authentication**: Internal user accounts with secure password hashing
@@ -749,10 +749,14 @@ and checks the ID token's signature, issuer, audience, nonce, and expiry.
 How sign-in finds the account:
 
 - Glidepath matches a user on the provider plus the ID token's `sub` claim.
-- To use a provider with an existing account, sign in with your password and
-  choose **Link** on the Settings page. Glidepath never links an account by
-  email, admins included. Keep at least one admin with a local password in
-  case the provider is down.
+- To use a provider with an existing account, sign in with your password,
+  then on the Settings page enter your current password and choose **Link**.
+  Users without a local password must have signed in within the last 10
+  minutes. Glidepath never links an account by email, admins included. Keep
+  at least one admin with a local password in case the provider is down.
+- Settings shows the linked provider. Linking another provider replaces the
+  link, and **Unlink** removes it; both ask for your current password. Users
+  who sign in only through the provider can't unlink it.
 - With **Auto Provision Users** on, a person with no account gets a regular
   user, if the provider says the email is verified and no account uses it.
 - Admins can remove a link on the user's edit page.

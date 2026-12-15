@@ -1,6 +1,7 @@
 """Sign-in helpers shared by the views and django-axes (ADR-0008)."""
 
 import logging
+import time
 
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
@@ -68,3 +69,34 @@ def site_url(request, path):
     if settings.DEBUG:
         return request.build_absolute_uri(path)
     raise ImproperlyConfigured('GLIDEPATH_BASE_URL must be set when GLIDEPATH_DEBUG is false.')
+
+
+# Linking or unlinking an identity provider needs fresh proof that the person
+# at the keyboard owns the account: the current password, or for users without
+# one, a sign-in in this session within this many seconds.
+STEP_UP_SECONDS = 10 * 60
+SIGNED_IN_AT_KEY = 'signed_in_at'
+
+
+def mark_signed_in(request):
+    """Record when this session signed in (for step_up_ok)."""
+    request.session[SIGNED_IN_AT_KEY] = time.time()
+
+
+def step_up_ok(request, password):
+    """True if the signed-in user just proved control of the account.
+
+    Users with a local password must enter it; the check goes through
+    authenticate(), so django-axes counts failures and lockouts apply. Users
+    without one must have signed in to this session in the last
+    STEP_UP_SECONDS.
+    """
+    from django.contrib.auth import authenticate
+    user = request.user
+    if user.has_usable_password():
+        if not password:
+            return False
+        checked = authenticate(request, username=user.get_username(), password=password)
+        return checked is not None and checked.pk == user.pk
+    signed_in_at = request.session.get(SIGNED_IN_AT_KEY)
+    return isinstance(signed_in_at, (int, float)) and time.time() - signed_in_at <= STEP_UP_SECONDS
