@@ -3,7 +3,10 @@ __pycache__
 *.pyo
 *.pyd
 venv
-.env
+.venv
+# Secrets and local environment files (.env, .env.local, .envrc, ...)
+.env*
+.envrc
 /build
 /dist
 *.egg-info
@@ -17,3 +20,4 @@ glidepath-backups
 sample_input
 docs
 staticfiles
+.tools

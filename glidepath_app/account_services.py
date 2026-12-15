@@ -2,9 +2,10 @@
 
 import csv
 import logging
+from datetime import date
 import re
 from io import StringIO
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, ROUND_FLOOR
 from django.db import transaction
 from django.db.models import Sum, DecimalField
 from django.db.models.functions import Coalesce
@@ -29,6 +30,11 @@ def normalize_symbol(symbol: str) -> str:
     # Remove ** and other special characters, keep only letters, numbers, and hyphens
     normalized = re.sub(r'[^A-Za-z0-9-]', '', symbol)
     return normalized.strip()
+
+
+def is_pending_activity_symbol(symbol: str) -> bool:
+    """True for Fidelity's "Pending activity" pseudo-position (not a holding)."""
+    return re.sub(r'[^a-z]', '', (symbol or '').lower()) == 'pendingactivity'
 
 
 def extract_file_datetime(file_content: str) -> str:
@@ -384,6 +390,10 @@ def _parse_money(value: str):
         return None
 
 
+# A units-only import is valued at the fund's stored price; warn when that price
+# is older than this many days (or has no recorded date).
+NYSAVES_STALE_PRICE_DAYS = 7
+
 NYSAVES_CSV_COLUMNS = [
     "Account Number", "Account Name", "Portfolio Name",
     "Units", "Unit Price", "Current Value",
@@ -456,7 +466,9 @@ def ingest_nysaves_rows(rows, user: User, filename: str,
     matched_positions = []
     unmatched = []
     errors = []
+    warnings = []
     total_rows = 0
+    today = date.today()
 
     for row in rows:
         portfolio_name = (row.get('Portfolio Name') or '').strip()
@@ -482,6 +494,23 @@ def ingest_nysaves_rows(rows, user: User, filename: str,
         unit_price = _parse_money(row.get('Unit Price'))
         if unit_price is None:
             unit_price = fund.unit_price  # fall back to latest scraped price (may be None)
+            if unit_price is not None and _parse_money(row.get('Current Value')) is None:
+                age = (today - fund.price_as_of).days if fund.price_as_of else None
+                if age is None:
+                    problem = "its price has no recorded date"
+                elif age < 0:
+                    problem = f"its price is dated in the future ({fund.price_as_of.isoformat()})"
+                elif age > NYSAVES_STALE_PRICE_DAYS:
+                    problem = (f"its price is from {fund.price_as_of.isoformat()} "
+                               f"({age} days old, limit {NYSAVES_STALE_PRICE_DAYS})")
+                else:
+                    problem = None
+                if problem:
+                    warnings.append(
+                        f"{fund.name} (acct {account_number}) was valued at the stored "
+                        f"unit price {unit_price}, but {problem}. Refresh prices or "
+                        "supply Unit Price/Current Value, then re-upload."
+                    )
 
         current_value = _parse_money(row.get('Current Value'))
         if current_value is None:
@@ -547,6 +576,7 @@ def ingest_nysaves_rows(rows, user: User, filename: str,
         'matched': len(matched_positions),
         'unmatched': unmatched,
         'errors': errors,
+        'warnings': warnings,
         'total_rows': total_rows,
     }
 
@@ -559,16 +589,65 @@ def explode_virtual_fund(virtual_fund, value: Decimal, quantity: Decimal) -> lis
     percentage, so portions sum back to the whole holding and each portion's
     value/quantity preserves the fund's unit price.
     """
+    comps = list(virtual_fund.composition.select_related('asset_category__asset_class').all())
+    # Normalize to the composition's actual total, so a composition that does not
+    # sum to 100% neither leaks nor invents value (the portions still add up to
+    # the whole holding). Callers surface a warning via composition_warning().
+    total_pct = sum((c.percentage for c in comps), Decimal('0'))
+    if total_pct <= 0:
+        # Empty or all-zero composition: nothing to look through. Callers fall
+        # back to "Unknown" so the value is not silently lost.
+        return []
+    scale = Decimal('100') / total_pct
     contributions = []
-    for comp in virtual_fund.composition.select_related('asset_category__asset_class').all():
-        fraction = comp.percentage / Decimal('100')
+    for comp in comps:
+        effective_pct = comp.percentage * scale
+        fraction = effective_pct / Decimal('100')
         contributions.append((
             comp.asset_category,
-            comp.percentage,
+            effective_pct,
             value * fraction,
             quantity * fraction,
         ))
     return contributions
+
+
+def _split_to_cents(total: Decimal, portions: list) -> list:
+    """Split `total` into whole-cent parts proportional to `portions`.
+
+    The portions are first scaled so they sum to `total`, then rounded with the
+    largest-remainder method, so the result always sums exactly to `total`
+    rounded to cents, whatever the raw portions add up to.
+    """
+    cent = Decimal('0.01')
+    target = int((total / cent).to_integral_value(rounding=ROUND_HALF_UP))
+    portion_sum = sum(portions, Decimal('0'))
+    if portion_sum == 0:
+        scaled = [Decimal(target) if i == 0 else Decimal(0) for i in range(len(portions))]
+    else:
+        scaled = [p / portion_sum * target for p in portions]
+    floors = [int(x.to_integral_value(rounding=ROUND_FLOOR)) for x in scaled]
+    leftover = target - sum(floors)
+    order = sorted(range(len(portions)), key=lambda i: scaled[i] - floors[i], reverse=True)
+    for i in order[:max(leftover, 0)]:
+        floors[i] += 1
+    return [Decimal(f) * cent for f in floors]
+
+
+def composition_warning(virtual_fund):
+    """A warning string if the fund's composition does not sum to 100%, else None."""
+    total = virtual_fund.composition_total()
+    if total == Decimal('100'):
+        return None
+    if total <= 0:
+        return (
+            f"{virtual_fund.name}: composition is empty or sums to 0%, so its holdings "
+            "are shown as Unknown. Fix it in the fund admin."
+        )
+    return (
+        f"{virtual_fund.name}: composition percentages sum to {total}%, not 100%. "
+        "Holdings were scaled to the composition's total; fix it in the fund admin."
+    )
 
 
 def resolve_position_asset_categories(position) -> list:
@@ -619,6 +698,12 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
             'ticker_breakdown': {},
             'category_details': [],
             'total_value': Decimal('0.00'),
+            'pending_activity': [],
+            'pending_total': 0.0,
+            'unmapped_negative': [],
+            'unmapped_negative_total': 0.0,
+            'invested_total': 0.0,
+            'warnings': [],
         }
 
     # Get account numbers and symbols from portfolio
@@ -638,6 +723,9 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
     # Aggregate positions by (account_number, symbol) to track per-account holdings
     # Key: (account_number, symbol) -> Dict with value and quantity
     symbol_account_data = {}  # (account_number, symbol) -> {'value': Decimal, 'quantity': Decimal}
+    # Fidelity "Pending activity" rows are not holdings: keep them out of the
+    # allocation and rebalance math, but report them so the UI can show them.
+    pending_activity = []
     for account_number, symbol in account_symbols:
         upload = latest_uploads.get(account_number)
         if not upload:
@@ -664,6 +752,14 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
             except (InvalidOperation, AttributeError):
                 quantity = Decimal('0')
 
+            if is_pending_activity_symbol(symbol):
+                pending_activity.append({
+                    'account_number': account_number,
+                    'ticker': symbol,
+                    'value': float(current_value),
+                })
+                continue
+
             # Store per-account data
             key = (account_number, symbol)
             entry = symbol_account_data.setdefault(
@@ -674,14 +770,23 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
             if position.virtual_fund_id:
                 entry['virtual_fund'] = position.virtual_fund
 
+    warnings = []
+    warned_funds = set()
+
     # Build breakdowns by looking up fund information
     class_breakdown = {}  # class_name -> total value
     category_breakdown = {}  # class_name:category_name -> total value
     ticker_breakdown = {}  # ticker -> total value
     category_details = {}  # class_name:category_name -> {'total': value, 'symbols': [...]}
+    # Negative positions with no asset category (margin debit, cash owed): like
+    # pending activity they count in the account total but not in the
+    # allocation base, so they never skew the shares or turn into a "buy".
+    unmapped_negative = []
 
     for (account_number, symbol), account_data in symbol_account_data.items():
-        value = account_data['value']
+        # Round each holding to whole cents once, so the parts shown and the
+        # total are built from the same figure.
+        value = account_data['value'].quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
         quantity = account_data['quantity']
 
         # Update total value tracking for ticker
@@ -692,9 +797,18 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
         # Virtual-fund (e.g. 529) positions look through to multiple categories.
         virtual_fund = account_data.get('virtual_fund')
         if virtual_fund is not None:
+            if virtual_fund.pk not in warned_funds:
+                warned_funds.add(virtual_fund.pk)
+                comp_warning = composition_warning(virtual_fund)
+                if comp_warning:
+                    warnings.append(comp_warning)
             contributions = explode_virtual_fund(virtual_fund, value, quantity)
             if contributions:
-                for category, _comp_pct, portion_value, portion_qty in contributions:
+                # Whole-cent portions that sum exactly to the holding's value, so
+                # category subtotals add up to the total (no cent leaks).
+                cent_values = _split_to_cents(value, [c[2] for c in contributions])
+                for (category, _comp_pct, _raw_value, portion_qty), portion_value in zip(
+                        contributions, cent_values):
                     asset_class = category.asset_class
                     category_key = f"{asset_class.name}:{category.name}"
                     class_breakdown[asset_class.name] = (
@@ -727,6 +841,16 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
 
         # Look up fund to get class and category
         fund = Fund.objects.filter(ticker=symbol).first()
+
+        if value < 0 and not (fund and fund.category):
+            ticker_breakdown[symbol] -= value  # not part of the invested total
+            unmapped_negative.append({
+                'account_number': account_number,
+                'ticker': symbol,
+                'value': float(value),
+                'category': 'Other' if fund else 'Unknown',
+            })
+            continue
 
         if fund and fund.category:
             # Fund exists with a category assigned
@@ -818,7 +942,14 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
             category_breakdown['Unknown'] += value
 
     # Calculate total value
-    total_value = sum(ticker_breakdown.values()) if ticker_breakdown else Decimal('0')
+    # `invested_total` (no pending activity, no unmapped negative positions) is
+    # the base for allocation percentages and rebalancing; `total_value` also
+    # includes both so it matches the brokerage's account total.
+    invested_total = sum(ticker_breakdown.values()) if ticker_breakdown else Decimal('0')
+    pending_total = sum((Decimal(str(p['value'])) for p in pending_activity), Decimal('0'))
+    unmapped_negative_total = sum(
+        (Decimal(str(p['value'])) for p in unmapped_negative), Decimal('0'))
+    total_value = invested_total + pending_total + unmapped_negative_total
 
     # Calculate target allocations from glidepath rule if available
     # Do this BEFORE formatting so we can add missing categories
@@ -882,7 +1013,7 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
         subtotal_float = float(details['total'])
 
         # Calculate current percentage (always, even without glidepath rule)
-        current_pct = (subtotal_float / float(total_value) * 100) if total_value > 0 else 0
+        current_pct = (subtotal_float / float(invested_total) * 100) if invested_total > 0 else 0
 
         formatted_category_details.append({
             'category': details.get('category_name', category_key),  # Use category_name for display
@@ -908,7 +1039,7 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
     # Add target and difference information to category details if we have a matching rule
     if matching_rule:
         # Convert total_value to float for calculations to avoid Decimal/float type issues
-        total_value_float = float(total_value)
+        total_value_float = float(invested_total)
 
         for category_item in formatted_category_details:
             category_name = category_item['category']
@@ -959,7 +1090,11 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
         'target_class_breakdown': target_class_breakdown,
         'target_category_breakdown': target_category_breakdown,
         'category_details': formatted_category_details,
+        'warnings': warnings,
         'total_value': float(total_value),
+        'invested_total': float(invested_total),
+        'pending_total': float(pending_total),
+        'unmapped_negative_total': float(unmapped_negative_total),
         'current_year': current_year,
         'year_born': portfolio.year_born,
         'retirement_age': portfolio.retirement_age,
@@ -972,6 +1107,8 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
         'enrollment_age': portfolio.enrollment_age,
         'enrollment_status': enrollment_status,
         'rebalance_data': rebalance_data,
+        'pending_activity': pending_activity,
+        'unmapped_negative': unmapped_negative,
     }
 
 
@@ -1073,6 +1210,46 @@ def _from_cents(cents: int) -> float:
     return float(Decimal(cents) / 100)
 
 
+def _plan_sell(category_details: list, category_name: str, asset_class_name: str,
+               amount_cents: int):
+    """Allocate a sell of up to `amount_cents` across accounts, largest balance first.
+
+    Only accounts with a positive balance in the category are sold from, and no
+    account is asked for more than it holds. Returns
+    (allocations, funds, sold_cents): `sold_cents` is the sum of the allocations
+    shown, which can be less than `amount_cents` when holdings run out.
+    """
+    account_holdings = {}  # account_number -> value in cents
+    funds = []
+    for cat_detail in category_details:
+        if cat_detail['category'] == category_name and cat_detail['asset_class'] == asset_class_name:
+            symbols = cat_detail.get('symbols', [])
+            for symbol_item in symbols:
+                acct = symbol_item.get('account_number')
+                account_holdings[acct] = (
+                    account_holdings.get(acct, 0) + _to_cents(symbol_item.get('value', 0)))
+            # Worst fund (highest preference number) first
+            funds = sorted(
+                symbols,
+                key=lambda x: x.get('preference') if x.get('preference') is not None else 256,
+                reverse=True)
+            break
+
+    allocations = []
+    remaining = amount_cents
+    for account_number, balance in sorted(account_holdings.items(), key=lambda x: x[1], reverse=True):
+        if remaining <= 0 or balance <= 0:
+            break
+        sell_from_account = min(remaining, balance)
+        allocations.append({'account_number': account_number, 'amount': sell_from_account})
+        remaining -= sell_from_account
+    if remaining > 0:
+        logger.warning(
+            "Rebalance sell of %s:%s capped by holdings: requested %d cents, sold %d",
+            asset_class_name, category_name, amount_cents, amount_cents - remaining)
+    return allocations, funds, amount_cents - remaining
+
+
 def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) -> dict:
     """
     Calculate rebalance recommendations based on tolerance threshold with account-aware allocation.
@@ -1107,7 +1284,9 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
             'message': 'No glidepath rule assigned or retirement age not set'
         }
 
-    total_value = analysis_data['total_value']
+    # Pending activity and unmapped negative positions are excluded from
+    # rebalance math (see get_portfolio_analysis).
+    total_value = analysis_data.get('invested_total', analysis_data['total_value'])
     if total_value <= 0:
         return {
             'recommendations': [],
@@ -1120,6 +1299,14 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
     # Build list of all categories with their metrics
     all_categories = []
     any_category_exceeded = False
+
+    notes = []
+    for label, key in (('pending activity', 'pending_total'),
+                       ('unmapped negative balance', 'unmapped_negative_total')):
+        amount = analysis_data.get(key, 0)
+        if amount:
+            sign = '-' if amount < 0 else ''
+            notes.append(f"{sign}${abs(amount):,.2f} {label} is not part of this plan.")
 
     for category_item in analysis_data['category_details']:
         category_name = category_item['category']
@@ -1190,58 +1377,22 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
             asset_class_name = cat['asset_class']
             sell_amount_needed = -cat['diff_cents']
 
-            # Find all accounts with holdings in this category
-            account_holdings = {}  # account_number -> value in cents
-            category_funds = []
-
-            for cat_detail in analysis_data['category_details']:
-                if cat_detail['category'] == category_name and cat_detail['asset_class'] == asset_class_name:
-                    symbols = cat_detail.get('symbols', [])
-                    # Collect holdings by account
-                    for symbol_item in symbols:
-                        acct = symbol_item.get('account_number')
-                        value = _to_cents(symbol_item.get('value', 0))
-                        if acct not in account_holdings:
-                            account_holdings[acct] = 0
-                        account_holdings[acct] += value
-
-                    # Get fund list (sorted worst to best for selling)
-                    category_funds = sorted(
-                        symbols,
-                        key=lambda x: x.get('preference') if x.get('preference') is not None else 256,
-                        reverse=True  # Highest preference first (256→1)
-                    )
-                    break
-
-            # Sort accounts by balance (largest first)
-            sorted_accounts = sorted(account_holdings.items(), key=lambda x: x[1], reverse=True)
-
-            # Allocate sells from each account until we meet target
+            allocations, category_funds, sold = _plan_sell(
+                analysis_data['category_details'], category_name, asset_class_name,
+                sell_amount_needed)
+            if sold <= 0:
+                continue
             account_allocations = []
-            remaining_to_sell = sell_amount_needed
-
-            for account_number, account_balance in sorted_accounts:
-                if remaining_to_sell <= 0:
-                    break
-
-                # Sell only what's needed (partial sale allowed from last account)
-                sell_from_account = min(remaining_to_sell, account_balance)
+            for alloc in allocations:
+                acct = alloc['account_number']
+                account_cash_available[acct] = account_cash_available.get(acct, 0) + alloc['amount']
                 account_allocations.append({
-                    'account_number': account_number,
-                    'amount': _from_cents(sell_from_account)
-                })
+                    'account_number': acct, 'amount': _from_cents(alloc['amount'])})
 
-                # Track available cash for buying
-                if account_number not in account_cash_available:
-                    account_cash_available[account_number] = 0
-                account_cash_available[account_number] += sell_from_account
-
-                remaining_to_sell -= sell_from_account
-
-            total_sells += sell_amount_needed
+            total_sells += sold
             recommendations.append({
                 'action': 'Sell',
-                'amount': _from_cents(sell_amount_needed),
+                'amount': _from_cents(sold),
                 'category': category_name,
                 'asset_class': asset_class_name,
                 'tagged': True,
@@ -1287,52 +1438,29 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
             if max_sell > 0:
                 sell_amount = min(remaining, max_sell)
 
-                # Find funds in this category
-                category_funds = []
-                account_holdings = {}
-                for cat_detail in analysis_data['category_details']:
-                    if cat_detail['category'] == cat['category'] and cat_detail['asset_class'] == cat['asset_class']:
-                        symbols = cat_detail.get('symbols', [])
-                        for symbol_item in symbols:
-                            acct = symbol_item.get('account_number')
-                            value = _to_cents(symbol_item.get('value', 0))
-                            if acct not in account_holdings:
-                                account_holdings[acct] = 0
-                            account_holdings[acct] += value
-
-                        category_funds = sorted(symbols, key=lambda x: x.get('preference') if x.get('preference') is not None else 256, reverse=True)
-                        break
-
-                # Sort accounts by balance (largest first)
-                sorted_accounts = sorted(account_holdings.items(), key=lambda x: x[1], reverse=True)
-
-                # Allocate sells
+                allocations, category_funds, sold = _plan_sell(
+                    analysis_data['category_details'], cat['category'], cat['asset_class'],
+                    sell_amount)
+                if sold <= 0:
+                    continue
                 account_allocations = []
-                remaining_to_sell = sell_amount
-                for account_number, account_balance in sorted_accounts:
-                    if remaining_to_sell <= 0:
-                        break
-                    sell_from_account = min(remaining_to_sell, account_balance)
+                for alloc in allocations:
+                    acct = alloc['account_number']
+                    account_cash_available[acct] = account_cash_available.get(acct, 0) + alloc['amount']
                     account_allocations.append({
-                        'account_number': account_number,
-                        'amount': _from_cents(sell_from_account)
-                    })
-                    if account_number not in account_cash_available:
-                        account_cash_available[account_number] = 0
-                    account_cash_available[account_number] += sell_from_account
-                    remaining_to_sell -= sell_from_account
+                        'account_number': acct, 'amount': _from_cents(alloc['amount'])})
 
-                total_sells += sell_amount
+                total_sells += sold
                 recommendations.append({
                     'action': 'Sell',
-                    'amount': _from_cents(sell_amount),
+                    'amount': _from_cents(sold),
                     'category': cat['category'],
                     'asset_class': cat['asset_class'],
                     'tagged': False,
                     'account_allocations': account_allocations,
                     'funds': category_funds
                 })
-                remaining -= sell_amount
+                remaining -= sold
 
     # Sort buy_list by deficit amount (largest first)
     buy_list.sort(key=lambda x: x['diff_cents'], reverse=True)
@@ -1426,4 +1554,5 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
         'total_buys': _from_cents(total_buys),
         'total_sells': _from_cents(total_sells),
         'net_balanced': total_sells == total_buys,
+        'notes': notes,
     }

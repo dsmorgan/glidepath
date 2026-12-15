@@ -19,8 +19,8 @@ Glidepath is one Django project (`glidepath_project/`) with one app
 (`glidepath_app/`).
 
 - **Rendering.** Django templates render every page on the server.
-  `base.html` loads Tailwind and HTMX from CDNs; Chart.js is served from
-  `static/` (`87026bc`). Most interactions are ordinary form POSTs that
+  `base.html` loads compiled Tailwind CSS, HTMX and Chart.js, all served
+  from `static/`. Most interactions are ordinary form POSTs that
   redirect. HTMX is used sparingly: the Rules page swaps in a partial when
   `upload_rules` in `views.py` sees the `HX-Request` header.
 - **Logic.** Business logic lives in plain-Python service modules, not in
@@ -44,9 +44,8 @@ Glidepath is one Django project (`glidepath_project/`) with one app
   already lists it as a limitation for heavier use.
 - The container runs `manage.py runserver`, Django's development server.
   A production-grade deployment needs a WSGI server such as Gunicorn.
-- The UI depends on public CDNs for Tailwind and HTMX, so pages render
-  unstyled without internet access. The Tailwind CDN script is intended for
-  development, not production.
+- The UI needs no public CDNs: Tailwind is compiled at build time and HTMX
+  is vendored (see the 2026-12-14 note below).
 
 Revisit this ADR if concurrent writers, a second deployment, or an external
 API consumer appears.
@@ -61,3 +60,5 @@ trade-offs:
 - **PostgreSQL.** Adds a second service to run and back up with no current
   need. Because Django abstracts the database, switching later is a settings
   change plus a data migration.
+
+2026-12-14: Tailwind is now compiled and HTMX vendored; see #107.
