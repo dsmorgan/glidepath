@@ -826,6 +826,140 @@ def sync_accounts(user) -> None:
             account.save(update_fields=['last_as_of', 'updated_at'])
 
 
+class Membership:
+    """Which holdings a portfolio takes (#113).
+
+    ``whole``: account numbers included whole, so every position in the
+    account's current snapshot counts, including ones bought later
+    (PortfolioAccount). ``symbols``: {account_number: set of symbols} for
+    accounts included symbol by symbol (PortfolioItem). An account is in one
+    or the other, never both: a whole-account membership covers any symbol
+    rows the account still has.
+    """
+
+    def __init__(self, whole=(), symbols=None):
+        self.whole = set(whole)
+        self.symbols = {acct: set(syms) for acct, syms in (symbols or {}).items()
+                        if acct not in self.whole}
+
+    @property
+    def accounts(self) -> set:
+        return self.whole | set(self.symbols)
+
+    def includes(self, account_number, symbol) -> bool:
+        return (account_number in self.whole
+                or symbol in self.symbols.get(account_number, ()))
+
+    def __bool__(self) -> bool:
+        return bool(self.whole or self.symbols)
+
+
+def portfolio_membership(portfolio: Portfolio) -> Membership:
+    """The portfolio's members. Whole-account rows whose account belongs to
+    someone else are ignored, so a stray row can never pull in another user's
+    holdings."""
+    from .models import PortfolioAccount
+    whole = (PortfolioAccount.objects
+             .filter(portfolio=portfolio, account__user_id=portfolio.user_id)
+             .values_list('account__account_number', flat=True))
+    symbols = {}
+    for number, symbol in portfolio.items.values_list('account_number', 'symbol'):
+        symbols.setdefault(number, set()).add(symbol)
+    return Membership(whole, symbols)
+
+
+def member_holdings(portfolio: Portfolio, upload_type=None, membership=None) -> dict:
+    """The positions a portfolio holds now.
+
+    Returns ``membership``, ``snapshots`` ({account_number: current
+    AccountUpload}, see ``current_uploads``), ``included`` (member positions
+    in those snapshots, ordered by account and symbol) and ``excluded``
+    (positions in a symbol-level member account's snapshot that the
+    portfolio leaves out, pending activity aside). Whole-account members
+    never exclude anything: a holding bought later is included as soon as a
+    snapshot lists it.
+    """
+    from django.db.models import Q
+    membership = membership if membership is not None else portfolio_membership(portfolio)
+    snapshots = current_uploads(portfolio.user, membership.accounts, upload_type)
+    included, excluded = [], []
+    if snapshots:
+        where = Q()
+        for number, upload in snapshots.items():
+            where |= Q(upload=upload, account_number=number)
+        positions = (AccountPosition.objects.filter(where)
+                     .select_related('virtual_fund__provider', 'upload')
+                     .order_by('account_number', 'symbol', 'id'))
+        for position in positions:
+            if membership.includes(position.account_number, position.symbol):
+                included.append(position)
+            elif not is_pending_activity_symbol(position.symbol):
+                excluded.append(position)
+    return {'membership': membership, 'snapshots': snapshots,
+            'included': included, 'excluded': excluded}
+
+
+def member_pairs(portfolio: Portfolio) -> set:
+    """{(account_number, symbol)} the portfolio covers: every symbol-level
+    member, plus each whole-account member's current holdings."""
+    holdings = member_holdings(portfolio)
+    pairs = {(acct, sym) for acct, syms in holdings['membership'].symbols.items()
+             for sym in syms}
+    pairs |= {(p.account_number, p.symbol) for p in holdings['included']}
+    return pairs
+
+
+def uncovered_holdings(portfolio: Portfolio, excluded: list) -> list:
+    """The excluded positions no other portfolio of the owner includes.
+
+    A holding left out of this portfolio but kept in another one was split
+    off on purpose; one in no portfolio at all (often a fund bought after the
+    portfolio was set up) is money nothing tracks. Each entry is
+    {'account_number', 'ticker', 'value'}; value is the Decimal current value
+    or None when unvalued.
+    """
+    if not excluded:
+        return []
+    from .models import PortfolioAccount, PortfolioItem
+    others_whole = set(
+        PortfolioAccount.objects
+        .filter(portfolio__user_id=portfolio.user_id, account__user_id=portfolio.user_id)
+        .exclude(portfolio=portfolio)
+        .values_list('account__account_number', flat=True))
+    others_pairs = set(
+        PortfolioItem.objects.filter(portfolio__user_id=portfolio.user_id)
+        .exclude(portfolio=portfolio)
+        .values_list('account_number', 'symbol'))
+    return [
+        {'account_number': p.account_number, 'ticker': p.symbol,
+         'value': p.current_value_decimal}
+        for p in excluded
+        if p.account_number not in others_whole
+        and (p.account_number, p.symbol) not in others_pairs
+    ]
+
+
+def excluded_warning(uncovered: list):
+    """One warning line for holdings in a member account that no portfolio
+    includes, or None."""
+    if not uncovered:
+        return None
+    shown = []
+    for item in uncovered[:UNVALUED_LIST_LIMIT]:
+        value = item['value']
+        amount = f"${value:,.2f}" if value is not None else "no value"
+        shown.append(f"{item['account_number']} · {item['ticker']} ({amount})")
+    listed = '; '.join(shown)
+    if len(uncovered) > UNVALUED_LIST_LIMIT:
+        listed += f"; and {len(uncovered) - UNVALUED_LIST_LIMIT} more"
+    return (
+        f"{len(uncovered)} holding(s) in this portfolio's accounts are in no "
+        f"portfolio and are left out of its totals and drift: {listed}. "
+        "Edit the portfolio to add them, or include the whole account so "
+        "holdings bought later count automatically."
+    )
+
+
 def holdings_as_of(account_numbers, uploads: dict, missing: dict | None = None,
                    now=None) -> list:
     """Per-account as-of rows for display: account_number, institution,
@@ -947,9 +1081,10 @@ def analyze_portfolio(portfolio: Portfolio) -> dict:
     """
     from datetime import datetime
 
-    # Get portfolio items
-    portfolio_items = portfolio.items.all()
-    if not portfolio_items:
+    # The portfolio's members (whole accounts and single symbols) resolved
+    # against each account's current snapshot (#113, ADR-0012).
+    membership = portfolio_membership(portfolio)
+    if not membership:
         return {
             'class_breakdown': {},
             'category_breakdown': {},
@@ -962,16 +1097,14 @@ def analyze_portfolio(portfolio: Portfolio) -> dict:
             'unmapped_negative_total': Decimal('0'),
             'invested_total': Decimal('0'),
             'unvalued': [],
+            'excluded_holdings': [],
             'warnings': [],
             **_as_of_summary([]),
         }
 
-    # Get account numbers and symbols from portfolio
-    account_symbols = list(portfolio_items.values_list('account_number', 'symbol'))
-
-    # Each account's current snapshot: the upload with the latest file date.
-    portfolio_accounts = {account_number for account_number, _symbol in account_symbols}
-    latest_uploads = current_uploads(portfolio.user, portfolio_accounts)
+    holdings = member_holdings(portfolio, membership=membership)
+    portfolio_accounts = membership.accounts
+    latest_uploads = holdings['snapshots']
 
     # Aggregate positions by (account_number, symbol) to track per-account holdings
     # Key: (account_number, symbol) -> Dict with value and quantity
@@ -982,51 +1115,48 @@ def analyze_portfolio(portfolio: Portfolio) -> dict:
     # Rows whose value was blank or unreadable at import (NULL Decimal): not
     # counted as $0, but reported.
     unvalued = []
-    for account_number, symbol in account_symbols:
-        upload = latest_uploads.get(account_number)
-        if not upload:
+    for position in holdings['included']:
+        account_number, symbol = position.account_number, position.symbol
+        current_value = position.current_value_decimal
+        if current_value is None:
+            unvalued.append({
+                'account_number': account_number,
+                'ticker': symbol,
+                'text': position.current_value or '',
+            })
+            continue
+        quantity = position.quantity_decimal or Decimal('0')
+
+        if is_pending_activity_symbol(symbol):
+            pending_activity.append({
+                'account_number': account_number,
+                'ticker': symbol,
+                'value': current_value,
+            })
             continue
 
-        positions = AccountPosition.objects.filter(
-            upload=upload,
-            account_number=account_number,
-            symbol=symbol
-        ).select_related('virtual_fund')
+        # Store per-account data
+        key = (account_number, symbol)
+        entry = symbol_account_data.setdefault(
+            key, {'value': Decimal('0'), 'quantity': Decimal('0'), 'virtual_fund': None}
+        )
+        entry['value'] += current_value
+        entry['quantity'] += quantity
+        if position.virtual_fund_id:
+            entry['virtual_fund'] = position.virtual_fund
 
-        for position in positions:
-            current_value = position.current_value_decimal
-            if current_value is None:
-                unvalued.append({
-                    'account_number': account_number,
-                    'ticker': symbol,
-                    'text': position.current_value or '',
-                })
-                continue
-            quantity = position.quantity_decimal or Decimal('0')
-
-            if is_pending_activity_symbol(symbol):
-                pending_activity.append({
-                    'account_number': account_number,
-                    'ticker': symbol,
-                    'value': current_value,
-                })
-                continue
-
-            # Store per-account data
-            key = (account_number, symbol)
-            entry = symbol_account_data.setdefault(
-                key, {'value': Decimal('0'), 'quantity': Decimal('0'), 'virtual_fund': None}
-            )
-            entry['value'] += current_value
-            entry['quantity'] += quantity
-            if position.virtual_fund_id:
-                entry['virtual_fund'] = position.virtual_fund
+    # Holdings in a member account that this portfolio leaves out and no
+    # other portfolio includes: warned about, never counted.
+    excluded = uncovered_holdings(portfolio, holdings['excluded'])
 
     warnings = []
     warned_funds = set()
     unvalued_message = unvalued_warning(unvalued)
     if unvalued_message:
         warnings.append(unvalued_message)
+    excluded_message = excluded_warning(excluded)
+    if excluded_message:
+        warnings.append(excluded_message)
 
     # Build breakdowns by looking up fund information
     class_breakdown = {}  # class_name -> total value
@@ -1361,6 +1491,7 @@ def analyze_portfolio(portfolio: Portfolio) -> dict:
             portfolio_accounts, latest_uploads,
             missing_from_newer_exports(portfolio.user, latest_uploads))),
         'unvalued': unvalued,
+        'excluded_holdings': excluded,
     }
 
 
@@ -1370,14 +1501,11 @@ def _education_provider_ids(portfolio: Portfolio) -> set:
     Empty when the portfolio has no mapped 529 positions yet (in that case
     there is also no sell cash, so no buy recommendations are generated).
     """
-    return set(
-        AccountPosition.objects.filter(
-            upload__user=portfolio.user,
-            account_number__in=portfolio.items.values_list('account_number', flat=True),
-            symbol__in=portfolio.items.values_list('symbol', flat=True),
-            virtual_fund__isnull=False,
-        ).values_list('virtual_fund__provider_id', flat=True)
-    )
+    return {
+        position.virtual_fund.provider_id
+        for position in member_holdings(portfolio)['included']
+        if position.virtual_fund_id is not None
+    }
 
 
 def _recommended_funds_for_category(portfolio: Portfolio, asset_class_name: str,

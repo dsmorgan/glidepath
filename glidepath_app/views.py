@@ -22,10 +22,10 @@ from django.contrib.auth.hashers import check_password
 from .encryption import RECOVERY_COMMAND, development_key_in_use
 from .fields import development_key_values_exist
 from .forms import GlidepathRuleUploadForm, APISettingsForm, FundForm, UserForm, IdentityProviderForm, AccountUploadForm, PortfolioForm, AssumptionUploadForm, SessionSettingsForm, FundProviderForm, VirtualFundForm, VirtualFundCompositionFormSet
-from .models import GlidepathRule, RuleSet, APISettings, Fund, AssetCategory, User, IdentityProvider, Account, AccountUpload, AccountPosition, Portfolio, PortfolioItem, AssumptionUpload, AssumptionData, SessionSettings, FundProvider, VirtualFund
+from .models import GlidepathRule, RuleSet, APISettings, Fund, AssetCategory, User, IdentityProvider, Account, AccountUpload, AccountPosition, Portfolio, PortfolioAccount, PortfolioItem, AssumptionUpload, AssumptionData, SessionSettings, FundProvider, VirtualFund
 from .services import export_glidepath_rules, import_glidepath_rules, import_blackrock_assumptions
 from .ticker_service import query_ticker as query_ticker_service
-from .account_services import import_fidelity_csv, import_etrade_csv, parse_nysaves_csv, ingest_nysaves_rows, get_portfolio_analysis, analyze_portfolio, float_payload, calculate_rebalance_recommendations, describe_unvalued, unvalued_warning, current_uploads, missing_from_newer_exports, sync_accounts
+from .account_services import import_fidelity_csv, import_etrade_csv, parse_nysaves_csv, ingest_nysaves_rows, get_portfolio_analysis, analyze_portfolio, float_payload, calculate_rebalance_recommendations, describe_unvalued, unvalued_warning, current_uploads, missing_from_newer_exports, sync_accounts, member_holdings, portfolio_membership, excluded_warning, Membership
 from .scraper_service import refresh_virtual_fund_prices
 from .decorators import admin_required
 
@@ -576,6 +576,8 @@ def accounts_view(request):
         for a in accounts
     ]
 
+    error = error or request.session.pop('accounts_error', None)
+
     context = {
         'form': form,
         'error': error,
@@ -588,6 +590,25 @@ def accounts_view(request):
     }
 
     return render(request, "glidepath_app/accounts.html", context)
+
+
+@require_POST
+def edit_account_beneficiary(request, account_id):
+    """Set or clear an account's beneficiary (owner-scoped; admins may act as
+    the selected user). sync_accounts never overwrites it afterwards."""
+    current_user, is_admin = _acting_user(request)
+    account = Account.objects.filter(id=account_id).first()
+    if account is None or not _can_access(account, current_user, is_admin):
+        return redirect('accounts')
+    beneficiary = ' '.join((request.POST.get('beneficiary') or '').split())
+    max_length = Account._meta.get_field('beneficiary').max_length
+    if len(beneficiary) > max_length:
+        request.session['accounts_error'] = (
+            f"Beneficiary names can be at most {max_length} characters.")
+        return redirect('accounts')
+    account.beneficiary = beneficiary
+    account.save(update_fields=['beneficiary', 'updated_at'])
+    return redirect('accounts')
 
 
 def nysaves_csv_template(request):
@@ -975,9 +996,24 @@ def portfolios_view(request):
         portfolios = Portfolio.objects.none()
         selected_portfolio = None
 
+    # Accounts with holdings that no portfolio includes, so a new account
+    # doesn't go unnoticed (#113).
+    unassigned_accounts = []
+    if current_user:
+        in_a_portfolio = (
+            set(PortfolioItem.objects.filter(portfolio__user=current_user)
+                .values_list('account_number', flat=True))
+            | set(PortfolioAccount.objects.filter(portfolio__user=current_user)
+                  .values_list('account__account_number', flat=True)))
+        unassigned_accounts = [
+            a for a in Account.objects.filter(user=current_user, last_as_of__isnull=False)
+            if a.account_number not in in_a_portfolio
+        ]
+
     context = {
         'portfolios': portfolios,
         'selected_portfolio': selected_portfolio,
+        'unassigned_accounts': unassigned_accounts,
         'current_user': current_user,
         'analysis_data': analysis_data,
         'rebalance_data': rebalance_data,
@@ -1282,23 +1318,14 @@ def education_dashboard(request, portfolio_id):
     from .file_dates import is_stale
     holdings = []
     provider = None
-    items = list(portfolio.items.all())
-    snapshots = current_uploads(
-        portfolio.user, {item.account_number for item in items}, upload_type='nysaves')
-    for item in items:
-        upload = snapshots.get(item.account_number)
-        if not upload:
-            continue
-        position = AccountPosition.objects.filter(
-            upload=upload, account_number=item.account_number, symbol=item.symbol
-        ).first()
-        if not position:
-            continue
+    members = member_holdings(portfolio, upload_type='nysaves')
+    for position in members['included']:
+        upload = position.upload
         vf = position.virtual_fund
         if vf and vf.provider:
             provider = vf.provider
         holdings.append({
-            'account_number': item.account_number,
+            'account_number': position.account_number,
             'fund_name': vf.name if vf else position.symbol,
             'units': position.quantity,
             'unit_price': position.last_price,
@@ -1337,90 +1364,28 @@ def education_dashboard(request, portfolio_id):
 
 def create_portfolio(request):
     """Create a new portfolio."""
-    # Determine which user to create the portfolio for
-    # Get the logged-in user
-    user_id = request.session.get('user_id')
-    is_admin = request.session.get('is_admin', False)
-
-    # For admins, allow creating portfolios for other users via selected_user_id
-    # For regular users, always use their own user_id
-    if is_admin:
-        selected_user_id = request.session.get('selected_user_id')
-        if selected_user_id:
-            try:
-                current_user = User.objects.get(id=selected_user_id)
-            except User.DoesNotExist:
-                # Fall back to logged-in user
-                current_user = User.objects.get(id=user_id) if user_id else None
-        else:
-            # No user selected, use logged-in admin's own data
-            current_user = User.objects.get(id=user_id) if user_id else None
-    else:
-        # Regular users always create for themselves
-        current_user = User.objects.get(id=user_id) if user_id else None
-
+    current_user, _is_admin = _acting_user(request)
     if not current_user:
         return redirect('portfolios')
 
+    posted = None
     if request.method == "POST":
         # Handle portfolio configuration (name and ruleset)
         form = PortfolioForm(request.POST, user=current_user)
+        posted = _posted_membership(request, current_user)
         if form.is_valid():
-            # Create the portfolio with the current user
-            portfolio = form.save(commit=False)
-            portfolio.user = current_user
-            portfolio.save()
-
-            # Get selected items from POST data
-            selected_items = request.POST.getlist('selected_items')
-
-            # Create portfolio items
-            for item in selected_items:
-                # Parse the item format: "account_number|symbol"
-                try:
-                    account_number, symbol = item.split('|', 1)
-                    PortfolioItem.objects.create(
-                        portfolio=portfolio,
-                        account_number=account_number,
-                        symbol=symbol
-                    )
-                except ValueError:
-                    continue
-
+            with transaction.atomic():
+                portfolio = form.save(commit=False)
+                portfolio.user = current_user
+                portfolio.save()
+                _save_membership(portfolio, posted)
             # Redirect to portfolios page with the new portfolio selected
             return redirect(f'{"/portfolios/"}?portfolio={portfolio.id}')
-        else:
-            # Form had errors, continue to re-render with errors
-            pass
-
-    # Initialize empty form for new portfolio
-    form = PortfolioForm(user=current_user)
-
-    # Get all unique account+symbol combinations from the user's account positions
-    if current_user:
-        positions = AccountPosition.objects.filter(upload__user=current_user).values(
-            'account_number', 'account_name', 'symbol', 'description'
-        ).distinct().order_by('account_number', 'symbol')
-
-        # Group by account for display
-        accounts_data = {}
-        for pos in positions:
-            acc_num = pos['account_number']
-            if acc_num not in accounts_data:
-                accounts_data[acc_num] = {
-                    'account_number': acc_num,
-                    'account_name': pos['account_name'],
-                    'symbols': []
-                }
-            accounts_data[acc_num]['symbols'].append({
-                'symbol': pos['symbol'],
-                'description': pos['description']
-            })
     else:
-        accounts_data = {}
+        form = PortfolioForm(user=current_user)
 
     context = {
-        'accounts_data': accounts_data,
+        'account_groups': _membership_groups(current_user, posted or Membership()),
         'current_user': current_user,
         'form': form,
         'is_create': True,
@@ -1440,86 +1405,152 @@ def delete_portfolio(request, portfolio_id):
 
 
 def edit_portfolio(request, portfolio_id):
-    """Edit portfolio to select which account+symbol combinations to include and configure ruleset."""
+    """Edit a portfolio's settings and members: whole accounts (holdings bought
+    later included) or chosen holdings of an account."""
     current_user, is_admin = _acting_user(request)
     portfolio = Portfolio.objects.filter(id=portfolio_id).first()
     if portfolio is None or not _can_access(portfolio, current_user, is_admin):
         return redirect('portfolios')
+    owner = portfolio.user
 
+    posted = None
     if request.method == "POST":
         # Handle portfolio configuration (name and ruleset)
         form = PortfolioForm(request.POST, instance=portfolio, user=current_user)
+        posted = _posted_membership(request, owner, portfolio)
         if form.is_valid():
-            form.save()
-
-            # Clear existing items
-            PortfolioItem.objects.filter(portfolio=portfolio).delete()
-
-            # Get selected items from POST data
-            selected_items = request.POST.getlist('selected_items')
-
-            # Create new portfolio items
-            for item in selected_items:
-                # Parse the item format: "account_number|symbol"
-                try:
-                    account_number, symbol = item.split('|', 1)
-                    PortfolioItem.objects.create(
-                        portfolio=portfolio,
-                        account_number=account_number,
-                        symbol=symbol
-                    )
-                except ValueError:
-                    continue
-
+            with transaction.atomic():
+                form.save()
+                _save_membership(portfolio, posted)
             return redirect('portfolios')
-        else:
-            # Form had errors, continue to re-render with errors
-            pass
-
-    # Initialize form with current portfolio data
-    form = PortfolioForm(instance=portfolio, user=current_user)
-
-    # Get all unique account+symbol combinations from the user's account positions
-    if current_user:
-        positions = AccountPosition.objects.filter(upload__user=current_user).values(
-            'account_number', 'account_name', 'symbol', 'description'
-        ).distinct().order_by('account_number', 'symbol')
-
-        # Group by account for display
-        accounts_data = {}
-        for pos in positions:
-            acc_num = pos['account_number']
-            if acc_num not in accounts_data:
-                accounts_data[acc_num] = {
-                    'account_number': acc_num,
-                    'account_name': pos['account_name'],
-                    'symbols': []
-                }
-            accounts_data[acc_num]['symbols'].append({
-                'symbol': pos['symbol'],
-                'description': pos['description']
-            })
-
-        # Get currently selected items (format as "account_number|symbol" strings)
-        selected_items = set(
-            f"{item[0]}|{item[1]}" for item in
-            PortfolioItem.objects.filter(portfolio=portfolio).values_list(
-                'account_number', 'symbol'
-            )
-        )
     else:
-        accounts_data = {}
-        selected_items = set()
+        form = PortfolioForm(instance=portfolio, user=current_user)
 
     context = {
         'portfolio': portfolio,
-        'accounts_data': accounts_data,
-        'selected_items': selected_items,
+        'account_groups': _membership_groups(
+            owner, posted if posted is not None else portfolio_membership(portfolio)),
         'current_user': current_user,
         'form': form,
     }
 
     return render(request, "glidepath_app/portfolio_edit.html", context)
+
+
+# PortfolioItem.account_number / symbol column width.
+_MEMBER_FIELD_MAX = 50
+
+
+def _posted_membership(request, owner, portfolio=None) -> Membership:
+    """The membership the create/edit form submitted.
+
+    Each of the owner's accounts has a ``mode-<account id>`` radio: ``whole``
+    (PortfolioAccount, holdings bought later included), ``symbols`` (the
+    ``selected_items`` "account|symbol" boxes checked for it) or ``none``.
+    Accounts outside the owner's are never taken whole; symbol picks are kept
+    only for the owner's account numbers or ones the portfolio already lists
+    (an account no upload holds any more).
+    """
+    accounts = {str(a.id): a for a in Account.objects.filter(user=owner)}
+    known = {a.account_number for a in accounts.values()}
+    if portfolio is not None:
+        known |= set(portfolio.items.values_list('account_number', flat=True))
+    whole, skipped = set(), set()
+    for key, account in accounts.items():
+        mode = request.POST.get(f'mode-{key}')
+        if mode == 'whole':
+            whole.add(account.account_number)
+        elif mode == 'none':
+            skipped.add(account.account_number)
+    symbols = {}
+    for item in request.POST.getlist('selected_items'):
+        number, sep, symbol = item.partition('|')
+        if (not sep or not number or not symbol or number not in known
+                or number in whole or number in skipped
+                or len(number) > _MEMBER_FIELD_MAX or len(symbol) > _MEMBER_FIELD_MAX):
+            continue
+        symbols.setdefault(number, set()).add(symbol)
+    return Membership(whole, symbols)
+
+
+def _save_membership(portfolio, membership: Membership) -> None:
+    """Replace the portfolio's members. Call inside a transaction."""
+    PortfolioItem.objects.filter(portfolio=portfolio).delete()
+    PortfolioAccount.objects.filter(portfolio=portfolio).delete()
+    accounts = Account.objects.filter(user=portfolio.user,
+                                      account_number__in=membership.whole)
+    PortfolioAccount.objects.bulk_create(
+        PortfolioAccount(portfolio=portfolio, account=account) for account in accounts)
+    PortfolioItem.objects.bulk_create(
+        PortfolioItem(portfolio=portfolio, account_number=number, symbol=symbol)
+        for number, symbols in sorted(membership.symbols.items())
+        for symbol in sorted(symbols))
+
+
+def _membership_groups(owner, membership: Membership) -> list:
+    """One picker group per account for the portfolio create/edit form.
+
+    Each group lists the account's CURRENT holdings (its newest snapshot by
+    file date), not every symbol ever uploaded, plus any symbol the portfolio
+    still lists that the account no longer holds (marked, so saving keeps it
+    unless you uncheck it). ``mode`` is whole, symbols or none.
+    """
+    from .file_dates import is_stale
+
+    held_numbers = set(AccountPosition.objects.filter(upload__user=owner)
+                       .values_list('account_number', flat=True).distinct())
+    accounts = {a.account_number: a for a in Account.objects.filter(user=owner)}
+    if held_numbers - set(accounts):
+        # Positions whose Account row is missing (written outside the
+        # importers): create the rows so the account can be taken whole.
+        sync_accounts(owner)
+        accounts = {a.account_number: a for a in Account.objects.filter(user=owner)}
+
+    numbers = set(accounts) | membership.accounts
+    snapshots = current_uploads(owner, numbers)
+    current = {}
+    if snapshots:
+        from django.db.models import Q
+        where = Q()
+        for number, upload in snapshots.items():
+            where |= Q(upload=upload, account_number=number)
+        for position in AccountPosition.objects.filter(where).order_by('account_number', 'symbol'):
+            current.setdefault(position.account_number, {}).setdefault(position.symbol, position)
+
+    groups = []
+    for number in sorted(numbers):
+        account = accounts.get(number)
+        if number in membership.whole and account is not None:
+            mode = 'whole'
+        elif membership.symbols.get(number):
+            mode = 'symbols'
+        else:
+            mode = 'none'
+        chosen = membership.symbols.get(number, set())
+        held = current.get(number, {})
+        holdings = [
+            {'symbol': symbol, 'description': position.description,
+             'value': position.current_value_decimal, 'held': True,
+             'checked': symbol in chosen}
+            for symbol, position in sorted(held.items())
+        ] + [
+            {'symbol': symbol, 'description': '', 'value': None, 'held': False,
+             'checked': True}
+            for symbol in sorted(chosen - set(held))
+        ]
+        upload = snapshots.get(number)
+        groups.append({
+            'account': account,
+            'account_number': number,
+            'name': (account.name if account else '') or '',
+            'institution': account.get_institution_display() if account else '',
+            'as_of': upload.as_of if upload else None,
+            'stale': is_stale(upload.as_of) if upload else False,
+            'mode': mode,
+            'holdings': holdings,
+            'left_out': sum(1 for h in holdings if h['held'] and not h['checked']),
+        })
+    return groups
 
 
 def download_portfolio_csv(request, portfolio_id):
@@ -2464,6 +2495,10 @@ def modeling_view(request):
         unvalued_message = unvalued_warning(balance_info['unvalued_positions'])
         if unvalued_message:
             warnings.append(unvalued_message)
+        # Holdings in member accounts that no portfolio includes (#113).
+        excluded_message = excluded_warning(balance_info['excluded_positions'])
+        if excluded_message:
+            warnings.append(excluded_message)
 
         # Validation checks
 
@@ -2753,14 +2788,8 @@ def _refresh_provider_with_cooldown(provider):
 
 def _provider_for_education_portfolio(portfolio):
     """The FundProvider backing this education portfolio's held virtual funds, or None."""
-    for item in portfolio.items.all():
-        position = AccountPosition.objects.filter(
-            upload__user=portfolio.user, upload__upload_type='nysaves',
-            account_number=item.account_number, symbol=item.symbol,
-            virtual_fund__isnull=False,
-        ).select_related('virtual_fund__provider').order_by(
-            '-upload__as_of', '-upload__upload_datetime').first()
-        if position and position.virtual_fund and position.virtual_fund.provider:
+    for position in member_holdings(portfolio, upload_type='nysaves')['included']:
+        if position.virtual_fund and position.virtual_fund.provider:
             return position.virtual_fund.provider
     return None
 

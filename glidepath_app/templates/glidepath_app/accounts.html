@@ -112,6 +112,7 @@ NYS-002,Child 2 529,Moderate Growth Portfolio,88.750,,</pre>
                         <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Institution</th>
                         <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Type</th>
                         <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Holdings As Of</th>
+                        <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Beneficiary</th>
                     </tr>
                 </thead>
                 <tbody class="bg-white divide-y divide-gray-200">
@@ -128,6 +129,15 @@ NYS-002,Child 2 529,Moderate Growth Portfolio,88.750,,</pre>
                             {% else %}
                                 No holdings on file
                             {% endif %}
+                        </td>
+                        <td class="px-6 py-4 text-sm text-gray-900">
+                            <form method="post" action="{% url 'edit_account_beneficiary' row.account.id %}" class="flex gap-2 items-center">
+                                {% csrf_token %}
+                                <label for="beneficiary-{{ row.account.id }}" class="sr-only">Beneficiary of account {{ row.account.account_number }}</label>
+                                <input type="text" name="beneficiary" id="beneficiary-{{ row.account.id }}" value="{{ row.account.beneficiary }}" maxlength="200"
+                                       class="w-40 px-2 py-1 border border-gray-300 rounded-md text-sm">
+                                <button type="submit" class="px-2 py-1 bg-gray-200 text-gray-700 rounded-md hover:bg-gray-300 text-xs">Save</button>
+                            </form>
                         </td>
                     </tr>
                     {% endfor %}
