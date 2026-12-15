@@ -63,3 +63,4 @@ the history doesn't record why an option was rejected, the ADR says so.
 | [0012](0012-current-holdings-by-file-date.md) | Current holdings come from the latest file date, not the latest upload | Accepted (2026-12-15); partly superseded by 0013 |
 | [0013](0013-whole-account-portfolio-membership.md) | Portfolios include whole accounts or single holdings | Accepted (2026-12-15) |
 | [0015](0015-history-follows-portfolio-members.md) | Year-end history follows each portfolio's members | Accepted (2026-12-15) |
+| [0016](0016-bookmarklet-endpoint-token-per-source.md) | One bookmarklet import endpoint, with a token per source | Accepted (2026-12-15) |

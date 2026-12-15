@@ -385,16 +385,21 @@ class User(AbstractBaseUser):
 
 
 class ImportToken(models.Model):
-    """A bearer token for the bookmarklet holdings import (#104).
+    """A bearer token for a bookmarklet holdings import (#104, #128).
 
     Only a SHA-256 of the token is stored, so a copy of the database yields
     no usable token; the plaintext is shown once, when it is created. A token
-    works only for its scope (the NYSaves import endpoint), until it expires
-    or is revoked, and only while its user is active. Each user has at most
-    one; issuing a new one deletes the old. See import_tokens.py.
+    works only for its scope, one import source's endpoint (ADR-0016), until
+    it expires or is revoked, and only while its user is active. Each user
+    has at most one per scope; issuing a new one deletes the old. See
+    import_tokens.py.
     """
     SCOPE_NYSAVES_IMPORT = 'nysaves_import'
-    SCOPE_CHOICES = [(SCOPE_NYSAVES_IMPORT, 'NYSaves holdings import')]
+    SCOPE_FIDELITY_IMPORT = 'fidelity_import'
+    SCOPE_CHOICES = [
+        (SCOPE_NYSAVES_IMPORT, 'NYSaves holdings import'),
+        (SCOPE_FIDELITY_IMPORT, 'Fidelity holdings import'),
+    ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE,
@@ -413,6 +418,9 @@ class ImportToken(models.Model):
 
     class Meta:
         ordering = ['-created_at']
+        constraints = [
+            models.UniqueConstraint(fields=['user', 'scope'], name='one_import_token_per_scope'),
+        ]
 
     def __str__(self) -> str:
         return f'import token {self.pk}'

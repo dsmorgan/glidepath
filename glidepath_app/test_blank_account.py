@@ -4,19 +4,15 @@ The bookmarklet submit endpoint answers 400 before ingest, the bookmarklets
 stop before they post or copy, and a NYSaves CSV row with a blank Account
 Number refuses the whole import. Every value here is a made-up placeholder.
 """
-import html
 import json
-import re
-import shutil
-import subprocess
 import unittest
 
 from django.test import TestCase, override_settings
 from django.urls import reverse
 
-from . import import_tokens
+from . import bookmarklet_testing, import_tokens
 from .account_services import parse_nysaves_csv
-from .models import Account, AccountPosition, AccountUpload, User
+from .models import Account, AccountPosition, AccountUpload, ImportToken, User
 from .test_auth import BASE_URL, PASSWORD, local_user
 from .tests import _csv_file
 from .views import NO_ACCOUNT_NUMBER
@@ -35,7 +31,7 @@ def nothing_stored(test):
 class SubmitBlankAccountTests(TestCase):
     def setUp(self):
         self.user = User.objects.create(username="bm", email="bm@example.com")
-        _row, self.token = import_tokens.issue(self.user, created_by=self.user)
+        _row, self.token = import_tokens.issue(self.user, created_by=self.user, scope=ImportToken.SCOPE_NYSAVES_IMPORT)
 
     def post(self, body):
         return self.client.post(reverse("nysaves_import_submit"), content_type="text/plain",
@@ -123,35 +119,6 @@ class CsvBlankAccountTests(TestCase):
         nothing_stored(self)
 
 
-# Runs a bookmarklet in Node with a stand-in for the NYSaves page: the account
-# number element, the Knockout component comment, and alert/fetch/clipboard.
-HARNESS = r"""
-const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));
-const out = {alerts: [], posts: [], copied: []};
-globalThis.alert = m => out.alerts.push(String(m));
-globalThis.NodeFilter = {SHOW_COMMENT: 128};
-const comments = input.comments.map(v => ({nodeValue: v}));
-globalThis.document = {
-  body: {},
-  querySelector(sel) {
-    if (sel === '.unite-header-account-number' && input.account !== null) {
-      return {textContent: input.account};
-    }
-    return null;
-  },
-  createNodeIterator() { let i = 0; return {nextNode() { return comments[i++] || null; }}; },
-};
-globalThis.fetch = (url, opts) => {
-  out.posts.push(JSON.parse(opts.body));
-  return Promise.resolve({json: () => Promise.resolve({ok: true, matched: 1})});
-};
-Object.defineProperty(globalThis, 'navigator', {value: {clipboard: {writeText: t => {
-  out.copied.push(t); return Promise.resolve(); }}}});
-globalThis.window = {prompt: (_m, t) => out.copied.push(t)};
-(0, eval)(input.code);
-setTimeout(() => process.stdout.write(JSON.stringify(out)), 50);
-"""
-
 COMPONENT = "ko component: " + json.dumps({
     "name": "UniteAccordion",
     "params": {"list": [{"item": {"toggleTitle": "Income Portfolio", "values": [
@@ -162,13 +129,15 @@ COMPONENT = "ko component: " + json.dumps({
 
 
 def run_bookmarklet(code, account):
-    proc = subprocess.run(["node", "-e", HARNESS], input=json.dumps({
-        "code": code, "account": account, "comments": [COMPONENT]}),
-        capture_output=True, text=True, timeout=30, check=True)
-    return json.loads(proc.stdout)
+    """Run a NYSaves bookmarklet on a stand-in account page."""
+    body = [{"comment": COMPONENT}]
+    if account is not None:
+        body.insert(0, {"tag": "span", "attrs": {"class": "unite-header-account-number"},
+                        "text": account})
+    return bookmarklet_testing.run(code, body)
 
 
-@unittest.skipUnless(shutil.which("node"), "needs Node.js to run the bookmarklets")
+@unittest.skipUnless(bookmarklet_testing.NODE, "needs Node.js to run the bookmarklets")
 @override_settings(BASE_URL=BASE_URL)
 class BookmarkletBlankAccountTests(TestCase):
     def setUp(self):
@@ -176,12 +145,8 @@ class BookmarkletBlankAccountTests(TestCase):
         self.client.force_login(self.user)
         page = self.client.post(reverse("nysaves_import"),
                                 {"create": "1", "current_password": PASSWORD}).content.decode()
-        # What a browser takes from the textarea: its text, entities decoded.
-        self.code = {
-            name: html.unescape(re.search(
-                rf'id="{name}"[^>]*>(.*?)</textarea>', page, re.S).group(1))
-            for name in ("bm-post-code", "bm-csv-code")
-        }
+        self.code = {name: bookmarklet_testing.page_code(page, name)
+                     for name in ("bm-post-code", "bm-csv-code")}
 
     def test_send_stops_on_a_blank_account_number(self):
         for account in (None, "", "   \n  ", "\u200b", " \ufeff\u2060 "):

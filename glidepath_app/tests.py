@@ -25,7 +25,7 @@ from django.urls import reverse
 from .models import (
     AssetClass, AssetCategory, GlidepathRule, RuleSet, ClassAllocation,
     User, AccountUpload, AccountPosition, FundProvider, VirtualFund, Fund,
-    Portfolio, PortfolioItem,
+    Portfolio, PortfolioItem, ImportToken,
 )
 from . import import_tokens
 from .services import export_glidepath_rules, import_glidepath_rules
@@ -1144,7 +1144,7 @@ class NYSavesBookmarkletImportTests(TestCase):
 
     def setUp(self):
         self.user = User.objects.create(username="bm", email="bm@example.com")
-        _row, self.token = import_tokens.issue(self.user, created_by=self.user)
+        _row, self.token = import_tokens.issue(self.user, created_by=self.user, scope=ImportToken.SCOPE_NYSAVES_IMPORT)
         self.url = reverse("nysaves_import_submit")
 
     def _post(self, payload):
