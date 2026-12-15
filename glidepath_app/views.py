@@ -12,9 +12,12 @@ from django.urls import reverse
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.http import require_POST, require_http_methods
 from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.debug import sensitive_post_parameters
 from django.core.paginator import Paginator, EmptyPage, PageNotAnInteger
 from django.contrib.auth.hashers import check_password
 
+from .encryption import RECOVERY_COMMAND, development_key_in_use
+from .fields import development_key_values_exist
 from .forms import GlidepathRuleUploadForm, APISettingsForm, FundForm, UserForm, IdentityProviderForm, AccountUploadForm, PortfolioForm, AssumptionUploadForm, SessionSettingsForm, FundProviderForm, VirtualFundForm, VirtualFundCompositionFormSet
 from .models import GlidepathRule, RuleSet, APISettings, Fund, AssetCategory, User, IdentityProvider, AccountUpload, AccountPosition, Portfolio, PortfolioItem, AssumptionUpload, AssumptionData, SessionSettings, FundProvider, VirtualFund
 from .services import export_glidepath_rules, import_glidepath_rules, import_blackrock_assumptions
@@ -194,6 +197,11 @@ def home(request):
     return render(request, "glidepath_app/home.html", {'is_admin': is_admin})
 
 
+# Error reports never show these POST values.
+@sensitive_post_parameters(
+    'alpha_vantage_api_key', 'finnhub_api_key', 'polygon_api_key', 'eodhd_api_key',
+    'new_password', 'confirm_password',
+)
 def settings_view(request):
     """Settings page view - manage API keys, users, identity providers, and session settings."""
     from django.contrib.auth.hashers import make_password
@@ -221,6 +229,9 @@ def settings_view(request):
                 if api_form.is_valid():
                     api_form.save()
                     api_success_message = "API settings saved successfully!"
+                    # Fresh form: the bound one holds the submitted values and
+                    # the "set" states from before the save.
+                    api_form = APISettingsForm(instance=api_settings)
         # Handle Session Settings form
         elif 'session_settings_submit' in request.POST:
             if is_admin:
@@ -250,6 +261,14 @@ def settings_view(request):
                 except User.DoesNotExist:
                     password_error_message = "User not found."
 
+    # Warn admins while secrets sit under the public development key.
+    encryption_warning = None
+    if is_admin:
+        if development_key_in_use():
+            encryption_warning = 'no_key'
+        elif development_key_values_exist():
+            encryption_warning = 'development_values'
+
     # Get all users and identity providers (admin only)
     users = User.objects.all().order_by('username') if is_admin else []
     identity_providers = IdentityProvider.objects.all().order_by('name') if is_admin else []
@@ -271,6 +290,8 @@ def settings_view(request):
         "funds_upload_error": funds_upload_error,
         "api_settings": api_settings,
         "is_admin": is_admin,
+        "encryption_warning": encryption_warning,
+        "encryption_recovery_command": RECOVERY_COMMAND,
     }
 
     return render(request, "glidepath_app/settings.html", context)
@@ -507,6 +528,7 @@ def accounts_view(request):
                             f"skipped: {'; '.join(result['errors'])}. Refresh prices or supply "
                             "Unit Price/Current Value, then re-upload."
                         )
+                    warnings.extend(result.get('warnings') or [])
                     if warnings:
                         warning = " ".join(warnings)
                 else:
@@ -823,23 +845,9 @@ def view_assumption_upload(request, upload_id):
 @require_POST
 def delete_assumption_upload(request, upload_id):
     """Delete an assumption upload and all its data rows (admin only)."""
-    # Determine current user
-    selected_user_id = request.session.get('selected_user_id')
-    if selected_user_id:
-        try:
-            current_user = User.objects.get(id=selected_user_id)
-        except User.DoesNotExist:
-            current_user = User.objects.first()
-    else:
-        current_user = User.objects.first()
-
-    # Check if user is admin
-    if current_user and current_user.is_admin():
-        try:
-            upload = AssumptionUpload.objects.get(id=upload_id)
-            upload.delete()
-        except AssumptionUpload.DoesNotExist:
-            pass
+    # @admin_required has already checked the logged-in user's role; the
+    # selected (acting) user is irrelevant to this global action.
+    AssumptionUpload.objects.filter(id=upload_id).delete()
 
     return redirect('assumptions')
 
@@ -1513,18 +1521,29 @@ def download_portfolio_csv(request, portfolio_id):
         total_target_pct += category_item.get('target_pct', 0)
         total_difference += category_item.get('difference', 0)
 
+    def money(amount):
+        return f"${amount:.2f}" if amount >= 0 else f"-${abs(amount):.2f}"
+
     # Write empty row before total
     writer.writerow([])
 
-    # Write total row
+    # The categories add up to the invested total (the allocation base). As on
+    # the portfolio page, pending activity and unmapped negative positions are
+    # listed separately and the account total includes them.
     writer.writerow([
-        'Total Portfolio',
+        'Invested Total',
         '',
-        f"${total_current:.2f}",
+        money(total_current),
         '100.00%',
         f"{total_target_pct:.2f}%",
-        f"${total_difference:.2f}" if total_difference >= 0 else f"-${abs(total_difference):.2f}"
+        money(total_difference),
     ])
+    for label, key in (('Pending Activity (not allocated)', 'pending_total'),
+                       ('Unmapped Negative Balance (not allocated)', 'unmapped_negative_total')):
+        if analysis_data.get(key):
+            writer.writerow([label, '', money(analysis_data[key]), '', '', ''])
+    writer.writerow([
+        'Total Portfolio Value', '', money(float(analysis_data.get('total_value', 0))), '', '', ''])
 
     response = HttpResponse(output.getvalue(), content_type='text/csv')
     filename = f"{portfolio.name}_analysis.csv"
@@ -2097,6 +2116,7 @@ def delete_user(request, user_id):
     return redirect('settings')
 
 
+@sensitive_post_parameters('client_secret')
 @admin_required
 def identity_provider_detail(request, provider_id=None):
     """Add or edit an identity provider configuration."""
@@ -2375,7 +2395,14 @@ def modeling_view(request):
             errors.append("Cannot run simulation: Portfolio is missing birth year or retirement age. "
                         "Please configure these on the Portfolio page.")
 
-        if balance_info['total_balance'] <= 0:
+        if balance_info['total_balance'] < 0:
+            # Margin debit or pending activity outweighs the holdings; the
+            # simulation never starts from a negative balance.
+            errors.append(
+                f"Cannot run simulation: the account total is "
+                f"-${abs(balance_info['total_balance']):,.2f} after pending activity and "
+                f"unmapped negative balances. The simulation needs a positive starting balance.")
+        elif balance_info['total_balance'] == 0:
             errors.append("Cannot run simulation: Portfolio has no balance. "
                         "Please upload account positions on the Accounts page.")
 
@@ -2791,5 +2818,6 @@ def nysaves_import_submit(request):
         'matched': result['matched'],
         'unmatched': result['unmatched'],
         'errors': result['errors'],
+        'warnings': result.get('warnings', []),
         'upload_id': str(result['upload'].id),
     }))

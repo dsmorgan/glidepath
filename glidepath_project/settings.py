@@ -3,6 +3,7 @@ import re
 import warnings
 from pathlib import Path
 
+from cryptography.fernet import Fernet
 from django.core.exceptions import ImproperlyConfigured
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -49,6 +50,39 @@ if not SECRET_KEY:
     if not DEBUG:
         raise ImproperlyConfigured('GLIDEPATH_SECRET_KEY must be set when GLIDEPATH_DEBUG is false.')
     SECRET_KEY = 'django-insecure-replace-this'
+
+# Fernet keys that encrypt stored secrets (OIDC client secrets, market-data API
+# keys) at rest; see glidepath_app/encryption.py. Comma-separated: the first key
+# encrypts and every key decrypts, so you rotate by putting a new key first and
+# running `manage.py reencrypt_secrets`. Kept separate from SECRET_KEY, which
+# signs sessions and may rotate without making stored secrets unreadable.
+#
+# Production refuses to start without it. A missing key leaves two bad choices,
+# storing plaintext or encrypting under a public key, and the app can't check
+# whether secrets exist before the database is up, so the key is simply
+# required, like SECRET_KEY. Development falls back to a public, fixed key and
+# logs a warning on first use, so runserver and the tests need no setup.
+ENCRYPTION_KEYS = _env_list('GLIDEPATH_ENCRYPTION_KEY')
+if not ENCRYPTION_KEYS and not DEBUG:
+    raise ImproperlyConfigured(
+        'GLIDEPATH_ENCRYPTION_KEY must be set when GLIDEPATH_DEBUG is false. Generate one with: '
+        'python3 -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())"'
+    )
+
+
+def _check_encryption_keys(keys: list[str]) -> None:
+    for position, key in enumerate(keys, start=1):
+        try:
+            Fernet(key)
+        except ValueError:
+            # `from None` keeps the key itself out of the traceback.
+            raise ImproperlyConfigured(
+                f'GLIDEPATH_ENCRYPTION_KEY entry {position} is not a valid key: it must be '
+                '32 random bytes in URL-safe base64 (see .env.example).'
+            ) from None
+
+
+_check_encryption_keys(ENCRYPTION_KEYS)
 
 # Development defaults to loopback only. Never default to '*': the bookmarklet
 # submit URL and the OIDC redirect_uri are built from request.get_host(), so an
@@ -131,11 +165,23 @@ DATABASES = {
 
 STATIC_URL = 'static/'
 STATIC_ROOT = BASE_DIR / 'staticfiles'
-# Serve straight from the app's static/ directories, so the image works without
-# a collectstatic step. A production image that runs collectstatic can drop this.
-WHITENOISE_USE_FINDERS = True
+# collectstatic also writes a gzipped copy of each file, which WhiteNoise serves
+# to browsers that accept it. Not the Manifest variant: hashed file names would
+# make any {% static %} reference to a missing file a 500 with DEBUG off, and
+# chart.min.js points at a source map that isn't shipped.
+STORAGES = {
+    'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
+    'staticfiles': {'BACKEND': 'whitenoise.storage.CompressedStaticFilesStorage'},
+}
+# The production image runs collectstatic at build time and sets
+# GLIDEPATH_STATIC_COLLECTED=1, so it serves only the collected (and compressed)
+# files. Everywhere else, including a source checkout bind-mounted with DEBUG
+# off, WhiteNoise serves straight from the apps' static/ directories, so an
+# empty or stale staticfiles/ in a checkout never hides a file. The marker is
+# set by the image, not by .env.
+WHITENOISE_USE_FINDERS = DEBUG or not _env_bool('GLIDEPATH_STATIC_COLLECTED', False)
 # WhiteNoise warns on every start while STATIC_ROOT doesn't exist, which is the
-# normal state until an image runs collectstatic.
+# normal state outside the production image.
 warnings.filterwarnings(
     'ignore', message=f'No directory at: {re.escape(str(STATIC_ROOT))}', category=UserWarning,
 )

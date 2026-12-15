@@ -31,7 +31,8 @@ glidepath/
 │   ├── views.py             # View logic (upload, export, charting)
 │   ├── services.py          # Business logic (import/export)
 │   ├── forms.py             # Form definitions
-│   ├── tests.py             # Unit tests
+│   ├── health.py            # Public /healthz (database check, no data)
+│   ├── tests.py             # Unit tests (plus test_config.py, test_health.py)
 │   ├── migrations/          # Database migrations
 │   ├── templates/           # HTML templates
 │   ├── static/              # Static assets
@@ -41,6 +42,10 @@ glidepath/
 ├── scripts/                 # Administration scripts
 │   ├── manage_user.sh       # User management wrapper script
 │   └── README.md            # Scripts documentation
+├── Dockerfile               # Stages: build (deps), dev (docker-compose.yml), prod (default)
+├── docker-compose.yml       # Development: source bind-mounted, migrates on start
+├── compose.prod.yml         # Production: prod image, gunicorn, DB on a named volume
+├── gunicorn.conf.py         # gunicorn settings for the prod image
 └── manage.py                # Django management script
 ```
 
@@ -316,9 +321,11 @@ time_window = current_year - year_born - age      # age = retirement_age OR enro
 - **Portfolio create/edit** — an account-type selector toggles retirement (Year Born + Retirement Age) vs education (Year Born + Enrollment Age + funding fields); initial visibility is rendered server-side from `account_type`.
 
 #### Management commands
-- `refresh_fund_prices` — manually refresh virtual-fund prices for active providers (schedulable via cron/queue; no scheduled job ships by default).
+- `refresh_fund_prices` — refresh virtual-fund prices for active providers; exits non-zero when a provider fails or has active funds but updated none. `run_scheduler` runs it nightly.
 - `verify_compositions` — audit that every VirtualFund's composition sums to 100%.
-- `capture_year_end_values` — snapshot each account's latest-upload value into `HistoricalValue` for a year (default: last year; never overwrites). Run in early January or via cron.
+- `capture_year_end_values` — snapshot each account's year-end value into `HistoricalValue` for a year (default: last year; never overwrites). Uploads are position exports valued on the upload day, so per account it uses the usable upload closest to midnight Jan 1 (newest on/before Dec 31, or earliest January one if closer; blank/≤0/unparseable totals fall through to the next-closest). `run_scheduler` runs it Jan 8–21: until Jan 20 it skips accounts whose best upload is >7 days away (waiting); Jan 21, `--final` or `--year` record the best available. Exits non-zero when it recorded a gap over 7 days.
+- `backup_db` / `restore_db` — verified SQLite online backups with retention (snapshot + integrity check in a `.staging` file next to the DB, then a hash-verified byte copy to the backup dir, so SQLite never opens files on the share), and restore (keeps the current DB as `.pre-restore-<time>Z`, raw bytes if it is corrupt). See README "Backing up the database".
+- `run_scheduler` — the sidecar job loop (backup, clearsessions, year-end capture, price refresh); each job runs as a `manage.py` child process with a time limit. See README "Scheduled jobs".
 
 ### History & Benchmarks (year-end series)
 
@@ -378,9 +385,19 @@ Everything is **yearly, valued as of Dec 31** — one value per year per series.
 
 ## Common Development Commands
 
+`docker-compose.yml` is the development setup: it builds the Dockerfile's `dev`
+stage, mounts the checkout at `/app`, and migrates on every start. The
+production setup is `compose.prod.yml` (the `prod` stage: gunicorn as UID
+10001, static files collected at build time, database on the
+`glidepath-prod_glidepath-data` volume, migrations only as an explicit release
+step). It runs as its own compose project (`name: glidepath-prod`), so it never
+touches the dev container; see "Running in production" in README.md.
+
 ```bash
-# Start development server (with auto-reload and migrations)
-docker-compose up --build
+# Start development server (with auto-reload and migrations). --force-recreate
+# matters under podman-compose, which otherwise keeps the old container (and
+# image) when only the image changed.
+docker-compose up --build --force-recreate
 
 # Access the app at http://localhost:8000/
 
@@ -401,6 +418,12 @@ docker-compose run --rm web python manage.py shell
 
 # View SQL for a migration
 docker-compose run --rm web python manage.py sqlmigrate glidepath_app [migration_number]
+
+# Build and smoke-test the production image locally
+GLIDEPATH_BUILD_COMMIT=$(git rev-parse --short HEAD) docker compose -f compose.prod.yml build
+docker compose -f compose.prod.yml run --rm web python manage.py migrate
+docker compose -f compose.prod.yml up -d --force-recreate
+curl -H 'Host: localhost' http://127.0.0.1:8000/healthz   # needs localhost in GLIDEPATH_ALLOWED_HOSTS
 ```
 
 ## User Administration
@@ -517,6 +540,10 @@ gt-retire-age,lt-retire-age,Stocks,Bonds,Stocks:Large Cap,Stocks:Small Cap
 - The `upload_rules` view detects HTMX requests and returns partial HTML (`rules.html`) instead of full page
 - This enables dynamic rule list updates without full page reloads
 
+## Version
+
+`__version__` lives in `glidepath_project/__init__.py` (bumped by the release recipe, tagged `vX.Y.Z`). The build commit comes from `GLIDEPATH_BUILD_COMMIT`, else `.git` at the project root (read without git); `glidepath_app/version_info.py` caches it, and the `glidepath_version` context processor shows it only to signed-in users (nav brand title, Settings footer).
+
 ## Testing Strategy
 
 Tests in `glidepath_app/tests.py`:
@@ -542,7 +569,9 @@ Multi-account-type / 529 coverage (same file):
 - **HistoryTests** — year-end value XOR constraint and account-beats-symbol precedence, cash-flow attribution, flow-adjusted benchmark math, History page CRUD + admin-only benchmark gating, `capture_year_end_values` window/idempotency, chart-payload XSS hardening
 - **ChartPayloadXssTests** — every chart payload (portfolios, rules, assumptions, modeling, 529 dashboard) renders via `|json_script`; a `</script>` account number cannot break out
 - **InlineHandlerXssTests** — user data reaches inline `on*=` handlers only through `data-*` attributes (portfolio create/edit account numbers, fund tickers, benchmark names), and the funds sort/order query params are whitelisted
+- **HealthzTests** (`test_health.py`) — `/healthz` is public, returns only `ok`, works with DEBUG off, still enforces ALLOWED_HOSTS, and returns 503 without detail when the database is unreadable or unmigrated
 - **SessionHardeningTests** — session-key cycling on password and OIDC login, disabled/deleted users logged out, demoted admins get 403, the middleware/context-processor path adds only one user query (views that call `_acting_user` still load the user again), admin-only `select_user` with same-site Referer redirects
+- **VersionInfoTests** — `GLIDEPATH_BUILD_COMMIT` wins, `.git` HEAD parsing (loose ref, packed-refs, detached, gitdir pointer) without running git, nav title + Settings line for signed-in users only, none on the login page
 
 Run tests with: `docker-compose run --rm web python manage.py test`
 
@@ -550,8 +579,36 @@ Run tests with: `docker-compose run --rm web python manage.py test`
 
 - Uses SQLite for development (configured in `settings.py`)
 - Database file: `db.sqlite3` (created automatically)
-- Migrations applied automatically on container startup
+- Migrations apply automatically on container startup in development (`docker-compose.yml`) only. The production image never migrates on start: back up, then run `podman compose -f compose.prod.yml run --rm web python manage.py migrate`
+- Production keeps the database at `/data/db.sqlite3` on the named volume `glidepath-prod_glidepath-data` (`GLIDEPATH_DB_PATH`, set by the image and `compose.prod.yml`)
 - For resetting: Remove `db.sqlite3` and restart container
+
+## Stored Secrets (encryption at rest)
+
+`IdentityProvider.client_secret` and the four `APISettings` API keys are
+`EncryptedTextField`s (`glidepath_app/fields.py`). The column holds
+`enc:<Fernet token>` (or `''` when empty); Python sees the plaintext as
+`encryption.Secret`, a `str` whose `repr` is redacted (`str()` and f-strings
+still give the value).
+
+- Keys: `settings.ENCRYPTION_KEYS` from `GLIDEPATH_ENCRYPTION_KEY`
+  (comma-separated; first encrypts, all decrypt). Required when
+  `GLIDEPATH_DEBUG=false`. Without a key (development), values are written as
+  `enc-dev:` under a public key, with a log warning and a Settings banner; once
+  a key is set they are unreadable until
+  `manage.py reencrypt_secrets --from-development-key`.
+- A value no key decrypts loads as `UnreadableSecret` (equals `''`). Values
+  read from the database (`Secret.stored`) are written back as the same
+  ciphertext; only newly assigned values are encrypted. `dumpdata` emits
+  ciphertext, and `loaddata` keeps `enc:`/`enc-dev:` values as-is.
+- Forms: use `SecretField` + `SecretFieldsMixin` (`forms.py`) and the
+  `_secret_input.html` partial. Never render a stored secret into HTML: empty
+  input keeps the stored value, `clear_<name>` empties it.
+- Don't filter on encrypted fields (fresh IV per write, lookups never match).
+- Migration 0032 (self-contained; doesn't import `encryption.py`) encrypts
+  existing plaintext; `manage.py reencrypt_secrets` re-encrypts after a key
+  rotation, all or nothing. Tests: `glidepath_app/test_secrets.py`.
+- `User.import_token` is not encrypted yet (issue #104, waits on the auth ADR).
 
 ## Database Schema Changes (Recent Updates)
 
@@ -678,6 +735,7 @@ After successful authentication:
   - `/auth/idp/*/oidc/login/` - OAuth login initiation
   - `/auth/idp/*/oidc/callback/` - OAuth callback handler
   - `/import/nysaves/submit/` - token-authenticated bookmarklet import (auths via `User.import_token`, not the session)
+  - `/healthz` - health check for uptime monitors; returns `ok` or 503 and nothing else (no version, no data)
 - Checks for `user_id` in session, then loads that `User` on every request (one query in
   the middleware; views that call `_acting_user` or `User.objects.get` still load it again):
   a missing or disabled user has the session flushed and is redirected to login, and
