@@ -246,3 +246,78 @@ class ExcludedBalanceDisplayTests(TestCase):
         self.assertEqual(info["total_balance"], 8000.0)
         self.assertEqual(info["unmapped_negative_total"], -1500.0)
         self.assertIn("MARGINCASH", [p["symbol"] for p in info["unmapped_positions"]])
+
+
+class ExcludedBalancesOutweighHoldingsTests(TestCase):
+    """Margin debit and pending activity larger than the holdings: the account
+    total is negative, but the holdings are still analyzed and the excluded
+    amounts are still shown."""
+
+    def setUp(self):
+        self.user = User.objects.create(username="neg", email="neg@example.com")
+        _login(self.client, self.user)
+
+    def _page(self, pf):
+        return self.client.get(reverse("portfolios"), {"portfolio": str(pf.id)}).content.decode()
+
+    def test_holdings_are_analyzed_when_account_total_is_negative(self):
+        pf = build_portfolio(self.user, [
+            ("LC", "Large Cap", 600, True),
+            ("GV", "Govt", 400, True),
+            ("PendingActivity", None, -100, False),
+            ("MARGINCASH", None, -2500, False),
+        ])
+        content = self._page(pf)
+        self.assertIn("Allocation Breakdown", content)
+        self.assertNotIn("lack value information", content)
+        self.assertIn("Includes -$100.00 pending activity", content)
+        self.assertIn("Includes -$2,500.00 unmapped negative balance", content)
+        self.assertEqual(_json_script(content, "analysis-account-total"), -1600.0)
+
+    def test_excluded_balances_shown_without_holdings(self):
+        pf = build_portfolio(self.user, [
+            ("LC", "Large Cap", 0, True),
+            ("MARGINCASH", None, -2500, False),
+        ])
+        content = self._page(pf)
+        self.assertIn("lack value information", content)
+        self.assertIn("Includes -$2,500.00 unmapped negative balance", content)
+
+    def test_negative_amounts_use_one_format(self):
+        pf = build_portfolio(self.user, [
+            ("LC", "Large Cap", 6000, True),
+            ("GV", "Govt", 4000, True),
+            ("PendingActivity", None, -1500, False),
+            ("MARGINCASH", None, -1500, False),
+        ])
+        content = self._page(pf)
+        self.assertNotIn("$-", content)
+        self.assertIn("Includes -$1,500.00 pending activity", content)
+        resp = self.client.get(reverse("modeling"), {"portfolio": str(pf.id)})
+        modeling = resp.content.decode()
+        self.assertNotIn("$-", modeling)
+        self.assertIn("Includes -$1,500.00 unmapped negative balance", modeling)
+
+    def test_monte_carlo_refuses_a_negative_account_total(self):
+        pf = build_portfolio(self.user, [
+            ("LC", "Large Cap", 600, True),
+            ("MARGINCASH", None, -2500, False),
+        ])
+        resp = self.client.post(reverse("modeling"), {
+            "portfolio": str(pf.id), "annual_contribution": "0",
+            "withdrawal_mode": "percent", "withdrawal_amount": "4.0",
+            "inflation_rate": "3.0", "expected_lifespan": "95",
+            "pessimistic_percentile": "30", "optimistic_percentile": "70",
+        })
+        self.assertIsNone(resp.context["simulation_results"])
+        self.assertTrue(any("-$1,900.00" in e and "positive starting balance" in e
+                            for e in resp.context["errors"]), resp.context["errors"])
+
+    def test_monte_carlo_never_starts_below_zero(self):
+        from .monte_carlo import run_monte_carlo_simulation
+        pf = build_portfolio(self.user, [
+            ("LC", "Large Cap", 600, True),
+            ("MARGINCASH", None, -2500, False),
+        ])
+        with self.assertRaises(ValueError):
+            run_monte_carlo_simulation(pf, 0, "percent", 4.0, 0.03, end_age=95)

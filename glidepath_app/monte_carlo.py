@@ -107,6 +107,12 @@ def run_monte_carlo_simulation(
     # Get current portfolio state
     analysis = get_portfolio_analysis(portfolio)
     starting_balance = float(analysis.get('total_value', 0))
+    if starting_balance < 0:
+        # The account total can be negative when margin debit or pending
+        # activity outweighs the holdings; never simulate from below zero.
+        raise ValueError(
+            f"Starting balance is negative ({starting_balance:,.2f}); "
+            "the simulation needs a positive starting balance.")
 
     # Calculate age information. years_to_retirement is 0 or negative for
     # someone already at or past retirement age; the simulation then draws down

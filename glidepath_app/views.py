@@ -2386,7 +2386,14 @@ def modeling_view(request):
             errors.append("Cannot run simulation: Portfolio is missing birth year or retirement age. "
                         "Please configure these on the Portfolio page.")
 
-        if balance_info['total_balance'] <= 0:
+        if balance_info['total_balance'] < 0:
+            # Margin debit or pending activity outweighs the holdings; the
+            # simulation never starts from a negative balance.
+            errors.append(
+                f"Cannot run simulation: the account total is "
+                f"-${abs(balance_info['total_balance']):,.2f} after pending activity and "
+                f"unmapped negative balances. The simulation needs a positive starting balance.")
+        elif balance_info['total_balance'] == 0:
             errors.append("Cannot run simulation: Portfolio has no balance. "
                         "Please upload account positions on the Accounts page.")
 

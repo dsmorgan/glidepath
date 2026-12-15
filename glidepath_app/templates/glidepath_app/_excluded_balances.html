@@ -1,0 +1,23 @@
+{% load money %}
+{# Amounts in the account total but not in the allocation base (#118). #}
+{% if analysis_data.pending_activity %}
+<div class="mt-6 bg-amber-50 border border-amber-300 rounded-lg p-4 text-sm text-amber-900">
+    <p class="font-semibold mb-2">Includes {{ analysis_data.pending_total|dollars }} pending activity (not allocated or rebalanced)</p>
+    <ul>
+        {% for p in analysis_data.pending_activity %}
+        <li class="font-mono">{{ p.account_number }} &middot; {{ p.ticker }}: {{ p.value|dollars }}</li>
+        {% endfor %}
+    </ul>
+</div>
+{% endif %}
+
+{% if analysis_data.unmapped_negative %}
+<div class="mt-6 bg-amber-50 border border-amber-300 rounded-lg p-4 text-sm text-amber-900">
+    <p class="font-semibold mb-2">Includes {{ analysis_data.unmapped_negative_total|dollars }} unmapped negative balance (not allocated or rebalanced)</p>
+    <ul>
+        {% for p in analysis_data.unmapped_negative %}
+        <li class="font-mono">{{ p.account_number }} &middot; {{ p.ticker }}: {{ p.value|dollars }}</li>
+        {% endfor %}
+    </ul>
+</div>
+{% endif %}
