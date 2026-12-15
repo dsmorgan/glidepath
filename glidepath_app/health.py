@@ -27,7 +27,12 @@ def healthz(request):
             cursor.execute('SELECT 1 FROM django_migrations LIMIT 1')
             if cursor.fetchone() is None:
                 raise DatabaseError('django_migrations is empty')
-    except DatabaseError:
-        logger.exception('Health check failed: database unavailable')
-        return HttpResponse('unavailable\n', status=503, content_type='text/plain')
+    except DatabaseError as exc:
+        # One line per failed probe, no traceback: a monitor polls every minute.
+        logger.error('Health check failed: database unavailable: %s', exc)
+        response = HttpResponse('unavailable\n', status=503, content_type='text/plain')
+        # Skip Django's own "Service Unavailable" ERROR line from django.request
+        # for the same failure.
+        response._has_been_logged = True
+        return response
     return HttpResponse('ok\n', content_type='text/plain')

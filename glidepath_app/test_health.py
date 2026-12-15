@@ -55,18 +55,26 @@ class HealthzTests(TestCase):
     def test_database_failure_returns_503_without_detail(self):
         with mock.patch("glidepath_app.health.connection.cursor",
                         side_effect=DatabaseError("unable to open /secret/path/db.sqlite3")), \
-                self.assertLogs("glidepath_app.health", level="ERROR"), \
-                self.assertLogs("django.request", level="ERROR"):
+                self.assertLogs("glidepath_app.health", level="ERROR"):
             response = self.client.get(self.url)
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.content, b"unavailable\n")
+
+    def test_failure_logs_one_line_without_traceback(self):
+        with mock.patch("glidepath_app.health.connection.cursor",
+                        side_effect=DatabaseError("disk I/O error")), \
+                self.assertNoLogs("django.request"), \
+                self.assertLogs("glidepath_app.health", level="ERROR") as logs:
+            self.client.get(self.url)
+        self.assertEqual(len(logs.records), 1)
+        self.assertIsNone(logs.records[0].exc_info)
+        self.assertIn("disk I/O error", logs.records[0].getMessage())
 
     def test_unmigrated_database_returns_503(self):
         with mock.patch("glidepath_app.health.connection.cursor") as cursor:
             cursor.return_value.__enter__.return_value.execute.side_effect = DatabaseError(
                 "no such table: django_migrations")
-            with self.assertLogs("glidepath_app.health", level="ERROR"), \
-                    self.assertLogs("django.request", level="ERROR"):
+            with self.assertLogs("glidepath_app.health", level="ERROR"):
                 response = self.client.get(self.url)
         self.assertEqual(response.status_code, 503)
 
