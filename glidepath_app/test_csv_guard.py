@@ -142,7 +142,6 @@ class NysavesWarningDetailTests(TestCase):
             f"N-1,Kid,{self.fund.name},1000000000,1000000000,\n"
             f"N-2,Kid,{self.fund.name},5,1,\n")
         resp = self.client.post(reverse("accounts"), {
-            "upload_type": "nysaves",
-            "file": SimpleUploadedFile("n.csv", csv_text.encode(), content_type="text/csv")})
+            "files": SimpleUploadedFile("n.csv", csv_text.encode(), content_type="text/csv")}, follow=True)
         self.assertContains(resp, "Correct Units or Unit Price")
         self.assertNotContains(resp, "Refresh prices")

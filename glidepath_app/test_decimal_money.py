@@ -232,9 +232,8 @@ class ImportTests(TestCase):
     def test_accounts_page_warns_about_unreadable_values(self):
         _login(self.client, self.user)
         resp = self.client.post(reverse("accounts"), {
-            "upload_type": "fidelity",
-            "file": SimpleUploadedFile("f.csv", FIDELITY_CSV.encode(), content_type="text/csv"),
-        })
+            "files": SimpleUploadedFile("f.csv", FIDELITY_CSV.encode(), content_type="text/csv"),
+        }, follow=True)
         self.assertContains(resp, "1 position(s) have a blank or unreadable value")
         self.assertContains(resp, "BBB (value &quot;--&quot;)")
 
