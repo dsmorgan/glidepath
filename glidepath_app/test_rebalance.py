@@ -112,7 +112,8 @@ class CappedSellTests(TestCase):
         self.assertEqual(rb["total_sells"], rb["total_buys"])
         self.assertTrue(rb["net_balanced"])
 
-    def test_negative_account_balance_is_never_sold(self):
+    def test_negative_account_balance_is_never_sold_regression_guard(self):
+        # Guard only: passed before the capping fix too.
         rb = self._run([
             _cat("S1", "Stocks", 300.0, 0.0, [("A1", 400.0), ("A2", -100.0)]),
             _cat("B1", "Bonds", 100.0, 40.0, [("A1", 100.0)]),
@@ -153,3 +154,48 @@ class SplitRoundingTests(TestCase):
         self.assertEqual(sum(parts), Decimal("10.00"))
         subtotals = [Decimal(str(c["subtotal"])) for c in a["category_details"]]
         self.assertEqual(sum(subtotals), Decimal("10.00"))
+
+
+class SplitToCentsTests(TestCase):
+    def _check(self, total, portions):
+        from .account_services import _split_to_cents
+        parts = _split_to_cents(Decimal(total), [Decimal(p) for p in portions])
+        self.assertEqual(sum(parts), Decimal(total))
+        self.assertTrue(all(p >= 0 for p in parts))
+        return parts
+
+    def test_portions_summing_to_98_percent(self):
+        self.assertEqual(self._check("1000.00", ["580", "400"]),
+                         [Decimal("591.84"), Decimal("408.16")])
+
+    def test_portions_summing_to_102_percent(self):
+        self._check("1000.00", ["600", "420"])
+
+    def test_zero_portions(self):
+        self._check("5.00", ["0", "0"])
+
+    def test_half_cent_holding_agrees_with_total(self):
+        # A $10.005 units-only holding is rounded once, then split.
+        from .models import FundProvider
+        user = User.objects.create(username="hc", email="hc@example.com")
+        rs = import_glidepath_rules(SimpleUploadedFile("r.csv", (
+            "gt-retire-age,lt-retire-age,Stocks,Bonds,Stocks:Large Cap,Bonds:Govt\n"
+            "-100,100,50,50,50,50\n").encode(), content_type="text/csv"))
+        vf = VirtualFund.objects.create(provider=FundProvider.objects.create(name="P", slug="p"),
+                                        name="Half", slug="half")
+        for i, cat in enumerate(["Large Cap", "Govt"], start=1):
+            VirtualFundComposition.objects.create(
+                virtual_fund=vf, asset_category=AssetCategory.objects.get(name=cat),
+                percentage=Decimal("50"), preference=i)
+        upload = AccountUpload.objects.create(user=user, file_datetime="x", upload_type="nysaves",
+                                              filename="n.csv", entry_count=1)
+        AccountPosition.objects.create(upload=upload, account_number="N1", symbol="half",
+                                       description="", quantity="1", current_value="10.005",
+                                       virtual_fund=vf)
+        pf = Portfolio.objects.create(user=user, name="hc", account_type="retirement",
+                                      ruleset=rs, year_born=1990, retirement_age=65)
+        PortfolioItem.objects.create(portfolio=pf, account_number="N1", symbol="half")
+        a = get_portfolio_analysis(pf)
+        parts = [Decimal(str(s["value"])) for c in a["category_details"] for s in c["symbols"]]
+        self.assertEqual(sum(parts), Decimal(str(a["total_value"])))
+        self.assertEqual(sum(parts), Decimal("10.01"))

@@ -577,14 +577,19 @@ def explode_virtual_fund(virtual_fund, value: Decimal, quantity: Decimal) -> lis
 
 
 def _split_to_cents(total: Decimal, portions: list) -> list:
-    """Round `portions` to whole cents so they sum exactly to `total` rounded to cents.
+    """Split `total` into whole-cent parts proportional to `portions`.
 
-    Largest-remainder method: round every portion down, then give the leftover
-    cents to the portions with the largest fractional remainders.
+    The portions are first scaled so they sum to `total`, then rounded with the
+    largest-remainder method, so the result always sums exactly to `total`
+    rounded to cents, whatever the raw portions add up to.
     """
     cent = Decimal('0.01')
     target = int((total / cent).to_integral_value(rounding=ROUND_HALF_UP))
-    scaled = [p / cent for p in portions]
+    portion_sum = sum(portions, Decimal('0'))
+    if portion_sum == 0:
+        scaled = [Decimal(target) if i == 0 else Decimal(0) for i in range(len(portions))]
+    else:
+        scaled = [p / portion_sum * target for p in portions]
     floors = [int(x.to_integral_value(rounding=ROUND_FLOOR)) for x in scaled]
     leftover = target - sum(floors)
     order = sorted(range(len(portions)), key=lambda i: scaled[i] - floors[i], reverse=True)
@@ -715,7 +720,9 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
     category_details = {}  # class_name:category_name -> {'total': value, 'symbols': [...]}
 
     for (account_number, symbol), account_data in symbol_account_data.items():
-        value = account_data['value']
+        # Round each holding to whole cents once, so the parts shown and the
+        # total are built from the same figure.
+        value = account_data['value'].quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
         quantity = account_data['quantity']
 
         # Update total value tracking for ticker
@@ -1145,6 +1152,10 @@ def _plan_sell(category_details: list, category_name: str, asset_class_name: str
         sell_from_account = min(remaining, balance)
         allocations.append({'account_number': account_number, 'amount': sell_from_account})
         remaining -= sell_from_account
+    if remaining > 0:
+        logger.warning(
+            "Rebalance sell of %s:%s capped by holdings: requested %d cents, sold %d",
+            asset_class_name, category_name, amount_cents, amount_cents - remaining)
     return allocations, funds, amount_cents - remaining
 
 
