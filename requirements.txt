@@ -4,7 +4,7 @@ gunicorn>=27,<28
 
 # Financial data libraries
 yfinance>=0.2.40,<0.3
-pandas>=2.2,<3
+pandas>=2.3.3,<3
 numpy<3
 lxml[html_clean]>=4.9.0,<7
 beautifulsoup4>=4.12.0,<5
