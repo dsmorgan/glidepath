@@ -1233,10 +1233,10 @@ def history_csv_template(request):
     """Serve a downloadable starter CSV for history batch uploads."""
     content = (
         "Year,Type,Account Number,Symbol,Label,Amount\n"
-        "2023,value,224191631,,,150000.00\n"
+        "2023,value,X12345678,,,150000.00\n"
         "2023,value,,VTI,,25000.00\n"
         "2023,value,X12345678,VXUS,,8000.00\n"
-        "2023,contribution,224191631,,Annual contribution,6500\n"
+        "2023,contribution,X12345678,,Annual contribution,6500\n"
         "2024,withdrawal,NYS-001,,Fall 2024 semester,15000\n"
     )
     response = HttpResponse(content, content_type="text/csv")
