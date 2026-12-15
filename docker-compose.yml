@@ -2,21 +2,24 @@
 # The `:Z` on the app volume is an SELinux relabel, required on SELinux hosts
 # (Fedora/RHEL/CentOS) for podman to access the bind mount. It is a no-op on
 # non-SELinux hosts and is ignored by Docker Desktop.
+#
+# Settings come from a `.env` file next to this file (see .env.example). With no
+# .env the app runs in development mode.
 services:
   web:
     build: .
-    # Published on loopback only. Expose the app through an HTTPS reverse proxy,
-    # never directly: Django trusts the proxy's X-Forwarded-Proto header.
+    # Published on loopback by default. Behind an HTTPS reverse proxy, keep it
+    # that way: Django trusts the proxy's X-Forwarded-Proto header. Set
+    # GLIDEPATH_BIND=0.0.0.0 only for plain-http LAN access in development.
     ports:
-      - "127.0.0.1:8000:8000"
+      - "${GLIDEPATH_BIND:-127.0.0.1}:8000:8000"
     volumes:
       - .:/app:Z
-    # With no environment the app runs in development mode (DEBUG on). For a
-    # deployment, set these (see .env.example), for example through `env_file: .env`:
-    # environment:
-    #   GLIDEPATH_DEBUG: "false"
-    #   GLIDEPATH_SECRET_KEY: "<50+ random characters>"
-    #   GLIDEPATH_ALLOWED_HOSTS: "glidepath.example.com"
-    #   GLIDEPATH_CSRF_TRUSTED_ORIGINS: "https://glidepath.example.com"
-    #   GLIDEPATH_DB_PATH: "/data/db.sqlite3"
-    #   GLIDEPATH_HSTS_SECONDS: "0"
+    # Empty values mean "use the default" (see settings.py).
+    environment:
+      GLIDEPATH_DEBUG: ${GLIDEPATH_DEBUG:-}
+      GLIDEPATH_SECRET_KEY: ${GLIDEPATH_SECRET_KEY:-}
+      GLIDEPATH_ALLOWED_HOSTS: ${GLIDEPATH_ALLOWED_HOSTS:-}
+      GLIDEPATH_CSRF_TRUSTED_ORIGINS: ${GLIDEPATH_CSRF_TRUSTED_ORIGINS:-}
+      GLIDEPATH_DB_PATH: ${GLIDEPATH_DB_PATH:-}
+      GLIDEPATH_HSTS_SECONDS: ${GLIDEPATH_HSTS_SECONDS:-}

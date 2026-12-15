@@ -10,7 +10,7 @@ from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from django.db import connection
 from django.db.backends.sqlite3.base import DatabaseWrapper
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, override_settings
 
 SETTINGS_PATH = Path(settings.BASE_DIR) / "glidepath_project" / "settings.py"
 
@@ -34,10 +34,32 @@ class EnvironmentSettingsTests(SimpleTestCase):
         s = load_settings({})
         self.assertTrue(s["DEBUG"])
         self.assertTrue(s["SECRET_KEY"])
-        self.assertEqual(s["ALLOWED_HOSTS"], ["localhost", "127.0.0.1"])
+        self.assertEqual(s["ALLOWED_HOSTS"], ["*"])
         self.assertEqual(s["CSRF_TRUSTED_ORIGINS"], [])
         self.assertEqual(s["DATABASES"]["default"]["NAME"], s["BASE_DIR"] / "db.sqlite3")
         self.assertNotIn("SESSION_COOKIE_SECURE", s)
+
+    def test_empty_variables_count_as_unset(self):
+        # docker-compose.yml passes every variable through as ${VAR:-}.
+        s = load_settings({name: "" for name in (
+            "GLIDEPATH_DEBUG", "GLIDEPATH_SECRET_KEY", "GLIDEPATH_ALLOWED_HOSTS",
+            "GLIDEPATH_CSRF_TRUSTED_ORIGINS", "GLIDEPATH_DB_PATH", "GLIDEPATH_HSTS_SECONDS",
+        )})
+        self.assertTrue(s["DEBUG"])
+        self.assertEqual(s["ALLOWED_HOSTS"], ["*"])
+        self.assertEqual(s["DATABASES"]["default"]["NAME"], s["BASE_DIR"] / "db.sqlite3")
+
+    def test_production_rejects_blank_secret_key(self):
+        with self.assertRaisesMessage(ImproperlyConfigured, "GLIDEPATH_SECRET_KEY"):
+            load_settings({**PROD_ENV, "GLIDEPATH_SECRET_KEY": "   "})
+
+    def test_production_rejects_empty_allowed_hosts(self):
+        with self.assertRaisesMessage(ImproperlyConfigured, "GLIDEPATH_ALLOWED_HOSTS"):
+            load_settings({**PROD_ENV, "GLIDEPATH_ALLOWED_HOSTS": " , "})
+
+    def test_non_integer_hsts_is_rejected(self):
+        with self.assertRaisesMessage(ImproperlyConfigured, "GLIDEPATH_HSTS_SECONDS"):
+            load_settings({**PROD_ENV, "GLIDEPATH_HSTS_SECONDS": "1 year"})
 
     def test_production_requires_secret_key(self):
         env = {k: v for k, v in PROD_ENV.items() if k != "GLIDEPATH_SECRET_KEY"}
@@ -97,3 +119,12 @@ class SqliteConnectionTests(SimpleTestCase):
                 self.assertEqual(raw.execute("PRAGMA journal_mode").fetchone()[0], "wal")
             finally:
                 raw.close()
+
+
+class StaticFilesTests(SimpleTestCase):
+    @override_settings(DEBUG=False)
+    def test_static_served_without_debug_or_login(self):
+        response = self.client.get("/static/glidepath_app/chart.min.js")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("javascript", response["Content-Type"])
+        response.close()
