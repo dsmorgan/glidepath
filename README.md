@@ -37,10 +37,14 @@ Glidepath allows users to:
 
 2. **Start the application**:
    ```bash
-   docker-compose up --build
+   docker-compose up --build --force-recreate
    ```
 
    The application will be available at `http://localhost:8000/`
+
+   Keep `--force-recreate` whenever you rebuild. podman-compose recreates a
+   container only when the compose file changes, so without it a rebuilt image
+   doesn't replace the running container.
 
    This is the development setup: it mounts your checkout into the container
    and applies database migrations automatically on every start. For a
@@ -168,18 +172,31 @@ proxy: `security.W004` (HSTS) and `security.W008` (HTTPS redirect).
   `gunicorn.conf.py`) as the non-root user `glidepath` (UID 10001).
 - Carries the code and the collected, compressed static files in the image. It
   mounts no source.
-- Keeps the database at `/data/db.sqlite3` on the named volume `glidepath-data`.
+- Keeps the database at `/data/db.sqlite3` on the named volume
+  `glidepath-prod_glidepath-data`.
 - Never runs migrations on start. You run them as a release step, after a
   backup.
 - Reads the same `.env` file, and treats an unset `GLIDEPATH_DEBUG` as `false`.
 
-Both compose files define the same `web` service on the same port, so run one
-or the other. An existing deployment that runs `docker-compose.yml` keeps its
-database in the checkout (`db.sqlite3`); `compose.prod.yml` doesn't see that
-file. Switching an existing deployment over needs its own steps, which aren't
-covered here.
+`compose.prod.yml` runs as its own compose project, `glidepath-prod`, so its
+commands never touch a container that `docker-compose.yml` started. Both
+publish port 8000, so you can't run both at once: starting one while the other
+runs fails with a port conflict.
 
-The examples use `podman compose`; `docker compose` works the same way.
+> **Warning:** podman-compose before 1.0.6 ignores the project name. With an
+> older version, `compose.prod.yml` takes over the development stack's `web`
+> container and replaces it with one on an empty database volume, and
+> `/healthz` still reports `ok` once you migrate. Run `podman compose version`
+> and upgrade podman-compose before you use `compose.prod.yml`.
+
+An existing deployment that runs `docker-compose.yml` keeps its database in the
+checkout (`db.sqlite3`), which `compose.prod.yml` doesn't see. Moving an
+existing deployment over needs its own steps, which aren't covered here.
+
+The examples use `podman compose`; `docker compose` works the same way. Always
+start with `up -d --force-recreate`: podman-compose recreates a container only
+when the compose file changes, so a plain `up -d` after a build keeps running
+the old image.
 
 #### First start
 
@@ -203,7 +220,7 @@ The examples use `podman compose`; `docker compose` works the same way.
    `GLIDEPATH_ALLOWED_HOSTS`; any other `Host` header gets HTTP 400:
 
    ```bash
-   podman compose -f compose.prod.yml up -d
+   podman compose -f compose.prod.yml up -d --force-recreate
    curl -H 'Host: glidepath.example.com' http://127.0.0.1:8000/healthz
    ```
 
@@ -221,15 +238,19 @@ GLIDEPATH_BUILD_COMMIT=$(git rev-parse --short HEAD) podman compose -f compose.p
 # Stop the app, then back up the database before migrating.
 podman compose -f compose.prod.yml stop web
 podman compose -f compose.prod.yml run --rm web python -c \
-  "import sqlite3, time; sqlite3.connect('/data/db.sqlite3').backup(sqlite3.connect(time.strftime('/data/pre-upgrade-%Y%m%d-%H%M%S.sqlite3')))"
+  "import sqlite3, time; sqlite3.connect('file:/data/db.sqlite3?mode=ro', uri=True).backup(sqlite3.connect(time.strftime('/data/pre-upgrade-%Y%m%d-%H%M%S.sqlite3')))"
 podman compose -f compose.prod.yml run --rm web python manage.py migrate
 
-podman compose -f compose.prod.yml up -d
+# --force-recreate starts the new image, not the old one.
+podman compose -f compose.prod.yml up -d --force-recreate
 curl -H 'Host: glidepath.example.com' http://127.0.0.1:8000/healthz
 ```
 
-The backup lands next to the database on the volume, so you can restore it if
-a migration goes wrong. It doesn't replace off-host backups.
+The backup opens the database read-only (`mode=ro`), so a wrong path fails
+with an error instead of backing up a new, empty database. The copy lands next
+to the database on the volume, so you can restore it if a migration goes
+wrong. It doesn't replace off-host backups, and the copies accumulate: one per
+upgrade. Delete old ones by hand for now.
 
 #### Database volume
 
@@ -377,7 +398,7 @@ If you encounter database errors:
 ```bash
 # Reset database (loses all data)
 rm -f db.sqlite3 db.sqlite3-wal db.sqlite3-shm
-docker-compose up --build
+docker-compose up --build --force-recreate
 ```
 
 ## Support

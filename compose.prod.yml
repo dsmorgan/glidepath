@@ -3,16 +3,26 @@
 # Reads the same .env as docker-compose.yml (see .env.example); set
 # GLIDEPATH_DEBUG=false, GLIDEPATH_SECRET_KEY, and GLIDEPATH_ALLOWED_HOSTS there.
 #
-# Both compose files define the same `web` service on the same port, so run one
-# or the other, not both. Every command names this file:
+# A project name of its own keeps this stack apart from docker-compose.yml,
+# which runs as the checkout directory's project: separate containers, and a
+# volume always named glidepath-prod_glidepath-data. Both publish port 8000, so
+# starting one while the other runs fails on the port. podman-compose before
+# 1.0.6 ignores `name:`; check `podman compose version`.
+#
+# Every command names this file:
 #
 #   GLIDEPATH_BUILD_COMMIT=$(git rev-parse --short HEAD) \
 #     podman compose -f compose.prod.yml build
 #   podman compose -f compose.prod.yml run --rm web python manage.py migrate
-#   podman compose -f compose.prod.yml up -d
+#   podman compose -f compose.prod.yml up -d --force-recreate
+#
+# --force-recreate matters: podman-compose recreates a container only when the
+# compose file changes, so without it `up -d` restarts the old image.
 #
 # Migrations never run on start: back up the database, then run the migrate
 # command above as a release step. README.md has the full upgrade steps.
+name: glidepath-prod
+
 services:
   web:
     build:

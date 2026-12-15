@@ -386,13 +386,16 @@ Everything is **yearly, valued as of Dec 31** — one value per year per series.
 `docker-compose.yml` is the development setup: it builds the Dockerfile's `dev`
 stage, mounts the checkout at `/app`, and migrates on every start. The
 production setup is `compose.prod.yml` (the `prod` stage: gunicorn as UID
-10001, static files collected at build time, database on the `glidepath-data`
-volume, migrations only as an explicit release step); see "Running in
-production" in README.md.
+10001, static files collected at build time, database on the
+`glidepath-prod_glidepath-data` volume, migrations only as an explicit release
+step). It runs as its own compose project (`name: glidepath-prod`), so it never
+touches the dev container; see "Running in production" in README.md.
 
 ```bash
-# Start development server (with auto-reload and migrations)
-docker-compose up --build
+# Start development server (with auto-reload and migrations). --force-recreate
+# matters under podman-compose, which otherwise keeps the old container (and
+# image) when only the image changed.
+docker-compose up --build --force-recreate
 
 # Access the app at http://localhost:8000/
 
@@ -417,7 +420,7 @@ docker-compose run --rm web python manage.py sqlmigrate glidepath_app [migration
 # Build and smoke-test the production image locally
 GLIDEPATH_BUILD_COMMIT=$(git rev-parse --short HEAD) docker compose -f compose.prod.yml build
 docker compose -f compose.prod.yml run --rm web python manage.py migrate
-docker compose -f compose.prod.yml up -d
+docker compose -f compose.prod.yml up -d --force-recreate
 curl -H 'Host: localhost' http://127.0.0.1:8000/healthz   # needs localhost in GLIDEPATH_ALLOWED_HOSTS
 ```
 
@@ -570,7 +573,7 @@ Run tests with: `docker-compose run --rm web python manage.py test`
 - Uses SQLite for development (configured in `settings.py`)
 - Database file: `db.sqlite3` (created automatically)
 - Migrations apply automatically on container startup in development (`docker-compose.yml`) only. The production image never migrates on start: back up, then run `podman compose -f compose.prod.yml run --rm web python manage.py migrate`
-- Production keeps the database at `/data/db.sqlite3` on a named volume (`GLIDEPATH_DB_PATH`, set by the image and `compose.prod.yml`)
+- Production keeps the database at `/data/db.sqlite3` on the named volume `glidepath-prod_glidepath-data` (`GLIDEPATH_DB_PATH`, set by the image and `compose.prod.yml`)
 - For resetting: Remove `db.sqlite3` and restart container
 
 ## Database Schema Changes (Recent Updates)
