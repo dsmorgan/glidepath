@@ -4,8 +4,9 @@ Usage:
     python manage.py restore_db --from /backups/glidepath-20261214T023000Z.sqlite3
     python manage.py restore_db --from FILE --to /tmp/scratch.sqlite3   # rehearsal
 
-Stop the web container first. The command keeps a copy of the current
-database as <name>.pre-restore-<time>Z before it replaces anything.
+Stop the web container and the scheduler first: the command can't detect an
+app that is running but idle. It keeps a copy of the current database as
+<name>.pre-restore-<time>Z before it replaces anything.
 """
 from pathlib import Path
 
@@ -13,6 +14,11 @@ from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 
 from glidepath_app import backup
+
+STOP_FIRST = (
+    "Stop the web and scheduler containers before you restore: restore_db "
+    "can't tell a stopped app from one that is running but idle."
+)
 
 
 class Command(BaseCommand):
@@ -23,17 +29,29 @@ class Command(BaseCommand):
         parser.add_argument("--to", dest="target",
                             help="Database file to replace (default: the configured database).")
         parser.add_argument("--force", action="store_true",
-                            help="Restore even if the database looks in use.")
+                            help="Restore even if the database looks in use or can't be "
+                                 "opened (for example, because it is corrupt).")
 
     def handle(self, *args, **options):
         target = Path(options["target"] or settings.DATABASES["default"]["NAME"])
         source = Path(options["source"])
         if source.resolve() == target.resolve():
             raise CommandError("The backup file and the target are the same file.")
-        if backup.database_in_use(target) and not options["force"]:
-            raise CommandError(
-                f"{target} looks in use. Stop the app (and the scheduler) first, "
-                "or pass --force if you are sure it is stopped.")
+        self.stdout.write(STOP_FIRST)
+
+        if not options["force"]:
+            state = backup.database_in_use(target)
+            if state is backup.STATE_UNKNOWN:
+                raise CommandError(
+                    f"{target} can't be opened as a SQLite database (it may be "
+                    "corrupt), so restore_db can't check whether it is in use. "
+                    "Stop the web and scheduler containers, then run again with "
+                    "--force. restore_db then keeps the current file's raw bytes "
+                    "(and any -wal/-shm files) as <name>.pre-restore-<time>Z.")
+            if state:
+                raise CommandError(
+                    f"{target} looks in use. Stop the web and scheduler containers "
+                    "first, or pass --force if you are sure they are stopped.")
         try:
             saved = backup.restore_backup(source, target)
             counts = backup.table_counts(target)
@@ -45,3 +63,6 @@ class Command(BaseCommand):
             self.stdout.write(f"Previous database saved as {saved}.")
         shown = {k: v for k, v in counts.items() if not k.startswith("django_")}
         self.stdout.write("Row counts: " + ", ".join(f"{k}={v}" for k, v in shown.items()))
+        self.stdout.write(
+            "Next: run `python manage.py migrate` (needed when the backup is from "
+            "an older release), then start the containers.")

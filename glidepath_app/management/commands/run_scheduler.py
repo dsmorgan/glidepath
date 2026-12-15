@@ -2,9 +2,10 @@
 
 Run it as a second container from the same image:
     python manage.py run_scheduler
-It stops cleanly on SIGTERM or SIGINT after the current job finishes.
+Each job runs as its own `python manage.py <command>` child process with a time
+limit. On SIGTERM or SIGINT the scheduler passes SIGTERM to a running job,
+gives it up to scheduler.STOP_GRACE_SECONDS to finish, and exits.
 """
-import logging
 import signal
 import threading
 
@@ -21,8 +22,10 @@ class Command(BaseCommand):
                             help="Seconds between schedule checks (default 15).")
 
     def handle(self, *args, **options):
-        logging.basicConfig(level=logging.INFO,
-                            format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+        # Logging comes from the LOGGING setting (glidepath_app logger, console
+        # handler). No basicConfig here: a root handler would print every
+        # glidepath_app line twice.
+        log = scheduler.logger
         try:
             jobs = scheduler.build_jobs()
         except ValueError as exc:
@@ -31,16 +34,16 @@ class Command(BaseCommand):
         stop = threading.Event()
 
         def _stop(signum, frame):
-            logging.getLogger("glidepath.scheduler").info(
-                "Received signal %s; stopping after the current job.", signum)
+            log.info("Received signal %s; stopping (a running job gets SIGTERM "
+                     "and up to %ds to finish).", signum, scheduler.STOP_GRACE_SECONDS)
             stop.set()
 
         signal.signal(signal.SIGTERM, _stop)
         signal.signal(signal.SIGINT, _stop)
 
-        log = logging.getLogger("glidepath.scheduler")
         for job in jobs:
             log.info("Job %s: %s", job.name,
-                     f"daily at {job.at:%H:%M}" if job.at else "disabled")
+                     f"daily at {job.at:%H:%M}, time limit {job.timeout:.0f}s"
+                     if job.at else "disabled")
         scheduler.run_loop(jobs, stop, tick=options["tick"])
         log.info("Scheduler stopped.")

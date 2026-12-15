@@ -1,29 +1,39 @@
-"""A small in-process scheduler for Glidepath's recurring jobs.
+"""A small scheduler for Glidepath's recurring jobs.
 
 Each job runs once a day at a configured TIME_ZONE time, optionally only inside a
-window of dates. Jobs run one at a time on the loop thread, and each runs
-isolated: an exception is logged and reported, then the loop carries on.
+window of dates. Jobs run one at a time, each as its own
+``python manage.py <command>`` child process with a time limit: a job that
+fails, hangs (for example on a stuck NFS mount), or crashes is logged and
+reported, and the loop carries on with the next job.
 A job that is due while the scheduler is down is not caught up on restart.
 """
 import logging
 import os
+import signal
+import subprocess
+import sys
 import threading
 import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as dtime
-from io import StringIO
+from pathlib import Path
 from typing import Callable, Optional
 
-from django.core.management import call_command
 from django.conf import settings
-from django.db import close_old_connections
 from django.utils import timezone
 
-logger = logging.getLogger("glidepath.scheduler")
+# Under glidepath_app, so the LOGGING setting's console handler prints it once.
+logger = logging.getLogger(__name__)
 
 PUSH_TIMEOUT_SECONDS = 5
+# After SIGTERM, how long a running job gets to finish before it is killed.
+# Keep it below the container's stop timeout (stop_grace_period: 60s).
+STOP_GRACE_SECONDS = 45
+# How long to wait for a killed job to exit before giving up on it.
+KILL_WAIT_SECONDS = 10
+POLL_SECONDS = 1.0
 
 
 @dataclass
@@ -33,10 +43,15 @@ class Job:
     at: Optional[dtime]       # None disables the job
     args: tuple = ()
     window: Optional[Callable[[date], bool]] = None
+    timeout: float = 3600     # seconds before the job is killed
     last_run: Optional[date] = field(default=None, repr=False)
 
     def active_on(self, day: date) -> bool:
         return self.window is None or self.window(day)
+
+    def argv(self) -> list:
+        return [sys.executable, str(Path(settings.BASE_DIR) / "manage.py"),
+                self.command, *self.args]
 
 
 def local_now() -> datetime:
@@ -57,30 +72,45 @@ def parse_time(raw: str) -> dtime:
         raise ValueError(f"expected HH:MM (24-hour), got {raw!r}")
 
 
-def _january_window(day: date) -> bool:
-    # capture_year_end_values never overwrites, so daily runs Jan 2-15 are safe
-    # and give a retry if the first run fails.
-    return day.month == 1 and 2 <= day.day <= 15
+def _year_end_window(day: date) -> bool:
+    # capture_year_end_values counts uploads through January 31 of the next
+    # year (to catch late December statements), and it never overwrites a
+    # value: the first successful run wins for good. So it runs only after
+    # January has ended, February 1-14; the daily repeats only retry a run that
+    # failed or found nothing.
+    return day.month == 2 and 1 <= day.day <= 14
 
 
 JOB_DEFAULTS = [
-    # name, command, default time, args, window
-    ("BACKUP_DB", "backup_db", "02:30", (), None),
-    ("CLEARSESSIONS", "clearsessions", "03:00", (), None),
-    ("CAPTURE_YEAR_END_VALUES", "capture_year_end_values", "03:00", (), _january_window),
-    ("REFRESH_FUND_PRICES", "refresh_fund_prices", "03:00", (), None),
+    # name, command, default time, args, window, default timeout (seconds)
+    ("BACKUP_DB", "backup_db", "02:30", (), None, 1800),
+    ("CLEARSESSIONS", "clearsessions", "03:00", (), None, 600),
+    ("CAPTURE_YEAR_END_VALUES", "capture_year_end_values", "03:00", (), _year_end_window, 600),
+    ("REFRESH_FUND_PRICES", "refresh_fund_prices", "03:00", (), None, 900),
 ]
 
 
-def build_jobs(environ=None) -> list:
-    """Build the job list from ``GLIDEPATH_SCHEDULE_<NAME>`` variables.
+def parse_timeout(raw: str) -> float:
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        raise ValueError(f"expected a whole number of seconds, got {raw!r}")
+    if value < 1:
+        raise ValueError(f"must be at least 1 second, got {value}")
+    return value
 
-    A value is ``HH:MM`` in the container's TIME_ZONE time, ``off`` to disable the
-    job, or empty for the default.
+
+def build_jobs(environ=None) -> list:
+    """Build the job list from ``GLIDEPATH_SCHEDULE_<NAME>`` and
+    ``GLIDEPATH_JOB_TIMEOUT_<NAME>`` variables.
+
+    A schedule value is ``HH:MM`` in Django's TIME_ZONE, ``off`` to disable the
+    job, or empty for the default. A timeout is whole seconds, or empty for the
+    default.
     """
     environ = os.environ if environ is None else environ
     jobs = []
-    for name, command, default, args, window in JOB_DEFAULTS:
+    for name, command, default, args, window, default_timeout in JOB_DEFAULTS:
         var = f"GLIDEPATH_SCHEDULE_{name}"
         raw = environ.get(var, "").strip() or default
         if raw.lower() in ("off", "disabled", "false"):
@@ -90,8 +120,36 @@ def build_jobs(environ=None) -> list:
                 at = parse_time(raw)
             except ValueError as exc:
                 raise ValueError(f"{var}: {exc}")
-        jobs.append(Job(name, command, at, args, window))
+        timeout_var = f"GLIDEPATH_JOB_TIMEOUT_{name}"
+        raw_timeout = environ.get(timeout_var, "").strip()
+        try:
+            timeout = parse_timeout(raw_timeout) if raw_timeout else default_timeout
+        except ValueError as exc:
+            raise ValueError(f"{timeout_var}: {exc}")
+        jobs.append(Job(name, command, at, args, window, timeout))
     return jobs
+
+
+def push_url(url: str, ok: bool, message: str) -> str:
+    """``url`` with its ``status`` and ``msg`` query parameters set.
+
+    Uptime Kuma shows push URLs as ``.../api/push/TOKEN?status=up&msg=OK&ping=``.
+    Appending a second ``status`` would reach Kuma as a list and read as down,
+    so existing ``status``/``msg`` values are replaced in place (duplicates
+    dropped) and other parameters such as ``ping`` are kept.
+    """
+    parts = urllib.parse.urlsplit(url)
+    wanted = {"status": "up" if ok else "down", "msg": message[:200] or "OK"}
+    query, seen = [], set()
+    for key, value in urllib.parse.parse_qsl(parts.query, keep_blank_values=True):
+        if key in wanted:
+            if key in seen:
+                continue
+            seen.add(key)
+            value = wanted[key]
+        query.append((key, value))
+    query += [(key, value) for key, value in wanted.items() if key not in seen]
+    return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
 
 
 def push_status(job_name: str, ok: bool, message: str, environ=None, opener=None) -> None:
@@ -103,38 +161,101 @@ def push_status(job_name: str, ok: bool, message: str, environ=None, opener=None
     url = environ.get(f"GLIDEPATH_JOB_PUSH_URL_{job_name}", "").strip()
     if not url:
         return
-    params = urllib.parse.urlencode(
-        {"status": "up" if ok else "down", "msg": message[:200] or "OK"})
-    sep = "&" if "?" in url else "?"
     opener = opener or urllib.request.urlopen
     try:
-        with opener(f"{url}{sep}{params}", timeout=PUSH_TIMEOUT_SECONDS) as resp:
+        with opener(push_url(url, ok, message), timeout=PUSH_TIMEOUT_SECONDS) as resp:
             resp.read(1)
     except Exception as exc:  # network, DNS, HTTP error, bad URL: all non-fatal
         # Do not log the URL: Kuma push URLs carry a secret token.
         logger.warning("Push for job %s failed: %s", job_name, type(exc).__name__)
 
 
-def run_job(job: Job, environ=None, push=push_status) -> bool:
-    """Run one job in isolation; return True on success."""
+def _last_line(output: str) -> str:
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def _kill(proc) -> bool:
+    """SIGKILL ``proc``; return False if it still hasn't exited after
+    KILL_WAIT_SECONDS (for example, stuck in uninterruptible NFS I/O)."""
+    proc.kill()
+    try:
+        proc.wait(timeout=KILL_WAIT_SECONDS)
+    except subprocess.TimeoutExpired:
+        return False
+    return True
+
+
+def run_job(job: Job, environ=None, push=push_status, stop: threading.Event = None,
+            grace: float = None) -> bool:
+    """Run one job as a child process; return True on success.
+
+    The job fails if it exits non-zero, can't start, or runs past
+    ``job.timeout`` (it is then killed). When ``stop`` is set while the job
+    runs, the child gets SIGTERM and up to ``grace`` seconds to finish before
+    it is killed.
+    """
+    grace = STOP_GRACE_SECONDS if grace is None else grace
     logger.info("Job %s started", job.name)
     started = time.monotonic()
-    out = StringIO()
-    ok, message = True, "OK"
+    outs, errs = [], []
+    ok, message = False, ""
     try:
-        call_command(job.command, *job.args, stdout=out, stderr=out)
-    except BaseException as exc:
-        if isinstance(exc, (KeyboardInterrupt,)):
-            raise
-        ok = False
-        message = f"{type(exc).__name__}: {exc}"
-        logger.exception("Job %s failed", job.name)
-    finally:
-        close_old_connections()
+        proc = subprocess.Popen(
+            job.argv(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL, cwd=str(settings.BASE_DIR), text=True,
+            errors="replace")
+    except OSError as exc:
+        message = f"could not start: {type(exc).__name__}: {exc}"
+    else:
+        deadline = started + job.timeout
+        stop_sent_at = None
+        while True:
+            try:
+                out, err = proc.communicate(timeout=POLL_SECONDS)
+                outs.append(out or "")
+                errs.append(err or "")
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            now = time.monotonic()
+            if stop is not None and stop.is_set() and stop_sent_at is None:
+                logger.info("Job %s: sending SIGTERM; it has %ds to finish.",
+                            job.name, grace)
+                proc.send_signal(signal.SIGTERM)
+                stop_sent_at = now
+            reason = None
+            if now >= deadline:
+                reason = f"timed out after {job.timeout:.0f}s"
+            elif stop_sent_at is not None and now - stop_sent_at >= grace:
+                reason = f"still running {grace:.0f}s after SIGTERM"
+            if reason:
+                message = f"{reason}; killed"
+                if not _kill(proc):
+                    message += " (did not exit; abandoned)"
+                    logger.error("Job %s did not exit after SIGKILL; moving on.", job.name)
+                else:
+                    try:
+                        out, err = proc.communicate(timeout=KILL_WAIT_SECONDS)
+                        outs.append(out or "")
+                        errs.append(err or "")
+                    except subprocess.TimeoutExpired:
+                        pass
+                break
+        if not message:
+            if proc.returncode == 0:
+                ok, message = True, "OK"
+            elif proc.returncode < 0:
+                message = f"ended by signal {-proc.returncode}"
+            else:
+                # A CommandError ends up as the last line on stderr.
+                detail = _last_line("".join(errs)) or _last_line("".join(outs))
+                message = f"exit code {proc.returncode}" + (f": {detail}" if detail else "")
     elapsed = time.monotonic() - started
-    output = out.getvalue().strip()
-    if output:
-        logger.info("Job %s output:\n%s", job.name, output)
+    for label, parts in (("output", outs), ("error output", errs)):
+        text = "".join(parts).strip()
+        if text:
+            logger.info("Job %s %s:\n%s", job.name, label, text)
     if ok:
         logger.info("Job %s succeeded in %.1fs", job.name, elapsed)
     else:
@@ -158,7 +279,10 @@ def mark_missed(jobs, now: datetime) -> None:
 
 
 def run_loop(jobs, stop: threading.Event, tick: float = 15.0,
-             clock=local_now, runner=run_job) -> None:
+             clock=local_now, runner=None) -> None:
+    if runner is None:
+        def runner(job):
+            return run_job(job, stop=stop)
     mark_missed(jobs, clock())
     while not stop.is_set():
         now = clock()

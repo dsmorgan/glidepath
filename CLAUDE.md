@@ -316,9 +316,11 @@ time_window = current_year - year_born - age      # age = retirement_age OR enro
 - **Portfolio create/edit** — an account-type selector toggles retirement (Year Born + Retirement Age) vs education (Year Born + Enrollment Age + funding fields); initial visibility is rendered server-side from `account_type`.
 
 #### Management commands
-- `refresh_fund_prices` — manually refresh virtual-fund prices for active providers (schedulable via cron/queue; no scheduled job ships by default).
+- `refresh_fund_prices` — refresh virtual-fund prices for active providers; exits non-zero when a provider fails or has active funds but updated none. `run_scheduler` runs it nightly.
 - `verify_compositions` — audit that every VirtualFund's composition sums to 100%.
-- `capture_year_end_values` — snapshot each account's latest-upload value into `HistoricalValue` for a year (default: last year; never overwrites). Run in early January or via cron.
+- `capture_year_end_values` — snapshot each account's latest-upload value into `HistoricalValue` for a year (default: last year; never overwrites). Counts uploads through Jan 31, so run it after January ends; `run_scheduler` runs it Feb 1–14.
+- `backup_db` / `restore_db` — verified SQLite online backups with retention, and restore (keeps the current DB as `.pre-restore-<time>Z`, raw bytes if it is corrupt). See README "Backing up the database".
+- `run_scheduler` — the sidecar job loop (backup, clearsessions, year-end capture, price refresh); each job runs as a `manage.py` child process with a time limit. See README "Scheduled jobs".
 
 ### History & Benchmarks (year-end series)
 

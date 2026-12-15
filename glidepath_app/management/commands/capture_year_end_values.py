@@ -1,7 +1,8 @@
 """Snapshot each account's latest-upload value into HistoricalValue.
 
-Intended to run in early January (cron or by hand) so each year's Dec-31
-value is captured from the most recent upload. Existing entries are never
+Intended to run after January ends (run_scheduler runs it February 1-14), so
+each year's Dec-31 value is captured from the most recent upload, including
+statements for December uploaded in January. Existing entries are never
 overwritten — manual backfills win.
 
 Only uploads made during the target year (through January of the next year)

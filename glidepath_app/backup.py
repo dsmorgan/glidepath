@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import sqlite3
+import time
 from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,6 +18,10 @@ logger = logging.getLogger(__name__)
 PREFIX = "glidepath-"
 SUFFIX = ".sqlite3"
 _NAME_RE = re.compile(r"^glidepath-(\d{8})T(\d{6})Z\.sqlite3$")
+# Leftovers of a backup run that was killed before it could clean up.
+_PARTIAL_RE = re.compile(
+    r"^glidepath-\d{8}T\d{6}Z\.sqlite3\.partial(-journal|-wal|-shm)?$")
+STALE_PARTIAL_SECONDS = 3600
 
 
 class BackupError(Exception):
@@ -35,10 +40,19 @@ def parse_backup_time(name: str):
     return datetime.strptime(match.group(1) + match.group(2), "%Y%m%d%H%M%S")
 
 
+def read_only_uri(path) -> str:
+    """A ``file:`` URI that opens ``path`` read-only.
+
+    ``Path.as_uri()`` percent-encodes characters such as ``?``, ``#``, and
+    ``%`` that would otherwise end or change the file name in the URI.
+    """
+    return Path(path).absolute().as_uri() + "?mode=ro"
+
+
 def integrity_check(path) -> None:
     """Raise BackupError unless ``PRAGMA integrity_check`` returns ``ok``."""
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        conn = sqlite3.connect(read_only_uri(path), uri=True)
         try:
             rows = conn.execute("PRAGMA integrity_check").fetchall()
         finally:
@@ -117,11 +131,35 @@ def ensure_private_dir(path, warn: bool = True) -> None:
     os.chmod(path, 0o700)
 
 
+def sweep_stale_partials(dest_dir, max_age=STALE_PARTIAL_SECONDS, now=None):
+    """Delete ``.partial`` files that a killed backup run left behind.
+
+    Each one can be a full copy of the data. Only files named like this
+    module's partials and older than ``max_age`` seconds are removed, so a
+    backup running at the same moment keeps its file. Returns the deleted paths.
+    """
+    now = time.time() if now is None else now
+    deleted = []
+    for entry in Path(dest_dir).iterdir():
+        if not _PARTIAL_RE.match(entry.name) or not entry.is_file():
+            continue
+        try:
+            if now - entry.stat().st_mtime < max_age:
+                continue
+            entry.unlink()
+        except FileNotFoundError:
+            continue
+        logger.warning("Removed stale partial backup %s.", entry)
+        deleted.append(entry)
+    return deleted
+
+
 def create_backup(source, dest_dir, now=None) -> Path:
     """Write a verified, timestamped backup of ``source`` into ``dest_dir``."""
     now = now or datetime.now(timezone.utc)
     dest_dir = Path(dest_dir)
     ensure_private_dir(dest_dir)
+    sweep_stale_partials(dest_dir)
     final = dest_dir / backup_filename(now)
     partial = dest_dir / (final.name + ".partial")
     try:
@@ -141,8 +179,13 @@ def apply_retention(dest_dir, keep_daily: int, keep_monthly: int, protect=None):
 
     Keeps the newest backup of each of the ``keep_daily`` most recent days and
     of each of the ``keep_monthly`` most recent months, plus ``protect``. Only
-    files that match the backup naming pattern are considered.
+    files that match the backup naming pattern are considered. ``keep_daily``
+    must be at least 1 and ``keep_monthly`` at least 0.
     """
+    if keep_daily < 1:
+        raise ValueError(f"keep_daily must be at least 1, got {keep_daily}.")
+    if keep_monthly < 0:
+        raise ValueError(f"keep_monthly must be at least 0, got {keep_monthly}.")
     dest_dir = Path(dest_dir)
     dated = []
     for entry in dest_dir.iterdir():
@@ -157,8 +200,8 @@ def apply_retention(dest_dir, keep_daily: int, keep_monthly: int, protect=None):
         newest_per_day.setdefault(stamp.date(), path)
         newest_per_month.setdefault((stamp.year, stamp.month), path)
 
-    keep = set(list(newest_per_day.values())[:max(keep_daily, 0)])
-    keep |= set(list(newest_per_month.values())[:max(keep_monthly, 0)])
+    keep = set(list(newest_per_day.values())[:keep_daily])
+    keep |= set(list(newest_per_month.values())[:keep_monthly])
     if protect is not None:
         keep.add(Path(protect))
 
@@ -172,7 +215,7 @@ def apply_retention(dest_dir, keep_daily: int, keep_monthly: int, protect=None):
 
 def table_counts(path) -> dict:
     """Row count for every user table in the database at ``path``."""
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    conn = sqlite3.connect(read_only_uri(path), uri=True)
     try:
         tables = [r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' "
@@ -183,8 +226,45 @@ def table_counts(path) -> dict:
         conn.close()
 
 
-def database_in_use(path) -> bool:
+# database_in_use() results besides True and False.
+STATE_UNKNOWN = None
+
+
+def _readable(path):
+    """Read-only health probe: None if ``PRAGMA quick_check`` passes, else the
+    reason. Opening read-only matters: a read-write connection to a corrupt
+    database can truncate its ``-wal`` file when it closes, destroying what a
+    restore should keep. Raises sqlite3.OperationalError for busy or locked."""
+    try:
+        conn = sqlite3.connect(read_only_uri(path), uri=True, timeout=1)
+        try:
+            rows = conn.execute("PRAGMA quick_check").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.OperationalError as exc:
+        if _is_busy(exc):
+            raise
+        return str(exc)
+    except sqlite3.DatabaseError as exc:
+        # "file is not a database", "database disk image is malformed".
+        return str(exc)
+    if rows != [("ok",)]:
+        return "quick_check: " + "; ".join(str(r[0]) for r in rows[:3])
+    return None
+
+
+def _is_busy(exc) -> bool:
+    message = str(exc).lower()
+    return "locked" in message or "busy" in message
+
+
+def database_in_use(path):
     """Best-effort check for a running app holding the database open.
+
+    Returns True when another connection blocks a checkpoint or an exclusive
+    lock, False when neither is blocked, and ``STATE_UNKNOWN`` (None) when the
+    file isn't a healthy SQLite database (corrupt, not a database), so nothing
+    can be said about it. An unhealthy file is only ever opened read-only here.
 
     A WAL database that another process has open keeps ``-wal``/``-shm``
     files, and a checkpoint that truncates the log cannot finish while readers
@@ -195,6 +275,10 @@ def database_in_use(path) -> bool:
     if not path.exists():
         return False
     try:
+        problem = _readable(path)
+        if problem:
+            logger.warning("Could not check whether %s is in use: %s", path, problem)
+            return STATE_UNKNOWN
         conn = sqlite3.connect(str(path), timeout=1)
         try:
             row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
@@ -204,17 +288,78 @@ def database_in_use(path) -> bool:
             conn.execute("ROLLBACK")
         finally:
             conn.close()
-    except sqlite3.OperationalError:
-        return True
+    except sqlite3.OperationalError as exc:
+        # Busy or locked means another connection holds the database. Other
+        # operational errors (I/O, can't open) say nothing either way.
+        if _is_busy(exc):
+            return True
+        logger.warning("Could not check whether %s is in use: %s", path, exc)
+        return STATE_UNKNOWN
+    except sqlite3.DatabaseError as exc:
+        logger.warning("Could not check whether %s is in use: %s", path, exc)
+        return STATE_UNKNOWN
     return False
+
+
+def _sidecars(path) -> list:
+    return [Path(str(path) + suffix) for suffix in ("-wal", "-shm")]
+
+
+def _raw_copy(source: Path, dest: Path) -> None:
+    """Copy ``source`` byte for byte to a new private file ``dest``."""
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as out, open(source, "rb") as src:
+        while chunk := src.read(1024 * 1024):
+            out.write(chunk)
+        out.flush()
+        os.fsync(out.fileno())
+    os.chmod(dest, 0o600)
+
+
+def save_current(target, saved) -> None:
+    """Keep a copy of the database at ``target`` as ``saved`` before a restore.
+
+    First copies the raw bytes of the file and of any ``-wal``/``-shm`` files
+    (as ``saved``, ``saved-wal`` and ``saved-shm``), before anything opens the
+    database. Then tries a consistent copy with the online backup API and, if
+    that copy passes the integrity check, keeps it instead of the raw files.
+    When the database is corrupt (often the reason for a restore), the backup
+    API fails and the raw bytes stay, so nothing that was there is lost.
+    """
+    target, saved = Path(target), Path(saved)
+    raw_files = [(target, saved)] + [
+        (sidecar, Path(str(saved) + sidecar.name[len(target.name):]))
+        for sidecar in _sidecars(target) if sidecar.is_file()]
+    old_umask = os.umask(0o077)
+    try:
+        for source, dest in raw_files:
+            _raw_copy(source, dest)
+    finally:
+        os.umask(old_umask)
+
+    consistent = saved.with_name(saved.name + ".snapshot")
+    try:
+        snapshot(target, consistent)
+        integrity_check(consistent)
+    except BackupError as exc:
+        logger.warning(
+            "Could not take a consistent copy of %s (%s); kept its raw bytes "
+            "as %s instead.", target, exc, saved)
+        for leftover in (consistent, *(Path(str(consistent) + x)
+                                       for x in ("-journal", "-wal", "-shm"))):
+            leftover.unlink(missing_ok=True)
+        return
+    for _, dest in raw_files[1:]:
+        dest.unlink()
+    os.replace(consistent, saved)
 
 
 def restore_backup(backup_file, target, now=None, keep_current=True):
     """Replace the database at ``target`` with ``backup_file``.
 
     Verifies the backup first. If ``target`` exists and ``keep_current`` is
-    true, saves a consistent copy next to it as ``<name>.pre-restore-<time>``.
-    Returns the path of that copy, or None.
+    true, saves a copy next to it as ``<name>.pre-restore-<time>Z`` (see
+    ``save_current``). Returns the path of that copy, or None.
     """
     backup_file, target = Path(backup_file), Path(target)
     if not backup_file.is_file():
@@ -226,15 +371,15 @@ def restore_backup(backup_file, target, now=None, keep_current=True):
     saved = None
     if keep_current and target.exists():
         saved = target.with_name(f"{target.name}.pre-restore-{now:%Y%m%dT%H%M%S}Z")
-        snapshot(target, saved)
+        save_current(target, saved)
 
     staged = target.with_name(target.name + ".restoring")
     try:
         snapshot(backup_file, staged)
         integrity_check(staged)
         # Stale WAL/SHM files from the old database would corrupt the new one.
-        for suffix in ("-wal", "-shm"):
-            Path(str(target) + suffix).unlink(missing_ok=True)
+        for sidecar in _sidecars(target):
+            sidecar.unlink(missing_ok=True)
         os.replace(staged, target)
     finally:
         staged.unlink(missing_ok=True)

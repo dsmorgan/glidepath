@@ -53,6 +53,12 @@ class Command(BaseCommand):
                     f"  {len(result['unmatched_scraped'])} scraped row(s) matched no fund: "
                     + ", ".join(result["unmatched_scraped"])
                 )
+            if result["updated"] == 0 and result["not_updated"]:
+                # Active funds exist but the scrape priced none of them: most
+                # likely the provider changed its page layout.
+                self.stderr.write(self.style.ERROR(
+                    f"{slug}: no active fund was updated; the price page may have changed."))
+                failed.append(slug)
 
         if failed:
             # Exit non-zero so the scheduler (and Uptime Kuma) see the failure.
