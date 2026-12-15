@@ -1294,13 +1294,16 @@ class HistoryTests(TestCase):
         self.assertEqual(values[2025], Decimal("6845.50"))
         self.assertIn(1995, values)
 
-    def test_value_requires_account_xor_symbol(self):
+    def test_value_requires_account_or_symbol(self):
         from django.db import IntegrityError, transaction
         from .models import HistoricalValue
         with self.assertRaises(IntegrityError), transaction.atomic():
             HistoricalValue.objects.create(user=self.user, year=2024, value=Decimal("1"))
+        # Both set: a holding entry (#114, ADR-0015).
+        HistoricalValue.objects.create(user=self.user, year=2024, value=Decimal("1"),
+                                       account_number="A1", symbol="VTI")
         with self.assertRaises(IntegrityError), transaction.atomic():
-            HistoricalValue.objects.create(user=self.user, year=2024, value=Decimal("1"),
+            HistoricalValue.objects.create(user=self.user, year=2024, value=Decimal("2"),
                                            account_number="A1", symbol="VTI")
 
     def test_account_level_value_beats_symbol_level(self):
@@ -1364,14 +1367,21 @@ class HistoryTests(TestCase):
         self.client.post(reverse("history"), {"action": "delete_value", "entry_id": str(entry.id)})
         self.assertFalse(HistoricalValue.objects.filter(id=entry.id).exists())
 
-    def test_history_page_rejects_both_account_and_symbol(self):
+    def test_history_page_takes_a_holding_value_and_rejects_neither(self):
+        from .models import HistoricalValue
         self._login()
         resp = self.client.post(reverse("history"), {
             "action": "add_value", "year": "2023",
             "account_number": "A1", "symbol": "VTI", "value": "1",
         })
+        self.assertEqual(resp.status_code, 302)
+        self.assertTrue(HistoricalValue.objects.filter(
+            user=self.user, year=2023, account_number="A1", symbol="VTI").exists())
+        resp = self.client.post(reverse("history"), {
+            "action": "add_value", "year": "2023", "value": "1",
+        })
         self.assertEqual(resp.status_code, 200)  # re-rendered with error
-        self.assertContains(resp, "exactly one")
+        self.assertContains(resp, "or both")
 
     def test_history_page_add_flow(self):
         from .models import HistoricalCashFlow
@@ -1615,11 +1625,17 @@ class HistoryTests(TestCase):
         HistoricalValue.objects.create(user=self.user, year=2025, account_number="A2",
                                        value=Decimal("42"))
         call_command("capture_year_end_values", "--year", "2025", "--username", "h")
-        entry = HistoricalValue.objects.get(user=self.user, year=2025, account_number="A1")
+        entry = HistoricalValue.objects.get(user=self.user, year=2025, account_number="A1",
+                                            symbol="")
         self.assertEqual(entry.value, Decimal("2000.00"))
+        # One holding entry per symbol from the same upload (#114).
+        self.assertEqual(
+            dict(HistoricalValue.objects.filter(user=self.user, year=2025, account_number="A1")
+                 .exclude(symbol="").values_list("symbol", "value")),
+            {"VTI": Decimal("1500.00"), "BND": Decimal("500.00")})
         # Re-run: skips, no duplicates or overwrites.
         call_command("capture_year_end_values", "--year", "2025", "--username", "h")
-        self.assertEqual(HistoricalValue.objects.filter(user=self.user, year=2025).count(), 2)
+        self.assertEqual(HistoricalValue.objects.filter(user=self.user, year=2025).count(), 4)
 
     def test_gap_year_flows_carry_to_next_benchmark_year(self):
         # A contribution made in a year the benchmark has no value for must be
@@ -1635,17 +1651,28 @@ class HistoryTests(TestCase):
         # 2022: 1000 * 99/100 (return spans the gap) + 10000 (carried 2021 flow)
         self.assertEqual(sim[2022], Decimal("10990"))
 
-    def test_add_value_rejects_zero_and_negative(self):
+    def test_add_value_takes_zero_but_rejects_negative(self):
         from .models import HistoricalValue
         self._login()
-        for bad in ("0", "-5000"):
-            resp = self.client.post(reverse("history"), {
-                "action": "add_value", "year": "2023",
-                "account_number": "A1", "value": bad,
-            })
-            self.assertEqual(resp.status_code, 200)
-            self.assertContains(resp, "greater than zero")
+        # A year-end value may be 0 (an emptied or closed account, #114);
+        # a negative one is refused.
+        resp = self.client.post(reverse("history"), {
+            "action": "add_value", "year": "2023",
+            "account_number": "A1", "value": "-5000",
+        })
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, "can&#x27;t be negative")
         self.assertFalse(HistoricalValue.objects.filter(user=self.user).exists())
+        resp = self.client.post(reverse("history"), {
+            "action": "add_value", "year": "2023", "account_number": "A1", "value": "0",
+        })
+        self.assertEqual(resp.status_code, 302)
+        for bad in ("0", "-5"):
+            resp = self.client.post(reverse("history"), {
+                "action": "add_flow", "year": "2023", "flow_type": "contribution",
+                "amount": bad,
+            })
+            self.assertContains(resp, "greater than zero")
 
     def test_validation_messages_are_friendly(self):
         self._login()

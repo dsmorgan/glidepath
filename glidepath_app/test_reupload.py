@@ -277,7 +277,7 @@ class ReuploadTests(TestCase):
         with mock.patch(CAPTURE + "._today", return_value=datetime(2026, 1, 10).date()):
             call_command("capture_year_end_values", stdout=StringIO())
         value = HistoricalValue.objects.get(user=self.user, year=2025,
-                                            account_number="N-1")
+                                            account_number="N-1", symbol="")
         self.assertEqual(str(value.value), "10.00")
 
     def test_nysaves_two_sends_the_same_day_replace(self):
@@ -340,8 +340,8 @@ class ReplacedCountShownTests(TestCase):
 
         def post():
             return self.client.post(reverse("accounts"), {
-                "upload_type": "fidelity",
-                "file": fidelity([("A1", "VTI")])}).content.decode()
+                "files": fidelity([("A1", "VTI")])},
+                follow=True).content.decode()
         self.assertNotIn("Replaced", post())
         self.assertIn("Replaced 1 earlier upload of the same data.", post())
 

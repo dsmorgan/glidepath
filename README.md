@@ -93,7 +93,7 @@ docker-compose run --rm web python manage.py test
 - Group account positions into portfolios
 
 ### Account Management
-- Upload account position CSV files (Fidelity, E-Trade formats)
+- Upload up to 10 account position CSV files at once (Fidelity positions, E-Trade, NYSaves; the source is detected from each file's contents; at most 1 MB per file and 5 MB per upload; Fidelity transaction histories are refused)
 - Import NY 529 (NYSaves) holdings with a bookmarklet; see [Importing NYSaves holdings](#importing-nysaves-holdings)
 - Import every Fidelity account from the Positions page with a bookmarklet (not yet tested on the real page); see [Importing Fidelity holdings with a bookmarklet](#importing-fidelity-holdings-with-a-bookmarklet)
 - Track holdings with real-time pricing data
@@ -331,7 +331,7 @@ the old image.
 #### Upgrade
 
 Release note (generic bookmarklet endpoint, #128, ADR-0016): run `migrate`
-(migration 0041 allows one import token per source). Existing NYSaves Send
+(migration 0042 allows one import token per source). Existing NYSaves Send
 bookmarklets and tokens keep working unchanged. Fidelity has its own token,
 created on the Fidelity import page; a NYSaves token doesn't work there.
 
@@ -684,8 +684,23 @@ statements, so it uses the upload closest to midnight on January 1: the
 newest one on or before December 31, or the earliest January one if that is
 closer (or the only one). If that upload has no usable value for the account
 (blank, zero, negative, or unparseable), it tries the next-closest one, and
-reports an account with none as "no usable value". It never overwrites a value
-it already recorded.
+reports an account with none as "no usable value"; each upload it passes over
+for a total of zero or less gets a log line (masked account, upload id) and a
+count in the summary. Next to each account value it records one value per
+holding from the same upload (not pending activity, blank symbols, or
+holdings of zero or less), so a portfolio that holds part of an account gets
+that part's history (ADR-0015). It never overwrites a value it already
+recorded.
+
+After upgrading to the release with ADR-0015, run
+`python manage.py capture_year_end_values --year 2025 --holdings-only` once
+(in the scheduler container) to add 2025 holding values from uploads within 7
+days of that year end. It changes no account value and records nothing for
+accounts without one. For older years, a portfolio that holds part of an
+account uses the account value, marked approximate, when nothing shows what
+the account held that year; when a year-end upload shows other holdings it
+shows no value and flags the year. Enter holding values (account number and
+symbol together) on the History page or by CSV to fill those in.
 
 - **January 8 to 20:** an account whose best upload is more than 7 days from
   the year end is skipped, with a log line saying it is waiting for a closer

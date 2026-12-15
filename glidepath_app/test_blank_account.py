@@ -114,7 +114,7 @@ class CsvBlankAccountTests(TestCase):
         self.client.force_login(self.user)
         text = HEADER + ",Kid A,Income Portfolio,10,5.00,\n"
         resp = self.client.post(reverse("accounts"), {
-            "upload_type": "nysaves", "file": _csv_file(text, "n.csv")})
+            "files": _csv_file(text, "n.csv")}, follow=True)
         self.assertContains(resp, "row has no Account Number")
         nothing_stored(self)
 

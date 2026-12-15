@@ -6,7 +6,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('glidepath_app', '0040_import_tokens'),
+        ('glidepath_app', '0041_historicalvalue_holding_entries'),
     ]
 
     operations = [
