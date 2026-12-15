@@ -88,6 +88,41 @@ def is_valid_position_row(row: dict) -> bool:
 
 
 @transaction.atomic
+def replace_superseded_uploads(user, upload_type, account_numbers, as_of,
+                               as_of_source, file_datetime) -> int:
+    """Delete the user's earlier uploads that a new upload makes redundant.
+
+    Replacement never keys on the filename: two accounts exported under the
+    same default name are different snapshots. An earlier upload is replaced
+    only when it is the same snapshot of the same accounts (ADR-0012):
+
+    - same user and source (``upload_type``);
+    - the same data date: an equal ``as_of`` for a parsed file date, equal
+      date-line text when the file date wasn't recognized, or, for sources
+      with no file date (NYSaves), another import-time snapshot;
+    - every account it holds is also in the new upload, so replacing it never
+      drops an account. A different account never replaces another.
+
+    Uploads with a different data date stay: ADR-0012 picks the current one
+    by file date, and older ones feed year-end capture. Returns the count
+    deleted.
+    """
+    candidates = AccountUpload.objects.filter(
+        user=user, upload_type=upload_type, as_of_source=as_of_source)
+    if as_of_source == 'file':
+        candidates = candidates.filter(as_of=as_of)
+    elif as_of_source == 'unparsed':
+        candidates = candidates.filter(file_datetime=file_datetime)
+    ids = [u.pk for u in candidates]
+    if not ids:
+        return 0
+    held = _accounts_by_upload(user, upload_type)
+    new_accounts = set(account_numbers)
+    redundant = [pk for pk in ids if held.get(pk, set()) <= new_accounts]
+    AccountUpload.objects.filter(pk__in=redundant).delete()
+    return len(redundant)
+
+
 def import_fidelity_csv(file_obj, user: User, filename: str) -> AccountUpload:
     """
     Import a Fidelity portfolio positions CSV file.
@@ -125,22 +160,20 @@ def import_fidelity_csv(file_obj, user: User, filename: str) -> AccountUpload:
     if not rows:
         raise ValueError("CSV file is empty")
 
-    # Check for duplicate upload - if exists, delete it first
-    existing_uploads = AccountUpload.objects.filter(
-        user=user,
-        upload_type='fidelity',
-        filename=filename
-    )
-    existing_uploads.delete()
-
     # Filter valid position rows
     valid_rows = [row for row in rows if is_valid_position_row(row)]
 
     if not valid_rows:
         raise ValueError("No valid position data found in CSV file")
 
-    # Create AccountUpload record
     as_of, as_of_source = file_dates.file_as_of(file_datetime)
+    # A file can hold several accounts; an identical re-export replaces the
+    # earlier upload, other accounts' uploads stay.
+    replace_superseded_uploads(
+        user, 'fidelity',
+        {(row.get('Account Number') or '').strip() for row in valid_rows},
+        as_of, as_of_source, file_datetime)
+    # Create AccountUpload record
     upload = AccountUpload.objects.create(
         user=user,
         file_datetime=file_datetime,
@@ -343,16 +376,11 @@ def import_etrade_csv(file_obj, user: User, filename: str) -> AccountUpload:
     if not positions:
         raise ValueError("No valid position data found in E-Trade CSV file")
 
-    # Check for duplicate upload - if exists, delete it first
-    existing_uploads = AccountUpload.objects.filter(
-        user=user,
-        upload_type='etrade',
-        filename=filename
-    )
-    existing_uploads.delete()
-
-    # Create AccountUpload record
     as_of, as_of_source = file_dates.file_as_of(file_datetime)
+    replace_superseded_uploads(
+        user, 'etrade', {p['account_number'] for p in positions},
+        as_of, as_of_source, file_datetime)
+    # Create AccountUpload record
     upload = AccountUpload.objects.create(
         user=user,
         file_datetime=file_datetime,
@@ -546,17 +574,17 @@ def ingest_nysaves_rows(rows, user: User, filename: str,
             raise ValueError("No positions could be imported. " + " | ".join(problems))
         raise ValueError("No valid position data found in NYSaves CSV file")
 
-    # Replace any prior upload of the same file (mirrors the other parsers).
-    AccountUpload.objects.filter(
-        user=user, upload_type='nysaves', filename=filename
-    ).delete()
-
     # NYSaves has no export: the holdings are read from the live account page
-    # (or typed in), so they are as of the import itself.
+    # (or typed in), so they are as of the import itself. A new import of the
+    # same accounts supersedes the earlier import-time snapshot.
+    as_of = timezone.now()
+    replace_superseded_uploads(
+        user, 'nysaves', {pos['account_number'] for pos in matched_positions},
+        as_of, 'upload', file_datetime)
     upload = AccountUpload.objects.create(
         user=user,
         file_datetime=file_datetime,
-        as_of=timezone.now(),
+        as_of=as_of,
         as_of_source='upload',
         upload_type='nysaves',
         account_type='education',

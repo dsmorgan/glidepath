@@ -321,7 +321,10 @@ class EducationDashboardAsOfTests(TestCase):
                 "Portfolio Name": name, "Units": units,
                 "Unit Price": "1", "Current Value": units,
             }], self.user, filename)["upload"]
-            AccountUpload.objects.filter(id=upload.id).update(as_of=as_of)
+            # Give the snapshot a file date, as a dated export has, so the next
+            # import doesn't supersede it as an import-time snapshot.
+            AccountUpload.objects.filter(id=upload.id).update(
+                as_of=as_of, as_of_source='file')
             slug = upload.positions.first().symbol
         PortfolioItem.objects.create(portfolio=self.portfolio, account_number="N-1",
                                      symbol=slug)
