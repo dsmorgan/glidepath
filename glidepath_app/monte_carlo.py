@@ -128,19 +128,10 @@ def run_monte_carlo_simulation(
             f"({retirement_age}) and the current age ({current_age})."
         )
 
-    # Get most recent upload date
-    from .models import AccountUpload
-    # Get account numbers from portfolio items
-    account_numbers = portfolio.items.values_list('account_number', flat=True).distinct()
-
-    # Find most recent upload for any of these accounts
-    latest_upload = AccountUpload.objects.filter(
-        user=portfolio.user,
-        positions__account_number__in=account_numbers
-    ).order_by('-upload_datetime').first()
-
-    upload_date = latest_upload.upload_datetime if latest_upload else None
-    days_since_upload = (timezone.now() - upload_date).days if upload_date else None
+    # The balance is only as current as the portfolio's oldest snapshot.
+    from .file_dates import age_days
+    as_of = analysis.get('as_of')
+    as_of_days = age_days(as_of)
 
     # First-year withdrawal. Later withdrawals grow with inflation.
     withdrawal_percentage = None
@@ -228,8 +219,8 @@ def run_monte_carlo_simulation(
         'current_age': current_age,
         'retirement_age': retirement_age,
         'already_retired': already_retired,
-        'upload_date': upload_date,
-        'days_since_upload': days_since_upload,
+        'as_of': as_of,
+        'as_of_days': as_of_days,
         'total_additional_contributions': total_additional_contributions,
         'annual_withdrawal_at_retirement': annual_withdrawal_at_retirement
     }

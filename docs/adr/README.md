@@ -60,3 +60,4 @@ the history doesn't record why an option was rejected, the ADR says so.
 | [0009](0009-encrypt-stored-secrets.md) | Encrypt stored secrets with an environment key | Accepted (2026-12-15) |
 | [0010](0010-bookmarklets-over-aggregators-and-extensions.md) | Bookmarklets stay the holdings source; aggregators and an extension wait | Accepted (2026-12-15) |
 | [0011](0011-eastern-time-zone-aware-datetimes.md) | Eastern time zone, with aware datetimes stored in UTC | Accepted (2026-12-15) |
+| [0012](0012-current-holdings-by-file-date.md) | Current holdings come from the latest file date, not the latest upload | Proposed (2026-12-15) |

@@ -1,8 +1,9 @@
 """Snapshot each account's year-end value into HistoricalValue.
 
-Uploads are position exports valued on the day you upload them, not
-statements. So for each account the command uses the upload closest to
-midnight on January 1: the newest one on or before December 31, or the
+Uploads are position exports valued on their file date (``as_of``: the date
+the export was generated, or the upload time when the file has none), not
+statements. So for each account the command uses the upload whose as-of date
+is closest to midnight on January 1: the newest one on or before December 31, or the
 earliest January one if it is closer (or the only one). An upload whose total
 for the account is blank, zero, negative, or unparseable is passed over for
 the next-closest one; an account with no usable upload is reported as "no
@@ -19,8 +20,8 @@ push reports it, and you can correct the value on the History page.
 Existing entries are never overwritten — manual backfills win, and so does the
 first capture.
 
-Only uploads made during the target year (through January of the next year)
-qualify: an account whose newest upload is older than that — e.g. closed or
+Only uploads whose as-of date falls in the target year (through January of
+the next year) qualify: an account whose newest upload is older than that — e.g. closed or
 transferred — is skipped with a notice instead of being snapshotted at a
 stale value that would then stick forever.
 """
@@ -30,6 +31,9 @@ from decimal import Decimal
 from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
+from glidepath_app.account_services import (
+    missing_from_newer_exports, missing_note,
+)
 from glidepath_app.models import (
     AccountPosition, AccountUpload, HistoricalValue, User,
 )
@@ -44,7 +48,7 @@ WINDOW_LAST_DAY = 21
 
 
 def _year_window(year: int):
-    """(start, year_end, end) of upload datetimes considered for the year's
+    """(start, year_end, end) of upload as-of datetimes considered for the year's
     Dec-31 value: [start, end) covers the year itself plus January of the next
     year, and ``year_end`` is midnight on January 1 between them."""
     start = datetime(year, 1, 1)
@@ -58,7 +62,7 @@ def by_closeness(uploads, year_end):
     """``uploads`` sorted from closest to midnight on January 1 to furthest.
     On a tie the December upload comes first."""
     def key(upload):
-        delta = upload.upload_datetime - year_end
+        delta = upload.as_of - year_end
         return (abs(delta.total_seconds()), delta.total_seconds() >= 0)
     return sorted(uploads, key=key)
 
@@ -76,7 +80,7 @@ def _today() -> date:
 
 
 def gap_days(upload, year_end) -> float:
-    return abs((upload.upload_datetime - year_end).total_seconds()) / 86400
+    return abs((upload.as_of - year_end).total_seconds()) / 86400
 
 
 class Command(BaseCommand):
@@ -86,7 +90,8 @@ class Command(BaseCommand):
         "year or January of the next year). Before January 21, waits for an "
         "upload within 7 days unless --final or --year is given. Exits "
         "non-zero if it recorded a value more than 7 days from the year end. "
-        "Skips accounts that already have an entry for the year."
+        "Skips accounts that already have an entry for the year, and accounts "
+        "a newer export of the same institution left out unless --final."
     )
 
     def add_arguments(self, parser):
@@ -102,7 +107,8 @@ class Command(BaseCommand):
             "--final", action="store_true",
             help="Record the best available upload even if it is more than "
                  f"{MAX_GAP_DAYS} days from the year end (implied by --year, "
-                 f"and on January {WINDOW_LAST_DAY} or later).",
+                 f"and on January {WINDOW_LAST_DAY} or later), and record "
+                 "accounts a newer export of the same institution left out.",
         )
 
     def account_total(self, user, account_number, upload):
@@ -140,7 +146,7 @@ class Command(BaseCommand):
         if options["username"]:
             users = users.filter(username=options["username"])
 
-        created = skipped = stale = unusable = waiting = 0
+        created = skipped = stale = unusable = waiting = missing = 0
         far = []
         for user in users:
             # order_by() clears Meta.ordering, whose columns would otherwise
@@ -159,8 +165,8 @@ class Command(BaseCommand):
                     AccountUpload.objects.filter(
                         user=user,
                         positions__account_number=account_number,
-                        upload_datetime__gte=window_start,
-                        upload_datetime__lt=window_end,
+                        as_of__gte=window_start,
+                        as_of__lt=window_end,
                     ).distinct(),
                     year_end,
                 )
@@ -187,12 +193,27 @@ class Command(BaseCommand):
                         f"on the History page."
                     ))
                     continue
+                # A newer export of the same institution (within the window)
+                # that no longer lists the account: closed or rolled over, so
+                # its last value may also be counted in another account.
+                left_out = missing_from_newer_exports(
+                    user, {account_number: chosen}, before=window_end
+                ).get(account_number)
+                if left_out is not None and not options["final"]:
+                    missing += 1
+                    self.stdout.write(self.style.WARNING(
+                        f"  user {user.id} {_mask(account_number)}: "
+                        f"{missing_note(left_out)} — skipped (closed or rolled "
+                        f"over?). Enter its value on the History page, or "
+                        f"rerun with --final to record it."
+                    ))
+                    continue
                 gap = gap_days(chosen, year_end)
                 if gap > MAX_GAP_DAYS and not final:
                     waiting += 1
                     self.stdout.write(
                         f"  user {user.id} {_mask(account_number)}: closest upload "
-                        f"({timezone.localtime(chosen.upload_datetime):%Y-%m-%d}) is {gap:.1f} days "
+                        f"({timezone.localtime(chosen.as_of):%Y-%m-%d}) is {gap:.1f} days "
                         f"from the year end; waiting for a closer upload (the "
                         f"January {WINDOW_LAST_DAY} run records the best one)."
                     )
@@ -204,7 +225,7 @@ class Command(BaseCommand):
                 created += 1
                 self.stdout.write(
                     f"  user {user.id} {year} {_mask(account_number)}: recorded "
-                    f"(upload of {timezone.localtime(chosen.upload_datetime):%Y-%m-%d}, "
+                    f"(upload of {timezone.localtime(chosen.as_of):%Y-%m-%d}, "
                     f"{gap:.1f} days from the year end)"
                 )
                 if gap > MAX_GAP_DAYS:
@@ -219,7 +240,8 @@ class Command(BaseCommand):
         self.stdout.write(self.style.SUCCESS(
             f"Captured {created} account value(s) for {year}; "
             f"{skipped} already existed; {stale} had no upload in the window; "
-            f"{unusable} had no usable value; {waiting} waiting for a closer upload."
+            f"{unusable} had no usable value; {waiting} waiting for a closer upload; "
+            f"{missing} not in their institution's newest export."
         ))
         if far:
             self.stdout.write(self.style.WARNING(

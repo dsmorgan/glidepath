@@ -109,7 +109,7 @@ class LogIdentifierTests(TestCase):
         up = AccountUpload.objects.create(
             user=self.user, file_datetime="x", upload_type="fidelity",
             filename=FILENAME, entry_count=1)
-        AccountUpload.objects.filter(id=up.id).update(upload_datetime=when)
+        AccountUpload.objects.filter(id=up.id).update(upload_datetime=when, as_of=when)
         AccountPosition.objects.create(
             upload=up, account_number=ACCOUNT, symbol="VTI", description="",
             quantity="1", current_value=value)
@@ -133,7 +133,9 @@ class LogIdentifierTests(TestCase):
         AccountPosition.objects.update(current_value="100", current_value_decimal=Decimal("100"))
         outputs.append(self.run_capture(today=date(2026, 1, 9)))
         # No upload in the window.
-        AccountUpload.objects.update(upload_datetime=datetime(2020, 1, 1, tzinfo=dt_timezone.utc))
+        AccountUpload.objects.update(
+            upload_datetime=datetime(2020, 1, 1, tzinfo=dt_timezone.utc),
+            as_of=datetime(2020, 1, 1, tzinfo=dt_timezone.utc))
         outputs.append(self.run_capture())
         joined = "\n".join(outputs)
         self.assertClean(joined, "capture_year_end_values output")
