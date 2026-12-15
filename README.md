@@ -190,6 +190,7 @@ glidepath/
 ## Documentation
 
 - See [CLAUDE.md](CLAUDE.md) for detailed technical documentation and architecture notes
+- See [docs/adr/](docs/adr/README.md) for architecture decision records (ADRs): why Glidepath is built the way it is
 - See [scripts/README.md](scripts/README.md) for user management scripts
 
 ## Troubleshooting
