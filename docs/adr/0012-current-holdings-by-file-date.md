@@ -7,6 +7,10 @@ Proposed (2026-12-15)
 On acceptance, ADR-0004 becomes "Partly superseded by ADR-0012": its
 full-snapshot model stays, and only its ordering rule changes.
 
+Partly superseded by [ADR-0013](0013-whole-account-portfolio-membership.md)
+(Accepted): positions stay keyed on account number, and #113
+doesn't link them to `Account`.
+
 ## Context
 
 [ADR-0004](0004-holdings-as-full-snapshots.md) treats each import as a full

@@ -270,8 +270,9 @@ glidepath/
 
 **Account** - One account a user holds, keyed (user, account_number) like every other account reference (#109, ADR-0012)
 - `name`, `institution` (the upload type), `account_type`, `last_as_of`: follow the current snapshot
-- `tax_type` (blank until #135; `529` for NYSaves), `beneficiary` (NYSaves account name): set when first seen, then left alone
-- Maintained by `account_services.sync_accounts(user)` after every import and upload deletion; positions don't link to it yet (#113)
+- `tax_type` (blank until #135; `529` for NYSaves), `beneficiary` (NYSaves account name): set when first seen, then left alone; the owner edits the beneficiary on the Accounts page (`edit_account_beneficiary`, POST, owner-scoped)
+- Maintained by `account_services.sync_accounts(user)` after every import and upload deletion; positions still key on `account_number` and don't link to it
+- Related to: PortfolioAccount (1:many)
 
 **Upload replacement (#120, ADR-0012)** - `account_services.replace_superseded_uploads()` runs inside each importer's transaction (`import_fidelity_csv`, `import_etrade_csv`, `ingest_nysaves_rows` are `@transaction.atomic`), just before the new upload is created; it never keys on `filename`. It deletes an earlier upload only if it has the same user, `upload_type` and `as_of_source`, holds no account missing from the new upload, and has the same data date: equal `as_of` for `file`; equal `file_datetime` text for `unparsed` with a date line; for `upload` (NYSaves) and `unparsed` with no date line (`has_no_date_line`: empty or `DATE_NOT_FOUND`), an `as_of` on the same local (`TIME_ZONE`) calendar day. A no-date-line file never matches one with a date line. The count deleted shows in the result: `upload.replaced_uploads` (Fidelity/E-Trade), `result['replaced']` (NYSaves), the bookmarklet's `replaced`/`replaced_note`, via `replaced_note()` ("Replaced 1 earlier upload of the same data.").
 
@@ -287,15 +288,22 @@ glidepath/
 - `created_at`: Creation timestamp
 - `updated_at`: Last updated timestamp
 - Unique together on (user, name)
-- Related to: User (many:1), RuleSet (many:1 optional), PortfolioItem (1:many)
+- Related to: User (many:1), RuleSet (many:1 optional), PortfolioItem (1:many), PortfolioAccount (1:many)
 
-**PortfolioItem** - Stores which account+symbol combinations are included in a portfolio
+**PortfolioItem** - A symbol-level member: one holding (account + symbol) the portfolio includes. Holdings the account gains later are not included (they are warned about instead); existing portfolios kept these rows unchanged when whole-account membership arrived (#113)
 - `id`: UUID primary key
-- `portfolio`: Foreign key to Portfolio
+- `portfolio`: Foreign key to Portfolio (`related_name="items"`)
 - `account_number`: Account identifier
 - `symbol`: Ticker symbol
 - Unique together on (portfolio, account_number, symbol)
 - Related to: Portfolio (many:1)
+
+**PortfolioAccount** - A whole-account member (#113, migration 0038): every position in the account's current snapshot counts, including funds bought later
+- `portfolio`: Foreign key to Portfolio (`related_name="account_members"`); `account`: Foreign key to Account (`related_name="portfolio_memberships"`)
+- Unique on (portfolio, account); the account must belong to the portfolio's owner (views only offer the owner's accounts; `portfolio_membership` ignores a row that crosses owners)
+- A whole-account row supersedes any PortfolioItem rows for the same account (the edit view removes them on save)
+
+**Portfolio membership (#113, ADR-0013)** - `account_services.portfolio_membership(portfolio)` returns a `Membership` (`whole` account numbers, `symbols` {account: symbols}); `member_holdings(portfolio, upload_type=None)` resolves it against each account's current snapshot into `included` and `excluded` positions (excluded = holdings of a symbol-level member account the portfolio leaves out, pending activity aside); `member_pairs` gives the (account, symbol) pairs (items plus whole accounts' current holdings). Consumers: `analyze_portfolio` (drift, totals, `holdings_as_of`; returns `excluded_holdings` and an "in no portfolio" warning for excluded holdings no other portfolio of the owner covers, shown on the portfolio, 529 dashboard and modeling pages), rebalance and modeling through it, the 529 dashboard holdings and both provider lookups (`member_holdings(..., upload_type='nysaves')`), and `history_service` (member accounts for account-level values and cash flows, `member_pairs` for symbol-level values; history over time is #114). The Portfolios page also lists accounts with holdings that are in no portfolio.
 
 ### Multi-Account-Type Architecture (Retirement, Education / 529)
 
@@ -330,7 +338,7 @@ time_window = current_year - year_born - age      # age = retirement_age OR enro
 - **education_dashboard** (`/portfolios/<id>/education/`, name `education_dashboard`) — holdings sourced from each account's current `nysaves` snapshot (latest `as_of`, shown per holding), read-only current-vs-target drift, and the projection table/chart. Owner-scoped (admins may act as a selected user).
 - **Virtual Funds admin** (`/virtual-funds/…`: `virtual_funds_view`, `fund_provider_detail`, `virtual_fund_detail`, `refresh_provider_prices`, deletes) — admin-only CRUD for providers/funds/compositions plus the manual "Refresh Prices" trigger (cooldown-gated; composition formset validates sum-to-100).
 - **Rules page** relabels the time-window fields and the chart's milestone marker by account type (retirement → "Retirement"; education → "Enrollment"), driven by `window.glidepathConfig`.
-- **Portfolio create/edit** — an account-type selector toggles retirement (Year Born + Retirement Age) vs education (Year Born + Enrollment Age + funding fields); initial visibility is rendered server-side from `account_type`.
+- **Portfolio create/edit** — an account-type selector toggles retirement (Year Born + Retirement Age) vs education (Year Born + Enrollment Age + funding fields); initial visibility is rendered server-side from `account_type`. Members are picked per account in `_membership_picker.html` (`views._membership_groups`): a `mode-<account id>` radio (not included / whole account / chosen holdings) and `selected_items` checkboxes listing the account's current holdings plus any chosen symbol it no longer holds. `_posted_membership` accepts only the owner's accounts; `_save_membership` replaces the members in one transaction.
 
 #### Management commands
 - `refresh_fund_prices` — refresh virtual-fund prices for active providers; exits non-zero when a provider fails or has active funds but updated none. `run_scheduler` runs it nightly.
@@ -589,6 +597,7 @@ Multi-account-type / 529 coverage (same file):
 - **SessionHardeningTests** — session-key cycling on password and OIDC login, disabled/deleted users logged out, demoted admins get 403, the middleware/context-processor path adds only one user query (views that call `_acting_user` still load the user again), admin-only `select_user` with same-site Referer redirects
 - **Re-upload tests** (`test_reupload.py`) — replacement keys on user, source, data date and account subset, never the filename: two E-Trade/Fidelity/NYSaves accounts under one filename both stay, identical re-uploads replace under any filename, a new date or a re-export with fewer accounts keeps the old upload, unparsed dates match on date-line text, other users and sources are untouched; NYSaves and no-date-line files replace only within one Eastern calendar day (11:30 pm and 12:30 am both stay; a Dec 30 NYSaves import survives a Jan 5 one and year-end capture records it); a failure mid-import keeps the earlier upload and leaves no partial one (all three importers); the accounts page and bookmarklet report the replaced count
 - **Account as-of tests** (`test_account_as_of.py`) — file-date parsing (Fidelity, E-Trade, numeric, zones, unrecognized and future dates), storage under USE_TZ on/off, importers stamp `as_of`, ordering by file date (older export uploaded later, same-date ties, account missing from a newer export), stale flags, Account sync and the 0037 backfill, as-of display on Accounts/upload detail/portfolio/CSV/529 dashboard, year-end capture by file date
+- **Portfolio membership** (`test_portfolio_membership.py`) — a holding bought later in a whole-account member shows in drift without editing; symbol-level portfolios unchanged, with the "in no portfolio" warning (not for holdings another of the owner's portfolios covers, pending activity, or other users' portfolios); cross-owner rows ignored; rebalance, modeling, history attribution, 529 dashboard and provider lookups; the create/edit picker (current holdings only, modes, legacy posts, owner scoping in `_posted_membership` and `_save_membership` with a shared account number, saves that roll back on failure, a GET that never writes, admin acting as a user, no inline handlers); beneficiary edit scoping; the 0038 migration keeps existing items symbol-level
 - **VersionInfoTests** — `GLIDEPATH_BUILD_COMMIT` wins, `.git` HEAD parsing (loose ref, packed-refs, detached, gitdir pointer) without running git, nav title + Settings line for signed-in users only, none on the login page
 
 Run tests with: `docker-compose run --rm web python manage.py test`

@@ -17,10 +17,13 @@ from .models import Benchmark, HistoricalCashFlow, HistoricalValue, Portfolio
 
 def portfolio_year_end_values(portfolio: Portfolio) -> dict:
     """{year: Decimal} year-end totals for the portfolio from HistoricalValue."""
-    items = list(portfolio.items.values_list("account_number", "symbol"))
-    if not items:
+    # Symbol-level members plus each whole-account member's current holdings
+    # (#113); how history follows membership over time is #114.
+    from .account_services import member_pairs, portfolio_membership
+    items = member_pairs(portfolio)
+    accounts = portfolio_membership(portfolio).accounts
+    if not accounts:
         return {}
-    accounts = {acct for acct, _sym in items}
     symbols = {sym for _acct, sym in items}
 
     entries = list(HistoricalValue.objects.filter(user=portfolio.user).filter(
@@ -47,7 +50,8 @@ def portfolio_year_end_values(portfolio: Portfolio) -> dict:
 def portfolio_cash_flows(portfolio: Portfolio) -> dict:
     """{year: {'contributions': Decimal, 'withdrawals': Decimal}} for flows
     attributed to the portfolio's accounts."""
-    accounts = {acct for acct, _sym in portfolio.items.values_list("account_number", "symbol")}
+    from .account_services import portfolio_membership
+    accounts = portfolio_membership(portfolio).accounts
     flows: dict[int, dict] = {}
     for flow in HistoricalCashFlow.objects.filter(
         user=portfolio.user, account_number__in=accounts
