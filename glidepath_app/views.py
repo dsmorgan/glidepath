@@ -3,14 +3,17 @@ import csv
 import io
 import logging
 import math
+from datetime import timedelta
 
 import requests
 
+from django.conf import settings
 from django.db import transaction
 from django.http import HttpResponse, JsonResponse, HttpResponseForbidden
 from django.shortcuts import render, redirect
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.cache import add_never_cache_headers
 from django.utils.http import url_has_allowed_host_and_scheme
 from .timeutil import current_calendar_year
 from django.views.decorators.http import require_POST, require_http_methods
@@ -24,13 +27,13 @@ from django.core.exceptions import ImproperlyConfigured, ValidationError
 from .encryption import RECOVERY_COMMAND, development_key_in_use
 from .fields import development_key_values_exist
 from .forms import ThrottledPasswordChangeForm, GlidepathRuleUploadForm, APISettingsForm, FundForm, UserForm, IdentityProviderForm, AccountUploadForm, PortfolioForm, AssumptionUploadForm, SessionSettingsForm, FundProviderForm, VirtualFundForm, VirtualFundCompositionFormSet
-from .models import GlidepathRule, RuleSet, APISettings, Fund, AssetCategory, User, IdentityProvider, Account, AccountUpload, AccountPosition, Portfolio, PortfolioAccount, PortfolioItem, AssumptionUpload, AssumptionData, SessionSettings, FundProvider, VirtualFund
+from .models import GlidepathRule, RuleSet, APISettings, Fund, AssetCategory, User, IdentityProvider, Account, AccountUpload, AccountPosition, Portfolio, PortfolioAccount, PortfolioItem, AssumptionUpload, AssumptionData, SessionSettings, FundProvider, VirtualFund, ImportToken
 from .services import export_glidepath_rules, import_glidepath_rules, import_blackrock_assumptions
 from .ticker_service import query_ticker as query_ticker_service
 from .account_services import import_fidelity_csv, NYSAVES_UNSTORABLE_SUFFIX, import_etrade_csv, parse_nysaves_csv, ingest_nysaves_rows, replaced_note, get_portfolio_analysis, analyze_portfolio, float_payload, calculate_rebalance_recommendations, describe_unvalued, unvalued_warning, current_uploads, missing_from_newer_exports, sync_accounts, member_holdings, portfolio_membership, excluded_warning, Membership
 from .scraper_service import refresh_virtual_fund_prices
 from .decorators import admin_required
-from . import oidc
+from . import import_tokens, oidc
 from .auth import (
     LOGIN_FAILED_MESSAGE, OIDC_FAILED_MESSAGE, login_page, mark_signed_in, set_device_cookie,
     site_url, step_up_ok,
@@ -2620,32 +2623,70 @@ def refresh_education_prices(request, portfolio_id):
     return redirect('education_dashboard', portfolio_id=portfolio.id)
 
 
+@sensitive_post_parameters('current_password')
 def nysaves_import(request):
-    """Page that shows the holdings-import token and the bookmarklets.
+    """Page for the bookmarklet import token and the bookmarklets (#104).
 
-    The token belongs to the *acting* account (the user an admin has switched to,
-    else the logged-in user), so imports land on the same account as a CSV upload
-    would. POST rotates that account's token. The token authenticates the
-    cross-origin POST from the bookmarklet (the NYSaves page can't send a session
-    cookie)."""
-    user, is_admin = _acting_user(request)
+    The token belongs to the *acting* account (the user an admin has switched
+    to, else the signed-in user), so imports land where a CSV upload would.
+    It authenticates the cross-origin POST from the bookmarklet (the NYSaves
+    page can't send a session cookie).
+
+    POST ``create`` (needs step-up by the signed-in user) issues a token,
+    replacing any old one, and renders the page with the plaintext and the
+    Send bookmarklet. That response is the only place the plaintext appears:
+    it isn't stored, redirected through the session, or cached. POST
+    ``revoke`` revokes the token without step-up.
+    """
+    user, _is_admin = _acting_user(request)
     if user is None:
         return redirect('login')
 
-    if request.method == 'POST' and 'rotate' in request.POST:
-        user.rotate_import_token()
-        return redirect('nysaves_import')
+    new_token = None
+    message = None
+    if request.method == 'POST':
+        if 'revoke' in request.POST:
+            import_tokens.revoke(user, revoked_by=request.user)
+            return redirect('nysaves_import')
+        if 'create' in request.POST:
+            if not step_up_ok(request, request.POST.get('current_password', '')):
+                logger.warning('Import token: user %s, acting as %s: step-up failed',
+                               request.user.pk, user.pk)
+                if not request.user.is_authenticated:
+                    return redirect('login')  # too many wrong current passwords
+                message = STEP_UP_FAILED_MESSAGE
+            else:
+                _row, new_token = import_tokens.issue(user, created_by=request.user)
 
-    token = user.ensure_import_token()
+    token = import_tokens.current(user)
+    now = timezone.now()
     try:
         submit_url = site_url(request, reverse('nysaves_import_submit'))
     except ImproperlyConfigured:
         submit_url = None  # the page asks the admin to set GLIDEPATH_BASE_URL
-    return render(request, 'glidepath_app/nysaves_import.html', {
-        'import_token': token,
+    response = render(request, 'glidepath_app/nysaves_import.html', {
+        'new_token': new_token,
+        'token': token,
+        'token_prefix': import_tokens.TOKEN_PREFIX,
+        'token_usable': token is not None and token.is_usable(now),
+        'token_expired': token is not None and token.revoked_at is None and not token.is_usable(now),
+        'token_expires_soon': token is not None and token.is_usable(now) and
+            token.expires_at - now < timedelta(days=import_tokens.EXPIRY_WARNING_DAYS),
+        'token_days': settings.IMPORT_TOKEN_DAYS,
+        'message': message,
+        'has_password': request.user.has_usable_password(),
         'submit_url': submit_url,
         'import_account': user,
     })
+    if new_token:
+        add_never_cache_headers(response)
+    return response
+
+
+IMPORT_TOKEN_REJECTED = (
+    'Import token not accepted: it may have expired or been replaced or revoked. '
+    "Create a new token on Glidepath's NYSaves import page and drag the Send bookmarklet again."
+)
 
 
 def _cors(response):
@@ -2686,11 +2727,13 @@ def nysaves_import_submit(request):
     if not isinstance(payload, dict):
         return _cors(JsonResponse({'ok': False, 'error': 'Invalid JSON body.'}, status=400))
 
-    token = (payload.get('token') or '').strip()
-    # Reject accounts that can't sign in (User.is_active), like the login paths.
-    user = User.objects.filter(import_token=token).first() if token else None
-    if user is None or not user.is_active:
-        return _cors(JsonResponse({'ok': False, 'error': 'Invalid or missing import token.'}, status=401))
+    # import_tokens.authenticate checks the hash, scope, expiry, revocation,
+    # and that the user is active; every failure gets the same answer.
+    token = payload.get('token')
+    user = import_tokens.authenticate(token.strip() if isinstance(token, str) else None,
+                                      ImportToken.SCOPE_NYSAVES_IMPORT)
+    if user is None:
+        return _cors(JsonResponse({'ok': False, 'error': IMPORT_TOKEN_REJECTED}, status=401))
 
     account_number = (payload.get('account_number') or '').strip()
     account_name = (payload.get('account_name') or '').strip()

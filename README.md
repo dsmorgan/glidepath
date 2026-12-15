@@ -94,6 +94,7 @@ docker-compose run --rm web python manage.py test
 
 ### Account Management
 - Upload account position CSV files (Fidelity, E-Trade formats)
+- Import NY 529 (NYSaves) holdings with a bookmarklet; see [Importing NYSaves holdings](#importing-nysaves-holdings)
 - Track holdings with real-time pricing data
 - View portfolio analysis and allocation vs. target
 - Map positions to asset categories
@@ -114,6 +115,7 @@ docker-compose run --rm web python manage.py test
 - **Login throttling**: five failed attempts for one username from one address lock that pair out for 15 minutes; 50 failures for one username from any addresses within an hour lock the username on browsers it hasn't signed in from
 - **Role-Based Access**: Administrator and User roles with appropriate permissions
 - **Session Management**: Configurable session timeouts; a password change signs out your other sessions
+- **Bookmarklet import tokens**: stored only as a hash, expire after 90 days, revocable, and good only for the NYSaves import
 
 ## Configuration
 
@@ -132,6 +134,7 @@ fill it in. Compose reads `.env` and passes the values to the container.
 | `GLIDEPATH_ALLOWED_HOSTS` | `localhost,127.0.0.1,[::1]` in development | Comma-separated host names or IPs the app answers to. Required when `GLIDEPATH_DEBUG=false`. |
 | `GLIDEPATH_CSRF_TRUSTED_ORIGINS` | empty | Comma-separated origins, such as `https://glidepath.example.com`. |
 | `GLIDEPATH_BASE_URL` | empty (the request's host in development) | The site's public URL, such as `https://glidepath.example.com`. Builds the OIDC redirect URI and the bookmarklet submit URL. With `GLIDEPATH_DEBUG=false`, OIDC sign-in and the Send bookmarklet stay off until you set it. |
+| `GLIDEPATH_IMPORT_TOKEN_DAYS` | `90` | Days a NYSaves bookmarklet import token stays valid after you create it, from 1 to 365. Changing it affects only tokens created afterward. |
 | `GLIDEPATH_TRUSTED_PROXY_COUNT` | `0` | How many reverse proxies append to `X-Forwarded-For`, usually `1`. Login throttling uses the client address the outermost proxy saw. |
 | `GLIDEPATH_DB_PATH` | `db.sqlite3` in the source tree | SQLite file. `compose.prod.yml` fixes it at `/data/db.sqlite3` on a named volume and ignores the `.env` value. |
 | `GLIDEPATH_HSTS_SECONDS` | `0` | HSTS max-age in seconds. Off by default because the HTTPS proxy usually sends HSTS. |
@@ -325,6 +328,20 @@ the old image.
    `https://glidepath.example.com/healthz`.
 
 #### Upgrade
+
+Release note (bookmarklet import tokens, #104): **create a new import token
+and drag the Send bookmarklet again.** Migration 0040 deletes the old import
+tokens instead of carrying them over: they were stored in plaintext, so
+database backups taken before this release hold them, and they must stop
+working. Until you replace it, an old Send bookmarklet gets "Import token not
+accepted". On the NYSaves import page (Accounts → **Use the NYSaves
+bookmarklet**), enter your current password, choose
+**Create token**, and drag the new **Send 529 → Glidepath** button to your
+bookmarks bar. New tokens last 90 days (`GLIDEPATH_IMPORT_TOKEN_DAYS`). The
+Copy as CSV bookmarklet needs no token and keeps working. From now on,
+changing your password also revokes your import token. OIDC sign-in now
+also refuses a provider whose client secret can't be decrypted or whose
+discovery document lists a non-https endpoint.
 
 Release note (Django auth, ADR-0008, #103): Glidepath now signs users in with
 Django's auth framework and verifies OIDC ID tokens with Authlib. Migration
@@ -784,6 +801,49 @@ How sign-in finds the account:
 
 Every failed sign-in shows the same message. The container log records the
 reason with user and provider ids only.
+
+Glidepath sends the client secret only over https: sign-in fails if the
+issuer or the discovery document's authorization, token, JWKS, or userinfo
+endpoint is plain http, or if any request to the provider redirects to an
+http URL (both allowed with `GLIDEPATH_DEBUG=true`, for a local test
+provider). It also fails, instead of sending an empty secret, when the stored
+client secret can't be decrypted with `GLIDEPATH_ENCRYPTION_KEY`.
+
+### Importing NYSaves holdings
+
+NYSaves has no export, so the NYSaves import page (Accounts → **Use the NYSaves
+bookmarklet**) offers
+two bookmarklets that read holdings from the NYSaves account page in your
+browser:
+
+- **Send 529 → Glidepath** posts the holdings straight to Glidepath. It needs
+  `GLIDEPATH_BASE_URL` on https and an import token.
+- **Copy 529 as CSV** copies a CSV to your clipboard to upload on the Accounts
+  page. It needs no token and works with a local Glidepath.
+
+The import token lets the Send bookmarklet import holdings into one account,
+and do nothing else:
+
+- To create one, enter your current password (or, without a local password,
+  sign in again within the last 10 minutes) and choose **Create token**. The
+  page then shows the Send bookmarklet with the token inside; drag it to your
+  bookmarks bar right away. Glidepath stores only a SHA-256 hash of the token
+  and can't show it again.
+- A token expires `GLIDEPATH_IMPORT_TOKEN_DAYS` (default 90) days after you
+  create it. The page shows when it expires, warns during the last 14 days,
+  and shows when it was last used.
+- **Replace token** creates a new one and retires the old bookmarklet.
+  **Revoke token** stops it at once, without a password.
+- An admin working as another user (the user selector) creates that user's
+  token with the admin's own password, and imports land in that user's
+  account. That token stops working if the admin is demoted, disabled, or
+  deleted.
+- Changing your password revokes your token, and so does an admin resetting
+  it (in the user form, with `manage_user`, or with `manage.py
+  changepassword`). For an admin, it also revokes
+  the tokens they created for other users.
+- A disabled user's token stops working. Logs record token and user ids,
+  never the token.
 
 ### API Keys
 

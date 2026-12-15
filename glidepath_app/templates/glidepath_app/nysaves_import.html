@@ -10,30 +10,84 @@
     </p>
 
     <div class="mb-6 bg-blue-50 border-l-4 border-blue-400 p-4 text-sm text-blue-800">
-        Imports from this bookmarklet land in the account you're working in:
-        <strong>{{ import_account.username }}</strong>. Switch accounts (top-right selector) and
-        re-grab the bookmarklet to import into a different one.
+        Imports from the Send bookmarklet land in the account you're working in:
+        <strong>{{ import_account.username }}</strong>. To import into a different one, switch accounts
+        (top-right selector) and create a token there.
     </div>
 
     <!-- Token -->
     <div class="bg-white border border-gray-200 rounded-lg p-5 mb-6">
         <h2 class="text-lg font-semibold text-gray-900 mb-1">Import token for {{ import_account.username }}</h2>
         <p class="text-sm text-gray-600 mb-3">
-            The bookmarklet below already embeds this token; it's how the import authenticates as
-            <strong>{{ import_account.username }}</strong>. Rotate it if it's ever exposed (you'll then
-            need to re-drag the bookmarklet).
+            The Send bookmarklet carries a token that lets it import holdings, and nothing else, as
+            <strong>{{ import_account.username }}</strong>. A token lasts {{ token_days }} days. Glidepath
+            shows it once, inside the bookmarklet, right after you create it; it stores only a fingerprint.
+            Changing your password revokes it.
         </p>
-        <div class="flex items-center gap-3">
-            <code class="flex-1 bg-gray-100 rounded px-3 py-2 text-sm break-all">{{ import_token }}</code>
-            <form method="post" action="{% url 'nysaves_import' %}">
-                {% csrf_token %}
-                <button name="rotate" value="1"
-                        class="bg-gray-200 hover:bg-gray-300 text-gray-800 text-sm font-medium px-4 py-2 rounded"
-                        onclick="return confirm('Rotate the token? The current bookmarklet will stop working until you re-drag it.');">
-                    Rotate
-                </button>
-            </form>
+
+        {% if message %}
+        <div id="token-message" class="mb-3 bg-red-50 border-l-4 border-red-400 p-3 text-sm text-red-800">{{ message }}</div>
+        {% endif %}
+
+        {% if new_token %}
+        <div id="new-token-notice" class="mb-3 bg-green-50 border-l-4 border-green-500 p-3 text-sm text-green-800">
+            Token created. Drag the <strong>Send</strong> bookmarklet below to your bookmarks bar now,
+            replacing any older copy: once you leave this page, Glidepath can't show this token again.
         </div>
+        {% endif %}
+
+        {% if token %}
+        <dl id="token-status" class="grid grid-cols-2 gap-x-4 gap-y-1 text-sm mb-4">
+            <dt class="text-gray-500">Token</dt>
+            <dd><code>{{ token_prefix }}{{ token.hint }}&hellip;</code>
+                {% if token.revoked_at %}<span class="ml-2 text-red-700 font-medium">Revoked {{ token.revoked_at|date:"M j, Y" }}</span>
+                {% elif token_expired %}<span class="ml-2 text-red-700 font-medium">Expired</span>
+                {% elif token_expires_soon %}<span class="ml-2 text-amber-700 font-medium">Expires soon</span>
+                {% else %}<span class="ml-2 text-green-700 font-medium">Active</span>{% endif %}
+            </dd>
+            <dt class="text-gray-500">Created</dt>
+            <dd>{{ token.created_at|date:"M j, Y" }}</dd>
+            <dt class="text-gray-500">Expires</dt>
+            <dd>{{ token.expires_at|date:"M j, Y" }}</dd>
+            <dt class="text-gray-500">Last used</dt>
+            <dd>{% if token.last_used_at %}{{ token.last_used_at|date:"M j, Y g:i A" }}{% else %}Never{% endif %}</dd>
+        </dl>
+        {% else %}
+        <p id="token-status" class="text-sm text-gray-700 mb-4">No token yet.</p>
+        {% endif %}
+
+        <form method="post" action="{% url 'nysaves_import' %}" class="space-y-3">
+            {% csrf_token %}
+            {% if has_password %}
+            <div>
+                <label for="token_current_password" class="block text-sm font-medium text-gray-700 mb-1">
+                    Current Password
+                </label>
+                <input type="password" id="token_current_password" name="current_password" required
+                       autocomplete="current-password" class="w-full border border-gray-300 rounded-md p-2"
+                       placeholder="Confirm it's you before creating a token">
+            </div>
+            {% else %}
+            <p class="text-sm text-gray-500">
+                To create a token, sign in again first if you signed in more than 10 minutes ago.
+            </p>
+            {% endif %}
+            <button name="create" value="1"
+                    class="bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium px-4 py-2 rounded"
+                    {% if token_usable %}onclick="return confirm('Replace the token? The current Send bookmarklet stops working until you drag the new one.');"{% endif %}>
+                {% if token_usable %}Replace token{% else %}Create token{% endif %}
+            </button>
+        </form>
+        {% if token_usable %}
+        <form method="post" action="{% url 'nysaves_import' %}" class="mt-3">
+            {% csrf_token %}
+            <button name="revoke" value="1"
+                    class="bg-gray-200 hover:bg-gray-300 text-gray-800 text-sm font-medium px-4 py-2 rounded"
+                    onclick="return confirm('Revoke the token? The Send bookmarklet stops working until you create a new token.');">
+                Revoke token
+            </button>
+        </form>
+        {% endif %}
     </div>
 
     <!-- Bookmarklets -->
@@ -48,7 +102,7 @@
 
         <div class="space-y-5">
             <!-- Direct POST -->
-            {% if submit_url %}
+            {% if submit_url and new_token %}
             <div>
                 <a id="bm-post" href="#"
                    class="inline-block bg-indigo-600 text-white font-semibold px-4 py-2 rounded cursor-move select-none">
@@ -61,9 +115,15 @@
                 <span class="text-sm text-gray-500 ml-2">Sends holdings straight into Glidepath (use your deployed HTTPS site).</span>
                 <details class="mt-2"><summary class="text-xs text-indigo-600 cursor-pointer">Show code</summary>
                     <textarea id="bm-post-code" readonly rows="4"
-                              class="w-full mt-2 text-xs font-mono bg-gray-50 border border-gray-200 rounded p-2">javascript:(function(){var T="{{ import_token|escapejs }}",U="{{ submit_url|escapejs }}";function tx(s){return (s||"").replace(/\s+/g," ").trim();}function dec(s){return (s||"").replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/&quot;/g,'"').replace(/&#39;/g,"'").replace(/&amp;/g,"&");}var an=document.querySelector(".unite-header-account-number"),acct=an?tx(an.textContent):"";var opt=document.querySelector("#jumpAcct option:checked")||document.querySelector("#jumpAcct option[selected]");var name=opt?tx(opt.textContent).replace(/^\d+\s*-\s*/,""):"";var data=null,it=document.createNodeIterator(document.body,NodeFilter.SHOW_COMMENT),c;while((c=it.nextNode())){var m=c.nodeValue.match(/ko component:\s*(\{"name".*\}\})\s*$/);if(m){try{var d=JSON.parse(m[1]);if(d.name=="UniteAccordion"){data=d;break;}}catch(e){}}}function num(s){return (s||"").replace(/[$,]/g,"").trim();}var pos=[];if(data&&data.params&&Array.isArray(data.params.list)){data.params.list.forEach(function(x){var t=tx(dec((x.item.toggleTitle||"").replace(/<[^>]+>/g,"")));var v={};(x.item.values||[]).forEach(function(o){v[(o.type||"").trim()]=(o.definition&&o.definition[0])||"";});var u=num(v["Units"]);if(t&&u)pos.push({portfolio_name:t,units:u,unit_price:num(v["Price"]),current_value:num(v["Current Value"])});});}if(!pos.length){alert("No NYSaves holdings found. Open an account's holdings/summary view and try again.");return;}fetch(U,{method:"POST",headers:{"Content-Type":"text/plain"},body:JSON.stringify({token:T,account_number:acct,account_name:name,positions:pos})}).then(function(r){return r.json();}).then(function(j){alert(j.ok?("Imported account "+acct+": matched "+j.matched+", unmatched "+(j.unmatched||[]).length+((j.errors||[]).length?"\n\nErrors:\n"+j.errors.join("\n"):"")+((j.warnings||[]).length?"\n\nWarnings:\n"+j.warnings.join("\n"):"")+(j.replaced_note?"\n\n"+j.replaced_note:"")):("Import failed: "+(j.error||"unknown error")));}).catch(function(e){alert("Could not reach Glidepath at "+U+". If it's on http://localhost, use the Copy-as-CSV bookmarklet instead.\n\n"+e);});})();</textarea>
+                              class="w-full mt-2 text-xs font-mono bg-gray-50 border border-gray-200 rounded p-2">javascript:(function(){var T="{{ new_token|escapejs }}",U="{{ submit_url|escapejs }}";function tx(s){return (s||"").replace(/\s+/g," ").trim();}function dec(s){return (s||"").replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/&quot;/g,'"').replace(/&#39;/g,"'").replace(/&amp;/g,"&");}var an=document.querySelector(".unite-header-account-number"),acct=an?tx(an.textContent):"";var opt=document.querySelector("#jumpAcct option:checked")||document.querySelector("#jumpAcct option[selected]");var name=opt?tx(opt.textContent).replace(/^\d+\s*-\s*/,""):"";var data=null,it=document.createNodeIterator(document.body,NodeFilter.SHOW_COMMENT),c;while((c=it.nextNode())){var m=c.nodeValue.match(/ko component:\s*(\{"name".*\}\})\s*$/);if(m){try{var d=JSON.parse(m[1]);if(d.name=="UniteAccordion"){data=d;break;}}catch(e){}}}function num(s){return (s||"").replace(/[$,]/g,"").trim();}var pos=[];if(data&&data.params&&Array.isArray(data.params.list)){data.params.list.forEach(function(x){var t=tx(dec((x.item.toggleTitle||"").replace(/<[^>]+>/g,"")));var v={};(x.item.values||[]).forEach(function(o){v[(o.type||"").trim()]=(o.definition&&o.definition[0])||"";});var u=num(v["Units"]);if(t&&u)pos.push({portfolio_name:t,units:u,unit_price:num(v["Price"]),current_value:num(v["Current Value"])});});}if(!pos.length){alert("No NYSaves holdings found. Open an account's holdings/summary view and try again.");return;}fetch(U,{method:"POST",headers:{"Content-Type":"text/plain"},body:JSON.stringify({token:T,account_number:acct,account_name:name,positions:pos})}).then(function(r){return r.json();}).then(function(j){alert(j.ok?("Imported account "+acct+": matched "+j.matched+", unmatched "+(j.unmatched||[]).length+((j.errors||[]).length?"\n\nErrors:\n"+j.errors.join("\n"):"")+((j.warnings||[]).length?"\n\nWarnings:\n"+j.warnings.join("\n"):"")+(j.replaced_note?"\n\n"+j.replaced_note:"")):("Import failed: "+(j.error||"unknown error")));}).catch(function(e){alert("Could not reach Glidepath at "+U+". If it's on http://localhost, use the Copy-as-CSV bookmarklet instead.\n\n"+e);});})();</textarea>
                 </details>
             </div>
+            {% elif submit_url %}
+            <p id="bm-post-missing" class="text-sm text-gray-600">
+                <strong>Send 529 &rarr; Glidepath</strong> appears here right after you create or replace
+                the token above. A Send bookmarklet you already have keeps working until its token
+                expires or you revoke it.
+            </p>
             {% else %}
             <p class="text-sm text-red-600">
                 The Send bookmarklet needs the site's public URL. An administrator sets

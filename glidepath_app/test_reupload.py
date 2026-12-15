@@ -20,6 +20,7 @@ from django.urls import reverse
 from .account_services import (
     import_etrade_csv, import_fidelity_csv, ingest_nysaves_rows,
 )
+from . import import_tokens
 from .file_dates import as_of_for_storage
 from .models import AccountPosition, AccountUpload, HistoricalValue, User
 
@@ -345,7 +346,8 @@ class ReplacedCountShownTests(TestCase):
         self.assertIn("Replaced 1 earlier upload of the same data.", post())
 
     def test_bookmarklet_reports_replacement(self):
-        token = self.user.ensure_import_token()
+        with at(2025, 12, 30, 8, 0):
+            _row, token = import_tokens.issue(self.user, created_by=self.user)
 
         def post():
             return self.client.post(

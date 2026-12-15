@@ -206,6 +206,11 @@ class MigrationTests(TransactionTestCase):
             ('axes_accessfailurelog', 'attempt_time'),
             ('axes_accesslog', 'attempt_time'),
             ('axes_accesslog', 'logout_time'),
+            # 0040 (#104).
+            ('glidepath_app_importtoken', 'created_at'),
+            ('glidepath_app_importtoken', 'expires_at'),
+            ('glidepath_app_importtoken', 'last_used_at'),
+            ('glidepath_app_importtoken', 'revoked_at'),
         }
         self.assertTrue(columns <= old | added_later, columns - old - added_later)
         self.assertTrue(added_later <= columns - old, added_later - (columns - old))

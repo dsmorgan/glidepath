@@ -19,16 +19,20 @@ never usernames, email addresses, names, claims, or provider URLs (CLAUDE.md,
 import logging
 import re
 import time
+from urllib.parse import urljoin
 
 import requests
 from authlib.integrations.base_client.errors import OAuthError
 from authlib.integrations.django_client import DjangoOAuth2App, DjangoIntegration
+from authlib.integrations.requests_client import OAuth2Session
+from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.http import HttpResponseRedirect
 from django.urls import reverse
 from joserfc.errors import JoseError
 
 from .auth import site_url
+from .encryption import UnreadableSecret
 from .models import IdentityProvider, User
 
 logger = logging.getLogger(__name__)
@@ -51,17 +55,58 @@ class SignInError(Exception):
         self.user_id = user_id
 
 
+def _require_https(url, what):
+    """Refuse a provider URL that isn't https (http is allowed with DEBUG on,
+    for a local test provider)."""
+    if not isinstance(url, str) or not url:
+        raise SignInError(f'discovery document lacks {what}')
+    if url.startswith('https://') or (settings.DEBUG and url.startswith('http://')):
+        return
+    raise SignInError(f'{what} is not https')
+
+
+def _refuse_insecure_redirect(response, *args, **kwargs):
+    """requests response hook: stop before following a redirect to a
+    non-https URL (allowed with DEBUG on). requests runs it on every
+    response, before it follows the redirect, so an https discovery, JWKS,
+    token, or userinfo URL that redirects to http never reaches http: no
+    attacker-served keys, and a 307/308 can't resend a client_secret_post
+    body (or the Authorization header) in cleartext."""
+    if not response.is_redirect or settings.DEBUG:
+        return response
+    target = urljoin(response.url, response.headers.get('location', ''))
+    if not target.startswith('https://'):
+        response.close()
+        raise SignInError('provider redirected to a non-https URL')
+    return response
+
+
+class _HttpsOnlySession(OAuth2Session):
+    """The session class for every request Authlib makes for a provider."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.hooks['response'].append(_refuse_insecure_redirect)
+
+
 def _client(provider):
     if not provider.issuer:
         raise SignInError('provider has no issuer URL')
     if 'openid' not in provider.scopes.split():
         raise SignInError('provider scopes lack openid')
+    secret = provider.client_secret
+    if isinstance(secret, UnreadableSecret):
+        # Never send '' (or anything) in place of a secret no key decrypts.
+        raise SignInError('client secret unreadable (check GLIDEPATH_ENCRYPTION_KEY)')
+    if not str(secret):
+        raise SignInError('provider has no client secret')
+    _require_https(provider.issuer, 'issuer')
     name = f'idp-{provider.pk}'
     client = DjangoOAuth2App(
         DjangoIntegration(name),
         name=name,
         client_id=provider.client_id,
-        client_secret=str(provider.client_secret),
+        client_secret=str(secret),
         server_metadata_url=provider.issuer.rstrip('/') + '/.well-known/openid-configuration',
         client_kwargs={
             'scope': provider.scopes,
@@ -69,12 +114,19 @@ def _client(provider):
             'default_timeout': HTTP_TIMEOUT,
         },
     )
+    client.client_cls = _HttpsOnlySession
     metadata = client.load_server_metadata()
     # The discovery document must name the issuer the admin configured, or a
     # different provider could answer for it.
     issuer = metadata.get('issuer') or ''
     if issuer.rstrip('/') != provider.issuer.rstrip('/'):
         raise SignInError('discovery document names a different issuer')
+    # The client secret goes to the token endpoint, and the ID token's keys
+    # and claims come from the others: none of them may be plain http.
+    for key in ('authorization_endpoint', 'token_endpoint', 'jwks_uri'):
+        _require_https(metadata.get(key), key)
+    if metadata.get('userinfo_endpoint'):
+        _require_https(metadata['userinfo_endpoint'], 'userinfo_endpoint')
     # client_secret_basic unless the provider only accepts client_secret_post.
     methods = metadata.get('token_endpoint_auth_methods_supported') or ['client_secret_basic']
     if 'client_secret_basic' not in methods and 'client_secret_post' in methods:

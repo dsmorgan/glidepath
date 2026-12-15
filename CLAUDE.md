@@ -35,6 +35,7 @@ glidepath/
 │   ├── auth.py              # Sign-in helpers: axes callables, site_url (GLIDEPATH_BASE_URL)
 │   ├── throttle.py          # django-axes handler: per-username limit on top of username + IP
 │   ├── oidc.py              # OIDC through Authlib: token checks, sign-in and link rules
+│   ├── import_tokens.py     # Bookmarklet import tokens: issue, revoke, authenticate (hashed)
 │   ├── tests.py             # Unit tests (plus test_config.py, test_health.py)
 │   ├── migrations/          # Database migrations
 │   ├── templates/           # HTML templates
@@ -234,6 +235,17 @@ glidepath/
 - `updated_at`: Last updated timestamp
 - **Constraints**: Unique together on (identity_provider, external_provider_id) when both are set
 - Related to: IdentityProvider (many:1 optional), AccountUpload (1:many), Portfolio (1:many)
+
+**ImportToken** - A bearer token for the NYSaves bookmarklet import (#104, `import_tokens.py`)
+- `user` (cascade), `created_by` (the user, or the admin acting as them; set null)
+- `token_hash`: SHA-256 hex of the token, unique; the plaintext (`gpi_` + `secrets.token_urlsafe(32)`) is never stored and appears only in the response that creates it
+- `hint`: the first 6 characters after `gpi_`, shown on the page
+- `scope`: `nysaves_import`, the only scope; `authenticate()` checks it
+- `created_at`, `expires_at` (`created_at` + `settings.IMPORT_TOKEN_DAYS`, env `GLIDEPATH_IMPORT_TOKEN_DAYS`, default 90, 1–365), `last_used_at`, `revoked_at`
+- A token whose `created_by` isn't its `user` (an admin acting as them) works only while that creator exists, is active, and is an admin: `authenticate()` checks it, and `User.save()` revokes such tokens when the creator is demoted or disabled
+- Any saved password change revokes the user's own token and the tokens the user created for others: `User.save()` calls `import_tokens.revoke_for_password_change` when `set_password()` ran before it (`_password` is set), which covers Settings, the admin user form, `manage_user`, and `manage.py changepassword`. A hash upgrade at sign-in clears `_password` before saving, so it doesn't revoke
+- Rejections of unknown or malformed tokens log at DEBUG (anyone can send them); the rest log at WARNING with ids
+- At most one row per user: `issue()` deletes the user's other tokens. Migration 0040 dropped the old plaintext `User.import_token` without carrying tokens over (old backups hold them), so users create a new token and drag the Send bookmarklet again
 
 **SignInDeviceFailure** - A failed local sign-in that carried a valid device cookie (`throttle.py`, ADR-0008)
 - `user`, `nonce` (the cookie's random nonce), `attempt_time`; rows older than the username window are pruned
@@ -602,6 +614,8 @@ Multi-account-type / 529 coverage (same file):
 - **Negative totals** (`test_negative_totals.py`) — the 529 projection refuses a negative account total (dashboard says it needs a positive starting balance, shows `-$1,500.00`) but still runs from zero or positive; the year-end history tables on the portfolios and History pages format negatives as `-$1,500.00`; the `dollars` filter
 - **HealthzTests** (`test_health.py`) — `/healthz` is public, returns only `ok`, works with DEBUG off, still enforces ALLOWED_HOSTS, and returns 503 without detail when the database is unreadable or unmigrated
 - **test_auth.py** (ADR-0008) — `OIDCSignInTests`/`OIDCLinkTests` run Authlib against a fake provider at the HTTP adapter (forged signature, wrong `iss`/`aud`/`nonce`, expired, missing ID token, state mismatch, no email linking for users or admins, verified-email provisioning, linking and unlinking from Settings with step-up, expired link flows); `SessionHardeningTests` (session-key cycling, disabled/deleted users signed out, demoted admins get 403, one user query, act-as and `select_user`); `LoginFailureTests` (one message, axes lockouts per username + IP, proxy count); `PasswordChangeTests` (current password, other sessions end)
+- **test_import_tokens.py** (#104) — only the hash in any table or session, expiry from `IMPORT_TOKEN_DAYS` (and its 1–365 range), issue replaces the old token, expired/revoked/wrong-scope/inactive/unknown/malformed tokens get one 401, an admin's token for another user ends when the admin is demoted, disabled, or deleted (also through queryset updates) while own tokens are unaffected, `last_used_at`, ids-only logs (unknown/malformed only at DEBUG), password change, admin reset, `manage_user` and `changepassword` revoke own and delegated tokens (failed changes, unrelated edits, and a hash upgrade at sign-in don't); the page: create needs step-up (password, or a recent sign-in without one; five wrong sign the session out), the token appears once (no-store, never on a later GET), replace and revoke, expiry flags, an admin acting as a user creates that user's token, the submit URL from `GLIDEPATH_BASE_URL`, and the end-to-end import of the sample page with a token taken from the Send bookmarklet; 0039 drops old plaintext tokens and reverses
+- **test_oidc_secret.py** (#104) — an unreadable or empty client secret is never sent (not even discovery runs), http issuer/authorization/token/JWKS/userinfo endpoints are refused (also when discovery changes before the callback) unless `DEBUG`, a missing userinfo endpoint is fine; redirects to http from discovery, JWKS, the token endpoint (307/308 with `client_secret_post`), or userinfo are refused before the http request, https and relative redirects are followed, and `DEBUG` follows http
 - **test_concurrency.py** — a child process migrates a temporary WAL file database and fires 20 bad logins and 16 wrong step-ups from parallel threads (one connection each): every failure is recorded, exactly 5 step-ups reach the password check, and no request errors (fails with deferred transactions)
 - **test_auth_hardening.py** — password fields masked in axes' stored POST data, IPv6 /64 folding, the per-username limit (lock, attempts during it don't extend it, window expiry, reset, ids-only log), device cookie (attributes; a known browser signs in through a spray, still per-pair locked; another user's, tampered, or stale cookies (password change, admin reset, unlink) don't exempt; the per-cookie failure cap; signed-in step-up and password change aren't blocked), five wrong current passwords sign a session out, parallel attempts can't exceed either cap (interleaved requests with separate session copies), an old count for a live session still blocks and ends with its session, password change counted by axes, replayed link callbacks, link data for another state, `?error=` codes in logs, admins can't set a link in the user form, and 0039 reversing with a provider row
 - **Re-upload tests** (`test_reupload.py`) — replacement keys on user, source, data date and account subset, never the filename: two E-Trade/Fidelity/NYSaves accounts under one filename both stay, identical re-uploads replace under any filename, a new date or a re-export with fewer accounts keeps the old upload, unparsed dates match on date-line text, other users and sources are untouched; NYSaves and no-date-line files replace only within one Eastern calendar day (11:30 pm and 12:30 am both stay; a Dec 30 NYSaves import survives a Jan 5 one and year-end capture records it); a failure mid-import keeps the earlier upload and leaves no partial one (all three importers); the accounts page and bookmarklet report the replaced count
@@ -655,7 +669,15 @@ still give the value).
 - Migration 0032 (self-contained; doesn't import `encryption.py`) encrypts
   existing plaintext; `manage.py reencrypt_secrets` re-encrypts after a key
   rotation, all or nothing. Tests: `glidepath_app/test_secrets.py`.
-- `User.import_token` is not encrypted yet (issue #104).
+- Bookmarklet import tokens aren't encrypted: only their SHA-256 is stored
+  (`ImportToken`, #104), so the database never holds a usable token.
+- `oidc._client` refuses to send a client secret that is `UnreadableSecret`
+  or empty, and refuses an http issuer or http authorization, token, JWKS, or
+  userinfo endpoint unless `DEBUG` is on. Its Authlib sessions
+  (`_HttpsOnlySession`) carry a response hook that raises `SignInError`
+  before requests follows a redirect to a non-https URL, so neither
+  discovery and JWKS nor a 307/308-resent `client_secret_post` body reach
+  http.
 
 ## Database Schema Changes (Recent Updates)
 
@@ -841,8 +863,8 @@ Glidepath uses `django.contrib.auth` with `glidepath_app.User` as
   anonymous, and role changes apply at once.
 - `LoginRequiredMiddleware` sends anonymous requests to `/login/?next=…`.
   Views marked `@login_not_required`: `login_view`, `oauth_login`,
-  `oauth_callback`, `nysaves_import_submit` (authenticates by
-  `User.import_token`; rejects inactive users), and `healthz`.
+  `oauth_callback`, `nysaves_import_submit` (authenticates with
+  `import_tokens.authenticate`), and `healthz`.
 - `axes.middleware.AxesMiddleware` (last) turns a lockout into
   `auth.lockout_response`.
 

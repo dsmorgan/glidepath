@@ -194,6 +194,11 @@ AXES_DISABLE_ACCESS_LOG = True
 # its own IP by sending the header.
 TRUSTED_PROXY_COUNT = _env_int('GLIDEPATH_TRUSTED_PROXY_COUNT', 0)
 
+# Days a bookmarklet import token stays valid after it is created (#104).
+IMPORT_TOKEN_DAYS = _env_int('GLIDEPATH_IMPORT_TOKEN_DAYS', 90)
+if not 1 <= IMPORT_TOKEN_DAYS <= 365:
+    raise ImproperlyConfigured('GLIDEPATH_IMPORT_TOKEN_DAYS must be between 1 and 365.')
+
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
     # Serves /static/ in every mode (runserver only does so with DEBUG on). It
