@@ -56,3 +56,4 @@ the history doesn't record why an option was rejected, the ADR says so.
 | [0005](0005-yearly-history-flow-adjusted-benchmark.md) | Yearly history with a flow-adjusted benchmark | Accepted (backfilled 2026-12-09) |
 | [0006](0006-custom-user-session-auth-oidc.md) | Custom User model and hand-rolled session auth with optional OIDC | Accepted, under review (backfilled 2026-12-09) |
 | [0007](0007-admin-act-as-and-view-not-edit.md) | Admin "act as user" and view-but-not-edit access | Accepted (backfilled 2026-12-09) |
+| [0010](0010-bookmarklets-over-aggregators-and-extensions.md) | Bookmarklets stay the holdings source; aggregators and an extension wait | Proposed (2026-12-14) |
