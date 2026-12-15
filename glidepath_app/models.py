@@ -811,12 +811,15 @@ class PortfolioAccount(models.Model):
 
 
 class HistoricalValue(models.Model):
-    """A year-end (Dec 31) value for an account OR an individual fund/symbol.
+    """A year-end (Dec 31) value: an account entry (account_number only), a
+    holding entry (account_number and symbol: one holding in one account), or
+    a fund entry (symbol only: a user-wide total, kept for backfills).
 
-    Exactly one of account_number/symbol is set. Backfills history from before
-    the app tracked uploads; one value per (user, year, account-or-symbol).
-    When a portfolio-year is summed, an account-level entry wins over
-    symbol-level entries for holdings in that account.
+    At least one of account_number/symbol is set; one value per (user, year,
+    account_number, symbol). capture_year_end_values records an account entry
+    and one holding entry per holding. history_service sums a portfolio-year
+    by its members (ADR-0015): an account entry for an account held whole,
+    holding entries for one held in part.
     """
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -832,11 +835,8 @@ class HistoricalValue(models.Model):
         ordering = ["-year", "account_number", "symbol"]
         constraints = [
             models.CheckConstraint(
-                name="historicalvalue_account_xor_symbol",
-                condition=(
-                    (models.Q(account_number="") & ~models.Q(symbol=""))
-                    | (~models.Q(account_number="") & models.Q(symbol=""))
-                ),
+                name="historicalvalue_account_or_symbol",
+                condition=~models.Q(account_number="") | ~models.Q(symbol=""),
             ),
             models.UniqueConstraint(
                 fields=["user", "year", "account_number", "symbol"],

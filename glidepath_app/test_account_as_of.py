@@ -348,7 +348,8 @@ class CaptureUsesFileDateTests(TestCase):
         out = StringIO()
         with mock.patch(CAPTURE + "._today", return_value=datetime(2026, 1, 10).date()):
             call_command("capture_year_end_values", stdout=out)
-        value = HistoricalValue.objects.get(user=self.user, year=2025, account_number="A1")
+        value = HistoricalValue.objects.get(user=self.user, year=2025, account_number="A1",
+                                            symbol="")
         self.assertEqual(str(value.value), "1234.00")
 
     def test_export_dated_after_the_window_is_skipped(self):

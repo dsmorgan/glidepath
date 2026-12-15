@@ -4,6 +4,10 @@
 
 Accepted (backfilled 2026-12-09)
 
+Amended by [ADR-0015](0015-history-follows-portfolio-members.md): values
+may carry an account and a symbol together, and portfolios count values and
+cash flows by member.
+
 ## Context
 
 Holdings uploads (see [ADR-0004](0004-holdings-as-full-snapshots.md)) start
