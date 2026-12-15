@@ -119,7 +119,9 @@
         </div>
 
         {% if selected_portfolio.items.count > 0 %}
-            {% if analysis_data.total_value > 0 %}
+            {# Gate on the allocation base: excluded balances (margin debit, #}
+            {# pending activity) can push the account total to zero or below. #}
+            {% if analysis_data.invested_total > 0 %}
             <!-- Charts Section -->
             <div class="mb-8">
                 <h3 class="text-2xl font-semibold text-gray-900 mb-6">Allocation Breakdown</h3>
@@ -158,6 +160,12 @@
                     </div>
                 </div>
             </div>
+
+            {% if analysis_data.warnings %}
+            <div class="mb-6 bg-amber-50 border border-amber-300 rounded-lg p-4 text-sm text-amber-900">
+                {% for w in analysis_data.warnings %}<p>{{ w }}</p>{% endfor %}
+            </div>
+            {% endif %}
 
             <!-- Breakdown Accordion -->
             <div class="mb-8">
@@ -231,16 +239,7 @@
                     {% endfor %}
                 </div>
 
-                {% if analysis_data.pending_activity %}
-                <div class="mt-6 bg-amber-50 border border-amber-300 rounded-lg p-4 text-sm text-amber-900">
-                    <p class="font-semibold mb-2">Pending activity (not counted in allocation or rebalance)</p>
-                    <ul>
-                        {% for p in analysis_data.pending_activity %}
-                        <li class="font-mono">{{ p.account_number }} &middot; {{ p.ticker }}: {{ p.value|floatformat:2 }}</li>
-                        {% endfor %}
-                    </ul>
-                </div>
-                {% endif %}
+                {% include "glidepath_app/_excluded_balances.html" %}
 
                 <!-- Total Summary -->
                 <div class="mt-6 bg-indigo-50 border-2 border-indigo-200 rounded-lg p-6">
@@ -252,10 +251,10 @@
             </div>
 
             <!-- Chart.js Scripts -->
-            <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
             {# Payloads go through |json_script (never |safe): account numbers and tickers #}
             {# come from user uploads and must not be able to break out of a <script>. #}
-            {{ analysis_data.total_value|json_script:"analysis-total-value" }}
+            {{ analysis_data.invested_total|json_script:"analysis-invested-total" }}
+            {{ analysis_data.total_value|json_script:"analysis-account-total" }}
             {{ analysis_data.category_details|json_script:"analysis-category-details" }}
             {{ analysis_data.class_breakdown|json_script:"analysis-class-breakdown" }}
             {{ analysis_data.target_class_breakdown|json_script:"analysis-target-class-breakdown" }}
@@ -267,16 +266,21 @@
                     return JSON.parse(document.getElementById(id).textContent);
                 }
 
-                // Format large numbers with commas
-                function formatNumber(num) {
-                    return parseFloat(num).toLocaleString('en-US', {
-                        minimumFractionDigits: 2,
-                        maximumFractionDigits: 2
-                    });
+                // Format a number with thousands separators. Commas go in the integer
+                // part only. Pass `decimals` to fix the fraction digits (dollars use 2);
+                // omit it to keep the fraction as is (529 unit counts).
+                function formatNumber(num, decimals) {
+                    const text = decimals === undefined ? String(num) : Number(num).toFixed(decimals);
+                    const parts = text.split('.');
+                    parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+                    return parts.join('.');
                 }
 
                 // Initialize total value display
-                document.getElementById('totalValue').textContent = '$' + formatNumber(readJsonScript('analysis-total-value'));
+                // The account total can be negative (margin debit, pending activity).
+                const accountTotal = readJsonScript('analysis-account-total');
+                document.getElementById('totalValue').textContent =
+                    (accountTotal < 0 ? '-$' : '$') + formatNumber(Math.abs(accountTotal), 2);
 
                 // Initialize accordion header metrics and table values
                 document.addEventListener('DOMContentLoaded', function() {
@@ -289,7 +293,7 @@
                         const diffSpan = document.getElementById(`diff-${idx}`);
 
                         if (currentSpan) {
-                            currentSpan.textContent = `$${formatNumber(category.subtotal)}`;
+                            currentSpan.textContent = `$${formatNumber(category.subtotal, 2)}`;
                         }
                         if (currentPctSpan) {
                             currentPctSpan.textContent = `Actual: ${parseFloat(category.current_pct || 0).toFixed(2)}%`;
@@ -299,7 +303,7 @@
                         }
                         if (diffSpan) {
                             const diff = category.difference || 0;
-                            const diffText = diff > 0 ? `+$${formatNumber(diff)}` : `-$${formatNumber(Math.abs(diff))}`;
+                            const diffText = diff > 0 ? `+$${formatNumber(diff, 2)}` : `-$${formatNumber(Math.abs(diff), 2)}`;
                             const diffClass = diff > 0 ? 'text-green-600' : diff < 0 ? 'text-red-600' : 'text-gray-600';
 
                             // Calculate percentage difference (target - current)
@@ -318,7 +322,7 @@
                     valueCells.forEach(cell => {
                         const value = parseFloat(cell.dataset.value);
                         if (!isNaN(value)) {
-                            cell.textContent = '$' + formatNumber(value);
+                            cell.textContent = '$' + formatNumber(value, 2);
                         }
                     });
 
@@ -363,11 +367,6 @@
                     arrow.classList.toggle('rotate-180');
                 }
 
-                // Format large numbers with commas
-                function formatNumber(num) {
-                    return num.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-                }
-
                 // Calculate percentages from dollar breakdown
                 function calculatePercentages(breakdown, total) {
                     const result = {};
@@ -378,12 +377,12 @@
                 }
 
                 // Get total value
-                const totalValue = readJsonScript('analysis-total-value');
+                const investedTotal = readJsonScript('analysis-invested-total');
 
                 // Current Asset Class Chart - using percentages
                 const currentClassCtx = document.getElementById('currentClassChart').getContext('2d');
                 const currentClassData = readJsonScript('analysis-class-breakdown');
-                const currentClassPercentages = calculatePercentages(currentClassData, totalValue);
+                const currentClassPercentages = calculatePercentages(currentClassData, investedTotal);
                 new Chart(currentClassCtx, {
                     type: 'pie',
                     data: {
@@ -463,7 +462,7 @@
                 // Current Asset Categories Chart - using percentages
                 const currentCategoryCtx = document.getElementById('currentCategoryChart').getContext('2d');
                 const currentCategoryData = readJsonScript('analysis-category-breakdown');
-                const currentCategoryPercentages = calculatePercentages(currentCategoryData, totalValue);
+                const currentCategoryPercentages = calculatePercentages(currentCategoryData, investedTotal);
                 new Chart(currentCategoryCtx, {
                     type: 'pie',
                     data: {
@@ -544,6 +543,7 @@
             <div class="bg-yellow-50 border-l-4 border-yellow-400 p-4">
                 <p class="text-yellow-700">Portfolio has no positions or all positions lack value information.</p>
             </div>
+            {% include "glidepath_app/_excluded_balances.html" %}
             {% endif %}
         {% else %}
         <div class="bg-blue-50 border-l-4 border-blue-400 p-4">
@@ -586,6 +586,9 @@
         </div>
 
         {% if rebalance_data %}
+            {% for note in rebalance_data.notes %}
+                <div class="bg-yellow-50 border-l-4 border-yellow-400 p-4 mb-4"><p class="text-yellow-700">{{ note }}</p></div>
+            {% endfor %}
             {% if rebalance_data.message %}
                 <!-- No rebalancing possible message -->
                 <div class="bg-yellow-50 border-l-4 border-yellow-400 p-4">

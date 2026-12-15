@@ -131,11 +131,23 @@ DATABASES = {
 
 STATIC_URL = 'static/'
 STATIC_ROOT = BASE_DIR / 'staticfiles'
-# Serve straight from the app's static/ directories, so the image works without
-# a collectstatic step. A production image that runs collectstatic can drop this.
-WHITENOISE_USE_FINDERS = True
+# collectstatic also writes a gzipped copy of each file, which WhiteNoise serves
+# to browsers that accept it. Not the Manifest variant: hashed file names would
+# make any {% static %} reference to a missing file a 500 with DEBUG off, and
+# chart.min.js points at a source map that isn't shipped.
+STORAGES = {
+    'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
+    'staticfiles': {'BACKEND': 'whitenoise.storage.CompressedStaticFilesStorage'},
+}
+# The production image runs collectstatic at build time and sets
+# GLIDEPATH_STATIC_COLLECTED=1, so it serves only the collected (and compressed)
+# files. Everywhere else, including a source checkout bind-mounted with DEBUG
+# off, WhiteNoise serves straight from the apps' static/ directories, so an
+# empty or stale staticfiles/ in a checkout never hides a file. The marker is
+# set by the image, not by .env.
+WHITENOISE_USE_FINDERS = DEBUG or not _env_bool('GLIDEPATH_STATIC_COLLECTED', False)
 # WhiteNoise warns on every start while STATIC_ROOT doesn't exist, which is the
-# normal state until an image runs collectstatic.
+# normal state outside the production image.
 warnings.filterwarnings(
     'ignore', message=f'No directory at: {re.escape(str(STATIC_ROOT))}', category=UserWarning,
 )

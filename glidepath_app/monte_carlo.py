@@ -107,6 +107,12 @@ def run_monte_carlo_simulation(
     # Get current portfolio state
     analysis = get_portfolio_analysis(portfolio)
     starting_balance = float(analysis.get('total_value', 0))
+    if starting_balance < 0:
+        # The account total can be negative when margin debit or pending
+        # activity outweighs the holdings; never simulate from below zero.
+        raise ValueError(
+            f"Starting balance is negative ({starting_balance:,.2f}); "
+            "the simulation needs a positive starting balance.")
 
     # Calculate age information. years_to_retirement is 0 or negative for
     # someone already at or past retirement age; the simulation then draws down
@@ -185,9 +191,14 @@ def run_monte_carlo_simulation(
     percentile_50 = _calculate_percentile_path(all_paths, 50)
     percentile_optimistic = _calculate_percentile_path(all_paths, optimistic_percentile)
 
-    # Calculate expected balances at key milestones. For someone already
-    # retired, the "balance at retirement" is today's balance (path index 0).
-    retirement_balances = [path[retirement_index][1] for path in all_paths]
+    # Calculate expected balances at key milestones. The "balance at
+    # retirement" is the balance when retirement starts, before the first
+    # withdrawal: the end of the last pre-retirement year (path index
+    # retirement_index - 1). Path index retirement_index already has the first
+    # withdrawal taken out. For someone already retired it is today's balance
+    # (path index 0).
+    balance_index = 0 if already_retired else retirement_index - 1
+    retirement_balances = [path[balance_index][1] for path in all_paths]
     end_balances = [path[-1][1] for path in all_paths]
 
     total_additional_contributions = _total_contributions(
@@ -209,6 +220,9 @@ def run_monte_carlo_simulation(
         'percentile_optimistic': percentile_optimistic,
         'probability_of_success': (successful_runs / num_simulations) * 100,
         'expected_balance_at_retirement': median_retirement_balance,
+        # Age of the chart point that balance is read from (path entries are
+        # (age, balance)); for someone not yet retired this is retirement_age - 1.
+        'expected_balance_at_retirement_age': all_paths[0][balance_index][0],
         'expected_balance_at_end': np.median(end_balances),
         'starting_balance': starting_balance,
         'current_age': current_age,
@@ -357,7 +371,7 @@ def _run_single_simulation(
     Each step is one year. Years ending before retirement_age add a
     contribution; every later year subtracts a withdrawal. The first withdrawal
     is base_withdrawal_amount, or, in percent mode when it is None, the balance
-    reached at retirement times withdrawal_percentage. Each later withdrawal is
+    at the start of the first retirement year times withdrawal_percentage. Each later withdrawal is
     the previous one grown by inflation. When current_age is already at or past
     retirement_age, withdrawals start in the first simulated year.
 
@@ -384,6 +398,7 @@ def _run_single_simulation(
         portfolio_return = _sample_portfolio_return(allocation, category_assumptions_cache)
 
         # Apply return to balance
+        balance_before_year = balance
         balance = balance * (1 + portfolio_return)
 
         # Handle contributions (pre-retirement) or withdrawals (post-retirement)
@@ -397,8 +412,9 @@ def _run_single_simulation(
                 # Subsequent years: inflate previous withdrawal
                 current_withdrawal = current_withdrawal * (1 + inflation_rate)
             elif current_withdrawal is None:
-                # Percent mode, first year of retirement: based on the balance reached
-                current_withdrawal = balance * withdrawal_percentage
+                # Percent mode, first year of retirement: based on the balance
+                # at retirement (the start of this year, before its growth)
+                current_withdrawal = balance_before_year * withdrawal_percentage
             withdrawals_started = True
 
             # Subtract withdrawal

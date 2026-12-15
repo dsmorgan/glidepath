@@ -98,6 +98,15 @@ The script will automatically:
 - Find or build the required container image
 - Execute the command with proper volume mounts and settings
 
+The script works with the development setup (`docker-compose.yml`, or the
+Dockerfile's `dev` stage with your checkout mounted). For the production setup
+in `compose.prod.yml`, run the management command directly:
+
+```bash
+podman compose -f compose.prod.yml run --rm web python manage.py manage_user \
+  --username admin --email admin@example.com --role admin
+```
+
 ### Direct Django Management Command
 
 You can also use the Django management command directly:
