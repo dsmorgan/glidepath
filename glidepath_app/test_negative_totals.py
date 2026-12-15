@@ -82,3 +82,8 @@ class DollarsFilterTests(SimpleTestCase):
     def test_formats(self):
         self.assertEqual(dollars(-1500), "-$1,500.00")
         self.assertEqual(dollars(1234.5), "$1,234.50")
+        self.assertEqual(dollars(Decimal("0.125")), "$0.13")
+        self.assertEqual(dollars(-0.001), "$0.00")
+        self.assertEqual(dollars(float("nan")), "n/a")
+        self.assertEqual(dollars(float("inf")), "n/a")
+        self.assertEqual(dollars(None), "")
