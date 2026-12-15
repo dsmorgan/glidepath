@@ -84,15 +84,22 @@ everything from the checkout directory.
    - A systemd user unit that names glidepath, the checkout, or the dev compose
      file (for example one made with `podman generate systemd`): run
      `systemctl --user disable --now <unit>`. Leave `podman-restart.service`
-     alone for now; step 9 explains why.
+     enabled: it isn't specific to Glidepath, and it starts your other
+     containers at boot too.
    - An `@reboot` line in `crontab -l` that runs `podman compose up`: remove
      it with `crontab -e`.
    - Nothing found, and the dev container's restart policy is `unless-stopped`
-     or `always`: the stack starts through `podman-restart.service` (see
-     `systemctl --user is-enabled podman-restart.service`). The production
-     containers have the same policy, so the unit in step 9 is what you use
-     for the production stack; disable `podman-restart.service` there as that
-     step says.
+     or `always`: `podman-restart.service` starts it at boot. Keep that service
+     enabled, because it also starts your other containers, and remove the dev
+     containers instead:
+
+     ```bash
+     podman compose down
+     ```
+
+     Never add `-v`. The database is a file in the checkout, so `down` keeps
+     it. If `GLIDEPATH_DB_PATH` points outside `/app`, copy the database out
+     first, as [Before you start](#before-you-start) describes.
 
    Write down what you disabled, in case you need to go back.
 4. Back up the database with `backup_db`, not `cp`. The database is in WAL
@@ -178,20 +185,29 @@ everything from the checkout directory.
    `restart=always`. A systemd user unit that runs `podman compose up -d` doesn't
    depend on either behavior, and its `ExecStop` passes a stop timeout that
    podman-compose doesn't apply to the container itself, so a shutdown gives a
-   running backup 60 seconds instead of 10.
+   running backup 60 seconds instead of 10. Keep `podman-restart.service`
+   enabled for your other containers. The unit starts after it, so at shutdown
+   systemd stops Glidepath first, with its 60 seconds, before
+   `podman-restart.service` stops everything else.
 
    1. Create `~/.config/systemd/user/glidepath.service`. Replace
-      `/path/to/glidepath` with your checkout, and check the path to `podman`
-      with `command -v podman`:
+      `/path/to/glidepath` with your checkout. Check the paths with
+      `command -v podman` and, if podman-compose is your provider,
+      `command -v podman-compose`: systemd's user `PATH` is only
+      `/usr/local/bin:/usr/bin`, so the unit adds `~/.local/bin` for a
+      `pip install --user` copy.
 
       ```ini
       [Unit]
       Description=Glidepath (compose.prod.yml)
+      Wants=podman-user-wait-network-online.service
+      After=podman-user-wait-network-online.service podman-restart.service
 
       [Service]
       Type=oneshot
       RemainAfterExit=yes
       WorkingDirectory=/path/to/glidepath
+      Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
       ExecStart=/usr/bin/podman compose -f compose.prod.yml up -d
       ExecStop=/usr/bin/podman compose -f compose.prod.yml stop -t 60
       TimeoutStartSec=300
@@ -203,7 +219,11 @@ everything from the checkout directory.
 
       The unit uses plain `up -d`, without `--force-recreate`: at boot it
       starts the containers that exist. You still use `--force-recreate` by
-      hand when you release.
+      hand when you release. `podman-user-wait-network-online.service` (Podman
+      5 and later) holds the start until the network is up, so a
+      `GLIDEPATH_BIND` LAN address exists before the port binds. On Podman 4.x,
+      which doesn't ship it, delete the `Wants=` line and that name from
+      `After=`.
    2. Let your user's services run at boot, and enable the unit:
 
       ```bash
@@ -212,15 +232,7 @@ everything from the checkout directory.
       systemctl --user enable glidepath.service
       ```
 
-   3. Turn off `podman-restart.service` so two mechanisms don't race to start
-      the same containers:
-
-      ```bash
-      systemctl --user disable podman-restart.service
-      ```
-
-      Skip this if it isn't installed or enabled.
-   4. Make systemd own the stack from now on. Stop the stack by hand, then start
+   3. Make systemd own the stack from now on. Stop the stack by hand, then start
       it through the unit, and check it:
 
       ```bash
@@ -244,6 +256,11 @@ everything from the checkout directory.
     2. Log in and run `podman ps`: `web` and `scheduler` of the
        `glidepath-prod` project are running, and no dev container is.
     3. Sign in and check that your data is there, as in step 8.
+
+    Don't rely on `systemctl --user status glidepath.service` alone:
+    podman-compose 1.0.6 exits 0 from `up -d` even when a container fails to
+    start, so the unit can show `active` with the stack down. The checks above
+    are the real test.
 
     If the stack doesn't come back, run
     `journalctl --user -u glidepath.service -b` and
@@ -301,11 +318,11 @@ for that to matter, don't go back: back up the production database
 (`podman compose -f compose.prod.yml run --rm web python manage.py backup_db --dest /data/backups`),
 and fix forward.
 
-To try again, start again at step 1 (the stack is already stopped, so step 1
-is a no-op for the dev side), and take a new backup with a new folder name in
-step 4, such as `cutover-backup-2`, and chown that one in step 5. `restore_db` over the
-volume's existing database works: it saves the current file as
-`db.sqlite3.pre-restore-<time>Z` first, so nothing is lost.
+To try again, start again at step 1, which stops the dev stack you just
+restarted. Before step 4, delete the old backup folder with `podman unshare rm
+-rf cutover-backup`, so the new backup reuses the name that steps 5, 6, and 12
+expect. `restore_db` over the volume's existing database works: it saves the
+current file as `db.sqlite3.pre-restore-<time>Z` first, so nothing is lost.
 
 ## Notes
 
@@ -318,6 +335,7 @@ volume's existing database works: it saves the current file as
   step 1 comes before step 8.
 - **SELinux.** Named volumes need no `:Z`. You need it only for host folders you
   bind-mount, as in step 6. A host directory you set as
-  `GLIDEPATH_BACKUP_MOUNT` needs `chcon -Rt container_file_t <dir>` once.
+  `GLIDEPATH_BACKUP_MOUNT` needs a persistent SELinux label once; see the
+  README's off-host backups section.
   Network shares can't be relabeled with `:Z`; see
   [Off-host storage](../../README.md#off-host-storage).

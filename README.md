@@ -402,11 +402,13 @@ Then recreate the scheduler:
 `podman compose -f compose.prod.yml up -d --force-recreate scheduler`.
 
 If the directory is local to the host (not a network share) and SELinux is
-enforcing, the compose file doesn't relabel it. Label it once and hand it to the
-container user (see below for the UID):
+enforcing, the compose file doesn't relabel it. Label it once, in a way that
+survives a full relabel, and hand it to the container user (UID 10001):
 
 ```bash
-sudo chcon -Rt container_file_t /mnt/nas/glidepath-backups
+sudo semanage fcontext -a -t container_file_t '/srv/glidepath-backups(/.*)?'
+sudo restorecon -R /srv/glidepath-backups
+podman unshare chown -R 10001:10001 /srv/glidepath-backups
 ```
 
 Keep the *database* on a local disk, not on the share: SQLite WAL locking does
