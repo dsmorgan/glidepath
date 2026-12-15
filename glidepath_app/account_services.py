@@ -7,6 +7,8 @@ import re
 from io import StringIO
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, ROUND_FLOOR
 from django.db import transaction
+from django.utils import timezone
+from .timeutil import current_calendar_year
 from django.db.models import Sum, DecimalField
 from django.db.models.functions import Coalesce
 from .models import (
@@ -468,7 +470,7 @@ def ingest_nysaves_rows(rows, user: User, filename: str,
     errors = []
     warnings = []
     total_rows = 0
-    today = date.today()
+    today = timezone.localdate()
 
     for row in rows:
         portfolio_name = (row.get('Portfolio Name') or '').strip()
@@ -953,8 +955,7 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
 
     # Calculate target allocations from glidepath rule if available
     # Do this BEFORE formatting so we can add missing categories
-    from datetime import datetime
-    current_year = datetime.now().year
+    current_year = current_calendar_year()
 
     target_class_breakdown = {}
     target_category_breakdown = {}

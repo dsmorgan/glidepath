@@ -598,10 +598,8 @@ on the History page and correct it if needed.
 and the scrape updated none of them, which usually means the price page
 changed.
 
-Job times follow Django's `TIME_ZONE` setting, not the container's clock:
-Django sets the process time zone from it at startup. Glidepath doesn't set
-`TIME_ZONE` yet, so Django's default, `America/Chicago`, applies (ADR-0011,
-still under review, proposes `America/New_York`). Defaults avoid the hour
+Job times follow Django's `TIME_ZONE` setting, which is `America/New_York`
+(ADR-0011), not the container's clock. Defaults avoid the hour
 around midnight, because `capture_year_end_values` picks the year from the
 current date. Set `GLIDEPATH_SCHEDULE_<JOB>` to `HH:MM` (24-hour) to change a
 time, or to `off` to disable a job, for example

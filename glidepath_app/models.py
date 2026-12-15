@@ -1,4 +1,3 @@
-from datetime import datetime
 from decimal import Decimal
 import uuid
 from django.core.validators import MaxValueValidator, MinValueValidator
@@ -6,6 +5,7 @@ from django.db import models
 from django.contrib.auth.hashers import make_password
 
 from .fields import EncryptedTextField
+from .timeutil import current_calendar_year
 
 
 # Account types shared across Portfolio, RuleSet, and AccountUpload. Defined once
@@ -467,7 +467,7 @@ class Portfolio(models.Model):
         """
         if self.year_born is None or self.enrollment_age is None:
             return None
-        return self.year_born + self.enrollment_age - datetime.now().year
+        return self.year_born + self.enrollment_age - current_calendar_year()
 
     def get_balance_info(self):
         """
@@ -541,8 +541,7 @@ class Portfolio(models.Model):
         """
         if not self.year_born:
             return None
-        from datetime import datetime
-        return datetime.now().year - self.year_born
+        return current_calendar_year() - self.year_born
 
     def get_years_to_retirement(self):
         """

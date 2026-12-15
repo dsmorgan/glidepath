@@ -155,9 +155,10 @@ def query_polygon(ticker: str, api_key: str) -> Dict[str, Any]:
     try:
         import requests
         from datetime import datetime, timedelta
+        from django.utils import timezone
 
         # Get previous business day for snapshot
-        date = (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d')
+        date = (timezone.localtime() - timedelta(days=1)).strftime('%Y-%m-%d')
 
         # Get ticker details
         details_url = f'https://api.polygon.io/v3/reference/tickers/{ticker}'
@@ -194,7 +195,7 @@ def query_polygon(ticker: str, api_key: str) -> Dict[str, Any]:
                 'low': result.get('l'),
                 'close': result.get('c'),
                 'volume': result.get('v'),
-                'timestamp': datetime.fromtimestamp(result.get('t', 0) / 1000).strftime('%Y-%m-%d') if result.get('t') else None,
+                'timestamp': datetime.fromtimestamp(result.get('t', 0) / 1000, tz=timezone.get_current_timezone()).strftime('%Y-%m-%d') if result.get('t') else None,
             })
 
         # Remove None values

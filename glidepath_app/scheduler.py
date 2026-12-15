@@ -57,14 +57,12 @@ class Job:
 
 
 def local_now() -> datetime:
-    """Naive current time in Django's TIME_ZONE (works with USE_TZ on or off).
+    """Naive wall-clock time in Django's TIME_ZONE.
 
-    Django sets the process TZ from settings.TIME_ZONE at startup, so
-    ``datetime.now()`` is already in that zone when USE_TZ is False.
+    Schedule times are ``HH:MM`` wall-clock values, so the scheduler compares
+    naive local datetimes with each other.
     """
-    if settings.USE_TZ:
-        return timezone.localtime().replace(tzinfo=None)
-    return datetime.now()
+    return timezone.localtime().replace(tzinfo=None)
 
 
 def parse_time(raw: str) -> dtime:

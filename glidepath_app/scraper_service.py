@@ -132,7 +132,7 @@ def refresh_virtual_fund_prices(provider_slug: str) -> dict:
         scraped_by_norm[norm] = (name, price, as_of)
 
     funds = list(VirtualFund.objects.filter(provider=provider, is_active=True))
-    today = timezone.now().date()
+    today = timezone.localdate()
 
     updated_funds = []
     not_updated = []

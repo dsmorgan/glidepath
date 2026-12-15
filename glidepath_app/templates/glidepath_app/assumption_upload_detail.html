@@ -5,7 +5,7 @@
     <div class="mb-6">
         <h1 class="text-3xl font-bold text-gray-900 mb-2">Assumption Upload Details</h1>
         <div class="text-sm text-gray-600">
-            <p><strong>Uploaded:</strong> <span class="upload-datetime" data-utc="{{ upload.upload_datetime.isoformat }}">{{ upload.upload_datetime|date:"Y-m-d H:i:s" }} UTC</span></p>
+            <p><strong>Uploaded:</strong> <span class="upload-datetime" data-utc="{{ upload.upload_datetime.isoformat }}">{{ upload.upload_datetime|date:"Y-m-d H:i:s" }} ET</span></p>
             <p><strong>File Date:</strong> {{ upload.file_datetime }}</p>
             <p><strong>Type:</strong> {{ upload.get_upload_type_display }}</p>
             <p><strong>Filename:</strong> {{ upload.filename }}</p>

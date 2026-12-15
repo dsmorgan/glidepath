@@ -28,7 +28,7 @@
                 <h2 class="text-xl font-semibold text-gray-900">{{ entry.provider.name }}</h2>
                 <p class="text-xs text-gray-500">
                     slug: {{ entry.provider.slug }}
-                    {% if entry.provider.last_price_refresh %}· prices refreshed {{ entry.provider.last_price_refresh|date:"Y-m-d H:i" }} UTC{% else %}· prices never refreshed{% endif %}
+                    {% if entry.provider.last_price_refresh %}· prices refreshed {{ entry.provider.last_price_refresh|date:"Y-m-d H:i" }} ET{% else %}· prices never refreshed{% endif %}
                 </p>
             </div>
             {% if is_admin %}

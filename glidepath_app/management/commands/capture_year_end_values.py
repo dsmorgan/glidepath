@@ -27,7 +27,6 @@ stale value that would then stick forever.
 from datetime import date, datetime
 from decimal import Decimal
 
-from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
@@ -52,8 +51,7 @@ def _year_window(year: int):
     start = datetime(year, 1, 1)
     year_end = datetime(year + 1, 1, 1)
     end = datetime(year + 1, 2, 1)
-    if settings.USE_TZ:
-        start, year_end, end = (timezone.make_aware(d) for d in (start, year_end, end))
+    start, year_end, end = (timezone.make_aware(d) for d in (start, year_end, end))
     return start, year_end, end
 
 
@@ -73,7 +71,7 @@ def _mask(account_number: str) -> str:
 
 
 def _today() -> date:
-    return datetime.now().date()
+    return timezone.localdate()
 
 
 def gap_days(upload, year_end) -> float:
