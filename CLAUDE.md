@@ -538,6 +538,10 @@ gt-retire-age,lt-retire-age,Stocks,Bonds,Stocks:Large Cap,Stocks:Small Cap
 - The `upload_rules` view detects HTMX requests and returns partial HTML (`rules.html`) instead of full page
 - This enables dynamic rule list updates without full page reloads
 
+## Version
+
+`__version__` lives in `glidepath_project/__init__.py` (bumped by the release recipe, tagged `vX.Y.Z`). The build commit comes from `GLIDEPATH_BUILD_COMMIT`, else `.git` at the project root (read without git); `glidepath_app/version_info.py` caches it, and the `glidepath_version` context processor shows it only to signed-in users (nav brand title, Settings footer).
+
 ## Testing Strategy
 
 Tests in `glidepath_app/tests.py`:
@@ -565,6 +569,7 @@ Multi-account-type / 529 coverage (same file):
 - **InlineHandlerXssTests** — user data reaches inline `on*=` handlers only through `data-*` attributes (portfolio create/edit account numbers, fund tickers, benchmark names), and the funds sort/order query params are whitelisted
 - **HealthzTests** (`test_health.py`) — `/healthz` is public, returns only `ok`, works with DEBUG off, still enforces ALLOWED_HOSTS, and returns 503 without detail when the database is unreadable or unmigrated
 - **SessionHardeningTests** — session-key cycling on password and OIDC login, disabled/deleted users logged out, demoted admins get 403, the middleware/context-processor path adds only one user query (views that call `_acting_user` still load the user again), admin-only `select_user` with same-site Referer redirects
+- **VersionInfoTests** — `GLIDEPATH_BUILD_COMMIT` wins, `.git` HEAD parsing (loose ref, packed-refs, detached, gitdir pointer) without running git, nav title + Settings line for signed-in users only, none on the login page
 
 Run tests with: `docker-compose run --rm web python manage.py test`
 
