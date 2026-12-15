@@ -1,5 +1,7 @@
 """Context processors for Glidepath application."""
 
+from django.core.exceptions import ValidationError
+
 from .models import User
 from .version_info import version_string
 
@@ -18,7 +20,7 @@ def users_context(request):
     if current_user is None and user_id:
         try:
             current_user = User.objects.get(id=user_id)
-        except User.DoesNotExist:
+        except (User.DoesNotExist, ValidationError, ValueError):
             pass
 
     # For admins, show all users and allow selection
@@ -50,6 +52,6 @@ def users_context(request):
         # identity dropdown binds to this so it always shows who you're logged in as.
         'logged_in_user': current_user,
         'is_admin': is_admin,
-        # Only for signed-in users; never expose the version to anonymous visitors.
-        'glidepath_version': version_string() if current_user else '',
+        # Only when the middleware validated the user (not the session fallback above); never expose the version to anonymous visitors.
+        'glidepath_version': version_string() if getattr(request, 'logged_in_user', None) else '',
     }

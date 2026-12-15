@@ -62,14 +62,14 @@ def commit_from_git(root):
             sha = head
         if sha and _is_sha(sha):
             return sha[:SHORT_SHA_LENGTH]
-    except (OSError, ValueError):
+    except Exception:  # never raise: this runs for every request if uncached
         pass
     return None
 
 
 def resolve_commit(root):
-    env = os.environ.get("GLIDEPATH_BUILD_COMMIT", "").strip()
-    if env:
+    env = os.environ.get("GLIDEPATH_BUILD_COMMIT", "").strip().lower()
+    if _is_sha(env):
         return env[:SHORT_SHA_LENGTH]
     return commit_from_git(root)
 
