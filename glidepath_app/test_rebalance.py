@@ -1,5 +1,8 @@
 """Rebalance tests: pending activity (#118)."""
 
+from decimal import Decimal
+from unittest import mock
+
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
 
@@ -8,8 +11,8 @@ from .account_services import (
     is_pending_activity_symbol,
 )
 from .models import (
-    AccountPosition, AccountUpload, AssetCategory, Fund, Portfolio,
-    PortfolioItem, User,
+    AccountPosition, AccountUpload, AssetCategory, Fund, FundProvider, Portfolio,
+    PortfolioItem, User, VirtualFund, VirtualFundComposition,
 )
 from .services import import_glidepath_rules
 
@@ -67,3 +70,86 @@ class PendingActivityTests(TestCase):
         rb = calculate_rebalance_recommendations(self._portfolio(), tolerance=2.0)
         self.assertEqual(rb["recommendations"], [])
         self.assertTrue(rb["net_balanced"])
+
+
+def _cat(name, asset_class, subtotal, target_pct, holdings):
+    return {
+        "category": name, "asset_class": asset_class, "subtotal": subtotal,
+        "current_pct": subtotal / 10.0, "target_pct": target_pct,
+        "symbols": [{"account_number": a, "ticker": name.upper(), "value": v,
+                     "preference": None} for a, v in holdings],
+    }
+
+
+class CappedSellTests(TestCase):
+    """#124: reported totals derive from the allocations actually shown."""
+
+    def setUp(self):
+        user = User.objects.create(username="cs", email="cs@example.com")
+        self.pf = Portfolio.objects.create(user=user, name="cs", account_type="retirement")
+
+    def _run(self, categories):
+        analysis = {"total_value": 1000.0, "target_category_breakdown": {"x": 1},
+                    "category_details": categories}
+        with mock.patch("glidepath_app.account_services.get_portfolio_analysis",
+                        return_value=analysis):
+            return calculate_rebalance_recommendations(self.pf, tolerance=2.0)
+
+    def test_sell_amount_is_capped_by_holdings(self):
+        # S1 must shed $300 but the accounts only hold $200 of it (a negative
+        # holding elsewhere), so only $200 can be sold and bought.
+        rb = self._run([
+            _cat("S1", "Stocks", 300.0, 0.0, [("A1", 200.0)]),
+            _cat("B1", "Bonds", 100.0, 40.0, [("A1", 100.0)]),
+            _cat("B2", "Bonds", 600.0, 60.0, [("A1", 600.0)]),
+        ])
+        sells = [r for r in rb["recommendations"] if r["action"] == "Sell"]
+        self.assertEqual(len(sells), 1)
+        shown = round(sum(a["amount"] for a in sells[0]["account_allocations"]), 2)
+        self.assertEqual(shown, 200.0)
+        self.assertEqual(sells[0]["amount"], shown)
+        self.assertEqual(rb["total_sells"], shown)
+        self.assertEqual(rb["total_sells"], rb["total_buys"])
+        self.assertTrue(rb["net_balanced"])
+
+    def test_negative_account_balance_is_never_sold(self):
+        rb = self._run([
+            _cat("S1", "Stocks", 300.0, 0.0, [("A1", 400.0), ("A2", -100.0)]),
+            _cat("B1", "Bonds", 100.0, 40.0, [("A1", 100.0)]),
+            _cat("B2", "Bonds", 600.0, 60.0, [("A1", 600.0)]),
+        ])
+        for rec in rb["recommendations"]:
+            for alloc in rec["account_allocations"]:
+                self.assertGreater(alloc["amount"], 0)
+        self.assertTrue(rb["net_balanced"])
+
+
+class SplitRoundingTests(TestCase):
+    """#124: a 529 holding split across categories keeps its whole-cent total."""
+
+    def test_virtual_fund_portions_sum_to_position_value(self):
+        user = User.objects.create(username="sr", email="sr@example.com")
+        rs = import_glidepath_rules(SimpleUploadedFile("r.csv", (
+            "gt-retire-age,lt-retire-age,Stocks,Bonds,Stocks:Large Cap,Stocks:Small Cap,Bonds:Govt\n"
+            "-100,100,60,40,30,30,40\n").encode(), content_type="text/csv"))
+        provider = FundProvider.objects.create(name="P", slug="p")
+        vf = VirtualFund.objects.create(provider=provider, name="Mix", slug="mix")
+        for i, (cat, pct) in enumerate([("Large Cap", "33.33"), ("Small Cap", "33.33"),
+                                        ("Govt", "33.34")], start=1):
+            VirtualFundComposition.objects.create(
+                virtual_fund=vf, asset_category=AssetCategory.objects.get(name=cat),
+                percentage=Decimal(pct), preference=i)
+        upload = AccountUpload.objects.create(user=user, file_datetime="x", upload_type="nysaves",
+                                              filename="n.csv", entry_count=1)
+        AccountPosition.objects.create(upload=upload, account_number="N1", symbol="mix",
+                                       description="", quantity="1", current_value="10.00",
+                                       virtual_fund=vf)
+        pf = Portfolio.objects.create(user=user, name="sr", account_type="retirement",
+                                      ruleset=rs, year_born=1990, retirement_age=65)
+        PortfolioItem.objects.create(portfolio=pf, account_number="N1", symbol="mix")
+
+        a = get_portfolio_analysis(pf)
+        parts = [Decimal(str(s["value"])) for c in a["category_details"] for s in c["symbols"]]
+        self.assertEqual(sum(parts), Decimal("10.00"))
+        subtotals = [Decimal(str(c["subtotal"])) for c in a["category_details"]]
+        self.assertEqual(sum(subtotals), Decimal("10.00"))

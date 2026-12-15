@@ -4,7 +4,7 @@ import csv
 import logging
 import re
 from io import StringIO
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, ROUND_FLOOR
 from django.db import transaction
 from django.db.models import Sum, DecimalField
 from django.db.models.functions import Coalesce
@@ -576,6 +576,23 @@ def explode_virtual_fund(virtual_fund, value: Decimal, quantity: Decimal) -> lis
     return contributions
 
 
+def _split_to_cents(total: Decimal, portions: list) -> list:
+    """Round `portions` to whole cents so they sum exactly to `total` rounded to cents.
+
+    Largest-remainder method: round every portion down, then give the leftover
+    cents to the portions with the largest fractional remainders.
+    """
+    cent = Decimal('0.01')
+    target = int((total / cent).to_integral_value(rounding=ROUND_HALF_UP))
+    scaled = [p / cent for p in portions]
+    floors = [int(x.to_integral_value(rounding=ROUND_FLOOR)) for x in scaled]
+    leftover = target - sum(floors)
+    order = sorted(range(len(portions)), key=lambda i: scaled[i] - floors[i], reverse=True)
+    for i in order[:max(leftover, 0)]:
+        floors[i] += 1
+    return [Decimal(f) * cent for f in floors]
+
+
 def resolve_position_asset_categories(position) -> list:
     """Resolve an AccountPosition to its asset-category contributions.
 
@@ -711,7 +728,11 @@ def get_portfolio_analysis(portfolio: Portfolio) -> dict:
         if virtual_fund is not None:
             contributions = explode_virtual_fund(virtual_fund, value, quantity)
             if contributions:
-                for category, _comp_pct, portion_value, portion_qty in contributions:
+                # Whole-cent portions that sum exactly to the holding's value, so
+                # category subtotals add up to the total (no cent leaks).
+                cent_values = _split_to_cents(value, [c[2] for c in contributions])
+                for (category, _comp_pct, _raw_value, portion_qty), portion_value in zip(
+                        contributions, cent_values):
                     asset_class = category.asset_class
                     category_key = f"{asset_class.name}:{category.name}"
                     class_breakdown[asset_class.name] = (
@@ -1091,6 +1112,42 @@ def _from_cents(cents: int) -> float:
     return float(Decimal(cents) / 100)
 
 
+def _plan_sell(category_details: list, category_name: str, asset_class_name: str,
+               amount_cents: int):
+    """Allocate a sell of up to `amount_cents` across accounts, largest balance first.
+
+    Only accounts with a positive balance in the category are sold from, and no
+    account is asked for more than it holds. Returns
+    (allocations, funds, sold_cents): `sold_cents` is the sum of the allocations
+    shown, which can be less than `amount_cents` when holdings run out.
+    """
+    account_holdings = {}  # account_number -> value in cents
+    funds = []
+    for cat_detail in category_details:
+        if cat_detail['category'] == category_name and cat_detail['asset_class'] == asset_class_name:
+            symbols = cat_detail.get('symbols', [])
+            for symbol_item in symbols:
+                acct = symbol_item.get('account_number')
+                account_holdings[acct] = (
+                    account_holdings.get(acct, 0) + _to_cents(symbol_item.get('value', 0)))
+            # Worst fund (highest preference number) first
+            funds = sorted(
+                symbols,
+                key=lambda x: x.get('preference') if x.get('preference') is not None else 256,
+                reverse=True)
+            break
+
+    allocations = []
+    remaining = amount_cents
+    for account_number, balance in sorted(account_holdings.items(), key=lambda x: x[1], reverse=True):
+        if remaining <= 0 or balance <= 0:
+            break
+        sell_from_account = min(remaining, balance)
+        allocations.append({'account_number': account_number, 'amount': sell_from_account})
+        remaining -= sell_from_account
+    return allocations, funds, amount_cents - remaining
+
+
 def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) -> dict:
     """
     Calculate rebalance recommendations based on tolerance threshold with account-aware allocation.
@@ -1208,58 +1265,22 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
             asset_class_name = cat['asset_class']
             sell_amount_needed = -cat['diff_cents']
 
-            # Find all accounts with holdings in this category
-            account_holdings = {}  # account_number -> value in cents
-            category_funds = []
-
-            for cat_detail in analysis_data['category_details']:
-                if cat_detail['category'] == category_name and cat_detail['asset_class'] == asset_class_name:
-                    symbols = cat_detail.get('symbols', [])
-                    # Collect holdings by account
-                    for symbol_item in symbols:
-                        acct = symbol_item.get('account_number')
-                        value = _to_cents(symbol_item.get('value', 0))
-                        if acct not in account_holdings:
-                            account_holdings[acct] = 0
-                        account_holdings[acct] += value
-
-                    # Get fund list (sorted worst to best for selling)
-                    category_funds = sorted(
-                        symbols,
-                        key=lambda x: x.get('preference') if x.get('preference') is not None else 256,
-                        reverse=True  # Highest preference first (256→1)
-                    )
-                    break
-
-            # Sort accounts by balance (largest first)
-            sorted_accounts = sorted(account_holdings.items(), key=lambda x: x[1], reverse=True)
-
-            # Allocate sells from each account until we meet target
+            allocations, category_funds, sold = _plan_sell(
+                analysis_data['category_details'], category_name, asset_class_name,
+                sell_amount_needed)
+            if sold <= 0:
+                continue
             account_allocations = []
-            remaining_to_sell = sell_amount_needed
-
-            for account_number, account_balance in sorted_accounts:
-                if remaining_to_sell <= 0:
-                    break
-
-                # Sell only what's needed (partial sale allowed from last account)
-                sell_from_account = min(remaining_to_sell, account_balance)
+            for alloc in allocations:
+                acct = alloc['account_number']
+                account_cash_available[acct] = account_cash_available.get(acct, 0) + alloc['amount']
                 account_allocations.append({
-                    'account_number': account_number,
-                    'amount': _from_cents(sell_from_account)
-                })
+                    'account_number': acct, 'amount': _from_cents(alloc['amount'])})
 
-                # Track available cash for buying
-                if account_number not in account_cash_available:
-                    account_cash_available[account_number] = 0
-                account_cash_available[account_number] += sell_from_account
-
-                remaining_to_sell -= sell_from_account
-
-            total_sells += sell_amount_needed
+            total_sells += sold
             recommendations.append({
                 'action': 'Sell',
-                'amount': _from_cents(sell_amount_needed),
+                'amount': _from_cents(sold),
                 'category': category_name,
                 'asset_class': asset_class_name,
                 'tagged': True,
@@ -1305,52 +1326,29 @@ def calculate_rebalance_recommendations(portfolio: Portfolio, tolerance: float) 
             if max_sell > 0:
                 sell_amount = min(remaining, max_sell)
 
-                # Find funds in this category
-                category_funds = []
-                account_holdings = {}
-                for cat_detail in analysis_data['category_details']:
-                    if cat_detail['category'] == cat['category'] and cat_detail['asset_class'] == cat['asset_class']:
-                        symbols = cat_detail.get('symbols', [])
-                        for symbol_item in symbols:
-                            acct = symbol_item.get('account_number')
-                            value = _to_cents(symbol_item.get('value', 0))
-                            if acct not in account_holdings:
-                                account_holdings[acct] = 0
-                            account_holdings[acct] += value
-
-                        category_funds = sorted(symbols, key=lambda x: x.get('preference') if x.get('preference') is not None else 256, reverse=True)
-                        break
-
-                # Sort accounts by balance (largest first)
-                sorted_accounts = sorted(account_holdings.items(), key=lambda x: x[1], reverse=True)
-
-                # Allocate sells
+                allocations, category_funds, sold = _plan_sell(
+                    analysis_data['category_details'], cat['category'], cat['asset_class'],
+                    sell_amount)
+                if sold <= 0:
+                    continue
                 account_allocations = []
-                remaining_to_sell = sell_amount
-                for account_number, account_balance in sorted_accounts:
-                    if remaining_to_sell <= 0:
-                        break
-                    sell_from_account = min(remaining_to_sell, account_balance)
+                for alloc in allocations:
+                    acct = alloc['account_number']
+                    account_cash_available[acct] = account_cash_available.get(acct, 0) + alloc['amount']
                     account_allocations.append({
-                        'account_number': account_number,
-                        'amount': _from_cents(sell_from_account)
-                    })
-                    if account_number not in account_cash_available:
-                        account_cash_available[account_number] = 0
-                    account_cash_available[account_number] += sell_from_account
-                    remaining_to_sell -= sell_from_account
+                        'account_number': acct, 'amount': _from_cents(alloc['amount'])})
 
-                total_sells += sell_amount
+                total_sells += sold
                 recommendations.append({
                     'action': 'Sell',
-                    'amount': _from_cents(sell_amount),
+                    'amount': _from_cents(sold),
                     'category': cat['category'],
                     'asset_class': cat['asset_class'],
                     'tagged': False,
                     'account_allocations': account_allocations,
                     'funds': category_funds
                 })
-                remaining -= sell_amount
+                remaining -= sold
 
     # Sort buy_list by deficit amount (largest first)
     buy_list.sort(key=lambda x: x['diff_cents'], reverse=True)
