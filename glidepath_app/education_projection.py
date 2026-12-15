@@ -141,6 +141,11 @@ def calculate_education_projection(portfolio) -> dict:
 
     analysis = analyze_portfolio(portfolio)
     current_balance = analysis["total_value"]
+    if current_balance < 0:
+        # Margin debit or pending activity outweighs the holdings; like the
+        # modeling page, never project from a negative balance.
+        return {"available": False, "missing": [],
+                "negative_balance": _money(current_balance)}
 
     years_to_enrollment = int(portfolio.years_to_enrollment)
     college_duration = int(portfolio.college_duration_years or 4)

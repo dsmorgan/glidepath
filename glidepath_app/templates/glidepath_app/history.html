@@ -1,5 +1,5 @@
 {% extends 'glidepath_app/base.html' %}
-{% load humanize %}
+{% load humanize money %}
 {% block title %}Glidepath - History{% endblock %}
 {% block content %}
 <div class="space-y-6">
@@ -127,9 +127,9 @@
         <div class="flex items-baseline justify-between flex-wrap gap-2 mb-3">
             <h2 class="text-xl font-semibold text-gray-900">{{ group.year }}</h2>
             <div class="text-sm text-gray-600 space-x-4">
-                {% if group.value_total %}<span>Year-end total: <strong class="text-gray-900">${{ group.value_total|floatformat:2|intcomma }}</strong></span>{% endif %}
-                <span class="text-green-700">Contributions: <strong>${{ group.contributions|floatformat:2|intcomma }}</strong></span>
-                <span class="text-red-700">Withdrawals: <strong>${{ group.withdrawals|floatformat:2|intcomma }}</strong></span>
+                {% if group.value_total %}<span>Year-end total: <strong class="text-gray-900">{{ group.value_total|dollars }}</strong></span>{% endif %}
+                <span class="text-green-700">Contributions: <strong>{{ group.contributions|dollars }}</strong></span>
+                <span class="text-red-700">Withdrawals: <strong>{{ group.withdrawals|dollars }}</strong></span>
             </div>
         </div>
 
@@ -149,7 +149,7 @@
                         {% if v.account_number %}{{ v.account_number }} <span class="text-xs text-gray-400 font-sans">account</span>
                         {% else %}{{ v.symbol }} <span class="text-xs text-gray-400 font-sans">fund</span>{% endif %}
                     </td>
-                    <td class="px-4 py-2 text-sm text-gray-900 text-right font-mono">${{ v.value|floatformat:2|intcomma }}</td>
+                    <td class="px-4 py-2 text-sm text-gray-900 text-right font-mono">{{ v.value|dollars }}</td>
                     <td class="px-4 py-2 text-right">
                         <form method="post" class="inline" onsubmit="return confirm('Delete this value?');">
                             {% csrf_token %}
@@ -181,7 +181,7 @@
                     <td class="px-4 py-2 text-sm {% if f.flow_type == 'contribution' %}text-green-700{% else %}text-red-700{% endif %}">{{ f.get_flow_type_display }}</td>
                     <td class="px-4 py-2 text-sm text-gray-900 font-mono">{{ f.account_number|default:"—" }}</td>
                     <td class="px-4 py-2 text-sm text-gray-600">{{ f.label|default:"—" }}</td>
-                    <td class="px-4 py-2 text-sm text-gray-900 text-right font-mono">${{ f.amount|floatformat:2|intcomma }}</td>
+                    <td class="px-4 py-2 text-sm text-gray-900 text-right font-mono">{{ f.amount|dollars }}</td>
                     <td class="px-4 py-2 text-right">
                         <form method="post" class="inline" onsubmit="return confirm('Delete this entry?');">
                             {% csrf_token %}
