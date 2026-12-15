@@ -207,7 +207,7 @@ glidepath/
 - `id`: UUID primary key
 - `name`: Provider name (unique)
 - `type`: Provider type (currently only OAuth2/OIDC)
-- `issuer`: OIDC issuer URL; Authlib reads endpoints and signing keys from its discovery document. Blank only on providers saved before migration 0034, which can't sign in until an admin fills it in
+- `issuer`: OIDC issuer URL; Authlib reads endpoints and signing keys from its discovery document. Blank only on providers saved before migration 0038, which can't sign in until an admin fills it in
 - `auto_provision_users`: Create a regular user on first sign-in (verified email, no account using it)
 - `disabled`: Hides the provider and refuses its sign-ins
 - `client_id`: OAuth client ID
@@ -239,7 +239,9 @@ glidepath/
 - `user`: Foreign key to User
 - `upload_datetime`: Timestamp when file was uploaded
 - `file_datetime`: Raw date/time string from CSV file
-- `upload_type`: Type of upload (currently 'fidelity')
+- `as_of`: When the holdings were valued, parsed from `file_datetime` at import (`file_dates.py`); the upload time when the source has no file date (NYSaves) or the date wasn't recognized
+- `as_of_source`: `file`, `upload` (source has no file date), or `unparsed` (flagged in the UI)
+- `upload_type`: Type of upload (`fidelity`, `etrade`, `nysaves`)
 - `filename`: Original filename
 - `entry_count`: Number of positions in the upload
 - Related to: User (many:1), AccountPosition (1:many)
@@ -263,7 +265,15 @@ glidepath/
 - `cost_basis_total`: Total cost basis (string)
 - `average_cost_basis`: Average cost per share (string)
 - `type`: Position type (string)
+- `quantity_decimal`, `last_price_decimal`, `current_value_decimal`: Decimal (20 digits, 6 places) parsed from the three text columns by `money.parse_amount` in `save()` (migration 0035 filled existing rows). On SQLite they are stored as REAL and keep only 15 significant digits, so `parse_amount` accepts only amounts below 10^12 (`money.AMOUNT_LIMIT`); anything larger, like NaN or infinity, is treated as unreadable. NULL means blank or unreadable text (`--`, `n/a`), never 0. Analysis reads only these; the text columns stay as the brokerage's display/audit copy. `bulk_create()`/`update()` skip `save()`, so set both there.
 - Related to: AccountUpload (many:1)
+
+**Account** - One account a user holds, keyed (user, account_number) like every other account reference (#109, ADR-0012)
+- `name`, `institution` (the upload type), `account_type`, `last_as_of`: follow the current snapshot
+- `tax_type` (blank until #135; `529` for NYSaves), `beneficiary` (NYSaves account name): set when first seen, then left alone
+- Maintained by `account_services.sync_accounts(user)` after every import and upload deletion; positions don't link to it yet (#113)
+
+**Current holdings (ADR-0012)** - `account_services.current_uploads(user, account_numbers)` picks each account's snapshot by latest `as_of`, upload time breaking ties; an `unparsed` upload wins only if uploaded after the newest dated one (`newest_snapshot`). Every "latest holdings" path uses it (analysis, rebalance, modeling, History live point, 529 dashboard, year-end capture by `as_of`). `get_portfolio_analysis` returns `holdings_as_of` (per account: date, source, age, stale), `as_of` (the oldest snapshot) and `as_of_stale`; snapshots older than `file_dates.STALE_AFTER_DAYS` (30) are flagged wherever current values show. `missing_from_newer_exports` flags (but still counts) an account a newer same-institution export left out while listing one of its old export-mates (`holdings_as_of[].missing_from`, `as_of_missing`).
 
 **Portfolio** - Stores portfolio configurations for grouping account positions
 - `id`: UUID primary key
@@ -310,12 +320,12 @@ time_window = current_year - year_born - age      # age = retirement_age OR enro
 - **Fund** — `preference` (display/recommendation priority; 1–10 = recommended), with `is_recommended` / `get_sort_preference` helpers.
 
 #### Services
-- **account_services.py** — `parse_nysaves_csv()` parses a NYSaves holdings export and matches portfolio names to seeded VirtualFunds by normalized name (surfacing unmatched/unvaluable rows rather than importing them as $0). `explode_virtual_fund()` / `resolve_position_asset_categories()` do the look-through: a virtual fund's value is distributed across `AssetCategory` per its composition. `get_portfolio_analysis()` handles both real tickers and virtual-fund explosion plus the unified time-window above.
+- **account_services.py** — `parse_nysaves_csv()` parses a NYSaves holdings export and matches portfolio names to seeded VirtualFunds by normalized name (surfacing unmatched/unvaluable rows rather than importing them as $0). `explode_virtual_fund()` / `resolve_position_asset_categories()` do the look-through: a virtual fund's value is distributed across `AssetCategory` per its composition. `analyze_portfolio()` handles both real tickers and virtual-fund explosion plus the unified time-window above, all money in Decimal; `get_portfolio_analysis()` is the same dict converted by `float_payload()` for the Chart.js payloads and Monte Carlo (the only float boundary). Holdings whose `current_value_decimal` is NULL are left out of every total, listed in `unvalued`, and shown as a warning on the portfolio, 529 dashboard, and modeling pages and as a rebalance note.
 - **scraper_service.py** — `refresh_virtual_fund_prices(provider_slug)` updates VirtualFund unit prices via a provider-specific scraper in the `SCRAPERS` registry (NYSaves uses the acs529 JSON API). `last_price_refresh` is stamped **only when ≥1 fund updates**, which drives a 1-hour UI refresh cooldown. `_normalize_name()` bridges feed-vs-catalog naming.
 - **education_projection.py** — `calculate_education_projection(portfolio)` produces a deterministic year-by-year accumulation→withdrawal balance trajectory, funding gap, and `calculate_required_contribution()` back-solver. The deterministic analogue of `monte_carlo.py` for retirement.
 
 #### Views & UI
-- **education_dashboard** (`/portfolios/<id>/education/`, name `education_dashboard`) — holdings sourced from the latest `nysaves` upload, read-only current-vs-target drift, and the projection table/chart. Owner-scoped (admins may act as a selected user).
+- **education_dashboard** (`/portfolios/<id>/education/`, name `education_dashboard`) — holdings sourced from each account's current `nysaves` snapshot (latest `as_of`, shown per holding), read-only current-vs-target drift, and the projection table/chart. Owner-scoped (admins may act as a selected user).
 - **Virtual Funds admin** (`/virtual-funds/…`: `virtual_funds_view`, `fund_provider_detail`, `virtual_fund_detail`, `refresh_provider_prices`, deletes) — admin-only CRUD for providers/funds/compositions plus the manual "Refresh Prices" trigger (cooldown-gated; composition formset validates sum-to-100).
 - **Rules page** relabels the time-window fields and the chart's milestone marker by account type (retirement → "Retirement"; education → "Enrollment"), driven by `window.glidepathConfig`.
 - **Portfolio create/edit** — an account-type selector toggles retirement (Year Born + Retirement Age) vs education (Year Born + Enrollment Age + funding fields); initial visibility is rendered server-side from `account_type`.
@@ -323,7 +333,7 @@ time_window = current_year - year_born - age      # age = retirement_age OR enro
 #### Management commands
 - `refresh_fund_prices` — refresh virtual-fund prices for active providers; exits non-zero when a provider fails or has active funds but updated none. `run_scheduler` runs it nightly.
 - `verify_compositions` — audit that every VirtualFund's composition sums to 100%.
-- `capture_year_end_values` — snapshot each account's year-end value into `HistoricalValue` for a year (default: last year; never overwrites). Uploads are position exports valued on the upload day, so per account it uses the usable upload closest to midnight Jan 1 (newest on/before Dec 31, or earliest January one if closer; blank/≤0/unparseable totals fall through to the next-closest). `run_scheduler` runs it Jan 8–21: until Jan 20 it skips accounts whose best upload is >7 days away (waiting); Jan 21, `--final` or `--year` record the best available. Exits non-zero when it recorded a gap over 7 days.
+- `capture_year_end_values` — snapshot each account's year-end value into `HistoricalValue` for a year (default: last year; never overwrites). Uploads are position exports valued at their `as_of` (file date), so per account it uses the usable upload whose `as_of` is closest to midnight Jan 1 (newest on/before Dec 31, or earliest January one if closer; blank/≤0/unparseable totals fall through to the next-closest). `run_scheduler` runs it Jan 8–21: until Jan 20 it skips accounts whose best upload is >7 days away (waiting); Jan 21, `--final` or `--year` record the best available. Skips accounts a newer same-institution export in the window left out (closed or rolled over) unless `--final`. Exits non-zero when it recorded a gap over 7 days.
 - `backup_db` / `restore_db` — verified SQLite online backups with retention (snapshot + integrity check in a `.staging` file next to the DB, then a hash-verified byte copy to the backup dir, so SQLite never opens files on the share), and restore (keeps the current DB as `.pre-restore-<time>Z`, raw bytes if it is corrupt). See README "Backing up the database".
 - `run_scheduler` — the sidecar job loop (backup, clearsessions, year-end capture, price refresh); each job runs as a `manage.py` child process with a time limit. See README "Scheduled jobs".
 
@@ -566,11 +576,14 @@ Multi-account-type / 529 coverage (same file):
 - **ModelingViewTests** — unmapped positions warn without blocking the simulation; retiree labels render with the `json_script` chart payload; a lifespan before retirement age is a form error
 - **RuleImportAtomicityTests** — failed rule imports leave no RuleSet; bad percent (including NaN/Infinity) or age cells give a friendly error, not a 500
 - **RebalanceRoundingTests** — rebalance totals are summed in whole cents so a netted plan reports balanced
+- **Decimal money** (`test_decimal_money.py`) — `parse_amount` formats (`$`, commas, parentheses, `--`, `n/a`, NaN, the 10^12 limit, `1e1000000` overflow), boundary values surviving a save and reload, `AccountPosition.save()` fills the Decimal columns, all three importers, unvalued holdings excluded and warned on the portfolio/529/modeling pages, in rebalance notes and in the analysis CSV, and the 0035 data migration (MigrationExecutor, synthetic rows across batches)
+- **CSV formula guard** (`test_csv_safe.py`) — `csv_safe()` (`csv_safe.py`) prefixes `'` to text starting with `=`, `+`, `-`, `@`, tab or CR and leaves numbers alone; the portfolio-analysis CSV export applies it to every user-derived text cell (category, asset class, account, symbol, upload text) but not to the amounts it formats
 - **HistoryTests** — year-end value XOR constraint and account-beats-symbol precedence, cash-flow attribution, flow-adjusted benchmark math, History page CRUD + admin-only benchmark gating, `capture_year_end_values` window/idempotency, chart-payload XSS hardening
 - **ChartPayloadXssTests** — every chart payload (portfolios, rules, assumptions, modeling, 529 dashboard) renders via `|json_script`; a `</script>` account number cannot break out
 - **InlineHandlerXssTests** — user data reaches inline `on*=` handlers only through `data-*` attributes (portfolio create/edit account numbers, fund tickers, benchmark names), and the funds sort/order query params are whitelisted
 - **HealthzTests** (`test_health.py`) — `/healthz` is public, returns only `ok`, works with DEBUG off, still enforces ALLOWED_HOSTS, and returns 503 without detail when the database is unreadable or unmigrated
 - **test_auth.py** (ADR-0008) — `OIDCSignInTests`/`OIDCLinkTests` run Authlib against a fake provider at the HTTP adapter (forged signature, wrong `iss`/`aud`/`nonce`, expired, missing ID token, state mismatch, no email linking for users or admins, verified-email provisioning, linking from Settings); `SessionHardeningTests` (session-key cycling, disabled/deleted users signed out, demoted admins get 403, one user query, act-as and `select_user`); `LoginFailureTests` (one message, axes lockouts per username + IP, proxy count); `PasswordChangeTests` (current password, other sessions end)
+- **Account as-of tests** (`test_account_as_of.py`) — file-date parsing (Fidelity, E-Trade, numeric, zones, unrecognized and future dates), storage under USE_TZ on/off, importers stamp `as_of`, ordering by file date (older export uploaded later, same-date ties, account missing from a newer export), stale flags, Account sync and the 0037 backfill, as-of display on Accounts/upload detail/portfolio/CSV/529 dashboard, year-end capture by file date
 - **VersionInfoTests** — `GLIDEPATH_BUILD_COMMIT` wins, `.git` HEAD parsing (loose ref, packed-refs, detached, gitdir pointer) without running git, nav title + Settings line for signed-in users only, none on the login page
 
 Run tests with: `docker-compose run --rm web python manage.py test`
@@ -679,7 +692,7 @@ Glidepath uses `django.contrib.auth` with `glidepath_app.User` as
   password see no form. An admin setting a password in the user form ends
   that user's sessions (their own session is kept).
 - Logout is POST-only.
-- Migration 0034 deleted all pre-ADR-0008 sessions.
+- Migration 0038 deleted all pre-ADR-0008 sessions.
 
 ## Known Issues and Limitations
 

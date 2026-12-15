@@ -4,8 +4,10 @@ from django.conf import settings
 from django.contrib.auth.base_user import AbstractBaseUser, BaseUserManager
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
+from django.utils import timezone
 
 from .fields import EncryptedTextField
+from .money import AMOUNT_DECIMAL_PLACES, AMOUNT_MAX_DIGITS, parse_amount
 from .timeutil import current_calendar_year
 
 
@@ -398,6 +400,20 @@ class AccountUpload(models.Model):
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="account_uploads")
     upload_datetime = models.DateTimeField(auto_now_add=True)
     file_datetime = models.CharField(max_length=200, help_text="Raw date/time string from CSV file")
+    as_of = models.DateTimeField(
+        default=timezone.now, db_index=True,
+        help_text="When the holdings were valued: the file's own date, or the "
+                  "upload time when the file has none (see as_of_source). Current "
+                  "holdings per account come from the upload with the latest as_of."
+    )
+    as_of_source = models.CharField(
+        max_length=20, default='upload',
+        choices=[
+            ('file', 'File date'),
+            ('upload', 'Upload time (the source has no file date)'),
+            ('unparsed', 'Upload time (file date not recognized)'),
+        ],
+    )
     upload_type = models.CharField(max_length=50, choices=UPLOAD_TYPE_CHOICES)
     account_type = models.CharField(
         max_length=20, choices=ACCOUNT_TYPE_CHOICES, default='retirement'
@@ -443,11 +459,102 @@ class AccountPosition(models.Model):
     average_cost_basis = models.CharField(max_length=50, blank=True)
     type = models.CharField(max_length=50, blank=True)
 
+    # Parsed once from quantity / last_price / current_value when the row is
+    # saved (see save()). NULL means the text was blank or not a number, so
+    # analysis flags the row instead of counting it as $0. The text columns
+    # stay as the brokerage's original display/audit copy.
+    quantity_decimal = models.DecimalField(
+        max_digits=AMOUNT_MAX_DIGITS, decimal_places=AMOUNT_DECIMAL_PLACES,
+        null=True, blank=True, editable=False,
+    )
+    last_price_decimal = models.DecimalField(
+        max_digits=AMOUNT_MAX_DIGITS, decimal_places=AMOUNT_DECIMAL_PLACES,
+        null=True, blank=True, editable=False,
+    )
+    current_value_decimal = models.DecimalField(
+        max_digits=AMOUNT_MAX_DIGITS, decimal_places=AMOUNT_DECIMAL_PLACES,
+        null=True, blank=True, editable=False,
+    )
+
+    # text column -> Decimal column parsed from it
+    AMOUNT_FIELDS = {
+        "quantity": "quantity_decimal",
+        "last_price": "last_price_decimal",
+        "current_value": "current_value_decimal",
+    }
+
     class Meta:
         ordering = ["upload", "account_number", "symbol"]
 
     def __str__(self) -> str:
         return f"{self.symbol} - {self.account_number}"
+
+    def save(self, *args, **kwargs):
+        # The Decimal columns always mirror the text, so every ORM write path
+        # (importers, tests, the shell) keeps them in sync. bulk_create() and
+        # QuerySet.update() skip save(): set the Decimal columns yourself there.
+        for text_field, decimal_field in self.AMOUNT_FIELDS.items():
+            setattr(self, decimal_field, parse_amount(getattr(self, text_field)))
+        update_fields = kwargs.get("update_fields")
+        if update_fields is not None:
+            extra = [d for t, d in self.AMOUNT_FIELDS.items() if t in update_fields]
+            kwargs["update_fields"] = list(update_fields) + extra
+        super().save(*args, **kwargs)
+
+    @property
+    def is_valued(self) -> bool:
+        """False when current_value is blank or could not be read as a number."""
+        return self.current_value_decimal is not None
+
+
+class Account(models.Model):
+    """One brokerage or 529 account a user holds, keyed like every other
+    account reference in Glidepath: (owner, account number as stored on the
+    positions). Holdings still live on AccountPosition; ``sync_accounts`` in
+    account_services keeps these rows and ``last_as_of`` in step with the
+    uploads."""
+
+    TAX_TYPE_CHOICES = [
+        ('', 'Not set'),
+        ('taxable', 'Taxable'),
+        ('traditional', 'Traditional (tax-deferred)'),
+        ('roth', 'Roth'),
+        ('hsa', 'HSA'),
+        ('529', '529 plan'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="accounts")
+    account_number = models.CharField(max_length=50)
+    name = models.CharField(max_length=200, blank=True,
+                            help_text="Account name from the newest snapshot.")
+    institution = models.CharField(
+        max_length=50, choices=AccountUpload.UPLOAD_TYPE_CHOICES,
+        help_text="Where the holdings come from (the upload type)."
+    )
+    account_type = models.CharField(
+        max_length=20, choices=ACCOUNT_TYPE_CHOICES, default='retirement'
+    )
+    tax_type = models.CharField(max_length=20, choices=TAX_TYPE_CHOICES, blank=True)
+    beneficiary = models.CharField(max_length=200, blank=True,
+                                   help_text="529 beneficiary, when known.")
+    last_as_of = models.DateTimeField(
+        null=True, blank=True,
+        help_text="as_of of the newest upload holding this account; null when "
+                  "no upload holds it any more."
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["user", "account_number"],
+                                    name="unique_account_per_user"),
+        ]
+        ordering = ["account_number"]
+
+    def __str__(self) -> str:
+        return f"{self.user.username} - {self.account_number}"
 
 
 class Portfolio(models.Model):
@@ -518,26 +625,17 @@ class Portfolio(models.Model):
         Reuses existing get_portfolio_analysis() logic.
 
         Returns:
-            dict with keys: total_balance, allocation, upload_date, days_since_upload,
-            unmapped_positions (list of {'symbol', 'account_number', 'value'})
+            dict with keys: total_balance, allocation, as_of (the oldest
+            current snapshot's date), as_of_days, as_of_stale, as_of_missing,
+            unmapped_positions (list of {'symbol', 'account_number', 'value'}),
+            unvalued_positions (list of {'account_number', 'ticker', 'text'}:
+            holdings whose value is blank or unreadable, left out of the balance)
         """
         from .account_services import get_portfolio_analysis
-        from django.utils import timezone
+        from .file_dates import age_days
 
         analysis = get_portfolio_analysis(self)
-
-        # Find most recent upload date across all accounts in this portfolio
-        # Get account numbers from portfolio items
-        account_numbers = self.items.values_list('account_number', flat=True).distinct()
-
-        # Find most recent upload for any of these accounts
-        latest_upload = AccountUpload.objects.filter(
-            user=self.user,
-            positions__account_number__in=account_numbers
-        ).order_by('-upload_datetime').first()
-
-        upload_date = latest_upload.upload_datetime if latest_upload else None
-        days_since_upload = (timezone.now() - upload_date).days if upload_date else None
+        as_of = analysis.get('as_of')
 
         # get_portfolio_analysis puts symbols missing from the fund list in an
         # "Unknown" asset class and funds without a category in "Other"; both
@@ -570,9 +668,12 @@ class Portfolio(models.Model):
             'unmapped_negative_total': analysis.get('unmapped_negative_total', 0),
             # Current dollar value by asset class (includes "Other"/"Unknown").
             'allocation': analysis.get('class_breakdown', {}),
-            'upload_date': upload_date,
-            'days_since_upload': days_since_upload,
+            'as_of': as_of,
+            'as_of_days': age_days(as_of),
+            'as_of_stale': analysis.get('as_of_stale', False),
+            'as_of_missing': analysis.get('as_of_missing', False),
             'unmapped_positions': unmapped_positions,
+            'unvalued_positions': analysis.get('unvalued', []),
         }
 
     def get_current_age(self):

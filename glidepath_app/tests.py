@@ -1648,7 +1648,8 @@ class HistoryTests(TestCase):
                                               upload_type="fidelity", filename="f.csv", entry_count=2)
         # Place the upload inside the 2025 window (auto_now_add needs an update()).
         AccountUpload.objects.filter(id=upload.id).update(
-            upload_datetime=timezone.make_aware(datetime(2025, 12, 30)))
+            upload_datetime=timezone.make_aware(datetime(2025, 12, 30)),
+            as_of=timezone.make_aware(datetime(2025, 12, 30)))
         AccountPosition.objects.create(upload=upload, account_number="A1", symbol="VTI",
                                        description="", quantity="10", current_value="$1,500.00")
         AccountPosition.objects.create(upload=upload, account_number="A1", symbol="BND",
@@ -1712,7 +1713,8 @@ class HistoryTests(TestCase):
         upload = AccountUpload.objects.create(user=self.user, file_datetime="x",
                                               upload_type="fidelity", filename="junk.csv", entry_count=2)
         AccountUpload.objects.filter(id=upload.id).update(
-            upload_datetime=timezone.make_aware(datetime(2025, 12, 30)))
+            upload_datetime=timezone.make_aware(datetime(2025, 12, 30)),
+            as_of=timezone.make_aware(datetime(2025, 12, 30)))
         AccountPosition.objects.create(upload=upload, account_number="J1", symbol="VTI",
                                        description="", quantity="10", current_value="1500")
         AccountPosition.objects.create(upload=upload, account_number="J1", symbol="XX",
@@ -1731,7 +1733,8 @@ class HistoryTests(TestCase):
         upload = AccountUpload.objects.create(user=self.user, file_datetime="x",
                                               upload_type="fidelity", filename="old.csv", entry_count=1)
         AccountUpload.objects.filter(id=upload.id).update(
-            upload_datetime=timezone.make_aware(datetime(2023, 6, 1)))
+            upload_datetime=timezone.make_aware(datetime(2023, 6, 1)),
+            as_of=timezone.make_aware(datetime(2023, 6, 1)))
         AccountPosition.objects.create(upload=upload, account_number="CLOSED-1", symbol="VTI",
                                        description="", quantity="10", current_value="9999")
         call_command("capture_year_end_values", "--year", "2025", "--username", "h")
@@ -2278,7 +2281,7 @@ class RebalanceRoundingTests(TestCase):
                 cat("B1", "Bonds", 100.0, 40.0012, "A1"),
             ],
         }
-        with mock.patch("glidepath_app.account_services.get_portfolio_analysis",
+        with mock.patch("glidepath_app.account_services.analyze_portfolio",
                         return_value=analysis):
             rb = calculate_rebalance_recommendations(pf, tolerance=2.0)
 
