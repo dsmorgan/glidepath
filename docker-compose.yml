@@ -10,7 +10,8 @@ services:
     build: .
     # Published on loopback by default. Behind an HTTPS reverse proxy, keep it
     # that way: Django trusts the proxy's X-Forwarded-Proto header. Set
-    # GLIDEPATH_BIND=0.0.0.0 only for plain-http LAN access in development.
+    # GLIDEPATH_BIND=0.0.0.0 only for plain-http LAN access in development, and
+    # list the LAN names or IPs in GLIDEPATH_ALLOWED_HOSTS.
     ports:
       - "${GLIDEPATH_BIND:-127.0.0.1}:8000:8000"
     volumes:

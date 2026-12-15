@@ -14,6 +14,8 @@ from django.test import SimpleTestCase, override_settings
 
 SETTINGS_PATH = Path(settings.BASE_DIR) / "glidepath_project" / "settings.py"
 
+DEV_HOSTS = ["localhost", "127.0.0.1", "[::1]"]
+
 PROD_ENV = {
     "GLIDEPATH_DEBUG": "false",
     "GLIDEPATH_SECRET_KEY": "x" * 10 + "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH",
@@ -34,7 +36,7 @@ class EnvironmentSettingsTests(SimpleTestCase):
         s = load_settings({})
         self.assertTrue(s["DEBUG"])
         self.assertTrue(s["SECRET_KEY"])
-        self.assertEqual(s["ALLOWED_HOSTS"], ["*"])
+        self.assertEqual(s["ALLOWED_HOSTS"], DEV_HOSTS)
         self.assertEqual(s["CSRF_TRUSTED_ORIGINS"], [])
         self.assertEqual(s["DATABASES"]["default"]["NAME"], s["BASE_DIR"] / "db.sqlite3")
         self.assertNotIn("SESSION_COOKIE_SECURE", s)
@@ -46,7 +48,7 @@ class EnvironmentSettingsTests(SimpleTestCase):
             "GLIDEPATH_CSRF_TRUSTED_ORIGINS", "GLIDEPATH_DB_PATH", "GLIDEPATH_HSTS_SECONDS",
         )})
         self.assertTrue(s["DEBUG"])
-        self.assertEqual(s["ALLOWED_HOSTS"], ["*"])
+        self.assertEqual(s["ALLOWED_HOSTS"], DEV_HOSTS)
         self.assertEqual(s["DATABASES"]["default"]["NAME"], s["BASE_DIR"] / "db.sqlite3")
 
     def test_production_rejects_blank_secret_key(self):
@@ -60,6 +62,14 @@ class EnvironmentSettingsTests(SimpleTestCase):
     def test_non_integer_hsts_is_rejected(self):
         with self.assertRaisesMessage(ImproperlyConfigured, "GLIDEPATH_HSTS_SECONDS"):
             load_settings({**PROD_ENV, "GLIDEPATH_HSTS_SECONDS": "1 year"})
+
+    def test_development_hosts_never_default_to_wildcard(self):
+        self.assertNotIn("*", load_settings({})["ALLOWED_HOSTS"])
+
+    def test_development_lan_hosts_are_opt_in(self):
+        s = load_settings({"GLIDEPATH_ALLOWED_HOSTS": "glidepath.lan,192.168.1.20"})
+        self.assertTrue(s["DEBUG"])
+        self.assertEqual(s["ALLOWED_HOSTS"], ["glidepath.lan", "192.168.1.20"])
 
     def test_production_requires_secret_key(self):
         env = {k: v for k, v in PROD_ENV.items() if k != "GLIDEPATH_SECRET_KEY"}

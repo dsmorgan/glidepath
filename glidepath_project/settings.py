@@ -50,8 +50,11 @@ if not SECRET_KEY:
         raise ImproperlyConfigured('GLIDEPATH_SECRET_KEY must be set when GLIDEPATH_DEBUG is false.')
     SECRET_KEY = 'django-insecure-replace-this'
 
-# Development accepts any host, as before, so LAN access keeps working.
-ALLOWED_HOSTS = _env_list('GLIDEPATH_ALLOWED_HOSTS', '*' if DEBUG else '')
+# Development defaults to loopback only. Never default to '*': the bookmarklet
+# submit URL and the OIDC redirect_uri are built from request.get_host(), so an
+# open host list invites Host-header injection and DNS rebinding. LAN access is
+# opt-in by listing the host names or IPs here.
+ALLOWED_HOSTS = _env_list('GLIDEPATH_ALLOWED_HOSTS', 'localhost,127.0.0.1,[::1]' if DEBUG else '')
 if not ALLOWED_HOSTS and not DEBUG:
     raise ImproperlyConfigured('GLIDEPATH_ALLOWED_HOSTS must be set when GLIDEPATH_DEBUG is false.')
 
