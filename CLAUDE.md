@@ -895,8 +895,8 @@ the views, not by hiding the page.
   band, or missing birth year/age; else Rebalance when worst drift exceeds
   `REBALANCE_DRIFT_POINTS` (5; the Rebalance page has its own tolerance), else
   On plan. 529 funding % and retirement success % are not shown (#141). In
-  January (Eastern) a prompt links to History when an account whose snapshot is
-  with an upload dated before Jan 1 lacks last year's account-level `HistoricalValue`.
+  January (Eastern) a prompt links to History when an account with an upload
+  dated before Jan 1 lacks last year's account-level `HistoricalValue`.
 - **Edit-gating** lives in the views: the `@admin_required` decorator (see
   `decorators.py`), explicit `is_admin` checks, and `@require_POST` on mutating
   routes. A non-admin POST to an admin route returns 403. Examples:

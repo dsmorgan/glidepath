@@ -168,8 +168,8 @@ def portfolio_rows(user, now) -> list:
 
 def year_end_prompt_year(user, accounts, now):
     """Last year, in January (Eastern), when an account that existed at the
-    year end (any upload dated before Jan 1) (current snapshot dated before Jan 1) has no account-level
-    year-end value for it; otherwise None. Accounts that will never be
+    year end (any upload dated before Jan 1) has no account-level year-end
+    value for it; otherwise None. Accounts that will never be
     updated (no upload, left out of the newest export) are skipped."""
     local = timezone.localtime(now)
     if local.month != 1:

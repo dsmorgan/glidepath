@@ -10,8 +10,8 @@ from django.utils import timezone
 
 from .account_services import sync_accounts
 from .models import (
-    Account, AccountPosition, AssetCategory, AssetClass, AccountUpload, HistoricalValue, Portfolio, PortfolioAccount,
-    User,
+    Account, AccountPosition, AccountUpload, AssetCategory, AssetClass, Fund,
+    HistoricalValue, Portfolio, PortfolioAccount, User,
 )
 from .sync_board import (
     INSTITUTION_LOGIN_URLS, STATUS_NEEDS_DATA, STATUS_ON_PLAN, STATUS_REBALANCE,
@@ -238,6 +238,15 @@ class BoardViewTests(TestCase):
         build_portfolio(self.user, [("LC", "Large Cap", 6000, True),
                                     ("GV", "Govt", 3000, True),
                                     ("ZZZ", None, 1000, False)])
+        row = self.get().context["portfolios"][0]
+        self.assertEqual(row["status"], STATUS_NEEDS_DATA)
+        self.assertIn("unmapped funds", row["reasons"])
+
+    def test_fund_without_a_category_is_unmapped(self):
+        Fund.objects.create(ticker="NOCAT", name="No category", category=None)
+        build_portfolio(self.user, [("LC", "Large Cap", 6000, True),
+                                    ("GV", "Govt", 3000, True),
+                                    ("NOCAT", None, 1000, False)])
         row = self.get().context["portfolios"][0]
         self.assertEqual(row["status"], STATUS_NEEDS_DATA)
         self.assertIn("unmapped funds", row["reasons"])
