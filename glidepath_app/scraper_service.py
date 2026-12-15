@@ -107,12 +107,18 @@ def refresh_virtual_fund_prices(provider_slug: str) -> dict:
 
     Returns a summary dict:
         {updated: int, updated_funds: [name...], unmatched_scraped: [name...],
-         not_updated: [fund_name...], undated: [fund_name...], scraped_count: int}
+         not_updated: [fund_name...], undated: [fund_name...],
+         over_limit: [fund_name...], scraped_count: int}
 
     A feed row without a price date stores ``price_as_of`` = None, never
     today: a price of unknown date can't revalue holdings (ADR-0014). It
     still counts as updated, so it stamps ``last_price_refresh`` and starts
     the cooldown like any other retrieved price.
+
+    ``over_limit`` lists the provider's funds whose price some current
+    holding refuses for moving more than ``PRICE_CHANGE_LIMIT`` from its
+    imported price; they wait for an admin to accept them on the Virtual
+    Funds page (``account_services.pending_price_changes``, ADR-0014).
     """
     provider = FundProvider.objects.filter(slug=provider_slug).first()
     if provider is None:
@@ -166,6 +172,15 @@ def refresh_virtual_fund_prices(provider_slug: str) -> dict:
             provider_slug, len(unmatched_scraped), ", ".join(sorted(unmatched_scraped)),
         )
 
+    from .account_services import pending_price_changes
+    pending = pending_price_changes(
+        VirtualFund.objects.filter(provider=provider, is_active=True))
+    if pending:
+        logger.warning(
+            "%s refresh: %d price(s) over the change limit wait for an admin "
+            "(virtual fund ids %s)", provider_slug, len(pending),
+            ", ".join(str(entry['fund'].pk) for entry in pending))
+
     # Only stamp last_price_refresh when prices were actually retrieved. A run that
     # updates nothing (scrape returned nothing / matched no fund) is not treated as a
     # successful fetch, so callers throttling on this timestamp allow an immediate retry.
@@ -179,5 +194,6 @@ def refresh_virtual_fund_prices(provider_slug: str) -> dict:
         "unmatched_scraped": unmatched_scraped,
         "not_updated": not_updated,
         "undated": undated,
+        "over_limit": [entry['fund'].name for entry in pending],
         "scraped_count": len(scraped),
     }

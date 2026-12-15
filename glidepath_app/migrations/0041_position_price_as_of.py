@@ -15,4 +15,19 @@ class Migration(migrations.Migration):
             name='price_as_of',
             field=models.DateField(blank=True, help_text="Date of the unit price behind current_value when it isn't the holdings date: a NYSaves row valued at the fund's stored price. NULL means the holdings date (ADR-0014).", null=True),
         ),
+        migrations.AddField(
+            model_name='virtualfund',
+            name='accepted_unit_price',
+            field=models.DecimalField(blank=True, decimal_places=4, max_digits=12, null=True),
+        ),
+        migrations.AddField(
+            model_name='virtualfund',
+            name='accepted_price_as_of',
+            field=models.DateField(blank=True, null=True),
+        ),
+        migrations.AddField(
+            model_name='virtualfund',
+            name='price_accepted_at',
+            field=models.DateTimeField(blank=True, null=True),
+        ),
     ]

@@ -211,6 +211,8 @@ class MigrationTests(TransactionTestCase):
             ('glidepath_app_importtoken', 'expires_at'),
             ('glidepath_app_importtoken', 'last_used_at'),
             ('glidepath_app_importtoken', 'revoked_at'),
+            # 0041 (#112, ADR-0014).
+            ('glidepath_app_virtualfund', 'price_accepted_at'),
         }
         self.assertTrue(columns <= old | added_later, columns - old - added_later)
         self.assertTrue(added_later <= columns - old, added_later - (columns - old))

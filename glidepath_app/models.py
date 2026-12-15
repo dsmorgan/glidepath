@@ -202,6 +202,14 @@ class VirtualFund(models.Model):
     price_as_of = models.DateField(null=True, blank=True)
     is_active = models.BooleanField(default=True)  # Hide retired funds
     notes = models.TextField(blank=True)           # E.g. underlying Vanguard fund name
+    # A unit price an admin accepted although it was more than
+    # PRICE_CHANGE_LIMIT from holdings' imported prices (ADR-0014). Holdings
+    # imported before accepted_price_as_of may use a newer price that is
+    # within the limit of this one.
+    accepted_unit_price = models.DecimalField(
+        max_digits=12, decimal_places=4, null=True, blank=True)
+    accepted_price_as_of = models.DateField(null=True, blank=True)
+    price_accepted_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         unique_together = ("provider", "slug")
@@ -214,6 +222,13 @@ class VirtualFund(models.Model):
         """Sum of the composition percentages for this fund."""
         total = self.composition.aggregate(total=models.Sum("percentage"))["total"]
         return total or Decimal("0")
+
+    @property
+    def price_accepted(self) -> bool:
+        """True when the current unit price is the one an admin accepted."""
+        return (self.accepted_unit_price is not None
+                and self.accepted_unit_price == self.unit_price
+                and self.accepted_price_as_of == self.price_as_of)
 
 
 class VirtualFundComposition(models.Model):

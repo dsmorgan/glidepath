@@ -6,6 +6,7 @@ Usage:
 """
 from django.core.management.base import BaseCommand, CommandError
 
+from glidepath_app.account_services import PRICE_CHANGE_LIMIT
 from glidepath_app.models import FundProvider
 from glidepath_app.scraper_service import refresh_virtual_fund_prices
 
@@ -57,6 +58,12 @@ class Command(BaseCommand):
                 self.stdout.write(
                     f"  {len(result['undated'])} price(s) had no date and don't "
                     "revalue holdings.")
+            if result.get("over_limit"):
+                self.stdout.write(
+                    f"  {len(result['over_limit'])} price(s) moved more than "
+                    f"{PRICE_CHANGE_LIMIT * 100:.0f}% from "
+                    "holdings' imported prices and aren't used until an admin accepts "
+                    "them on the Virtual Funds page: " + ", ".join(result["over_limit"]))
             if result["updated"] == 0 and result["not_updated"]:
                 # Active funds exist but the scrape priced none of them: most
                 # likely the provider changed its page layout.

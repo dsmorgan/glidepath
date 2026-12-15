@@ -756,10 +756,14 @@ class Valuation:
     or for an imported value the holdings date (or the older stored price's
     date when the import valued the row at one, ``AccountPosition.price_as_of``).
     ``source`` is ``PRICE_REFRESHED`` or ``PRICE_IMPORTED``. ``note`` says why a newer
-    price on file wasn't used, else None.
+    price on file wasn't used, else None. ``refused`` is why, as a code
+    (``REFUSED_FUTURE``, ``REFUSED_UNITS``, ``REFUSED_LIMIT``); for
+    ``REFUSED_LIMIT``, ``reference``/``reference_day`` are the imported price
+    and its date and ``change`` is the signed move (0.31 = 31% up).
     """
 
-    __slots__ = ('value', 'quantity', 'price', 'priced_as_of', 'source', 'note')
+    __slots__ = ('value', 'quantity', 'price', 'priced_as_of', 'source', 'note',
+                 'refused', 'reference', 'reference_day', 'change')
 
     def __init__(self, value, quantity, price, priced_as_of, source, note=None):
         self.value = value
@@ -768,6 +772,10 @@ class Valuation:
         self.priced_as_of = priced_as_of
         self.source = source
         self.note = note
+        self.refused = None
+        self.reference = None
+        self.reference_day = None
+        self.change = None
 
     @property
     def refreshed(self) -> bool:
@@ -783,9 +791,25 @@ PRICE_CHANGE_LIMIT = Decimal('0.25')
 # re-import instead of saying the price looks wrong.
 PRICE_GAP_REIMPORT_DAYS = 90
 
+REFUSED_FUTURE = 'future'
+REFUSED_UNITS = 'units'
+REFUSED_LIMIT = 'limit'
+
 
 def _day_text(day) -> str:
     return f"{day:%b} {day.day}, {day.year}"
+
+
+def _within_accepted_price(fund, price, price_day, imported_day) -> bool:
+    """True when an admin accepted a price for ``fund`` dated after the
+    holdings' imported price and no later than ``price_day``, and ``price`` is
+    within ``PRICE_CHANGE_LIMIT`` of it (ADR-0014)."""
+    accepted, accepted_day = fund.accepted_unit_price, fund.accepted_price_as_of
+    if accepted is None or accepted <= 0 or accepted_day is None:
+        return False
+    if not imported_day < accepted_day <= price_day:
+        return False
+    return abs(price / accepted - 1) <= PRICE_CHANGE_LIMIT
 
 
 def value_position(position) -> Valuation:
@@ -804,6 +828,11 @@ def value_position(position) -> Valuation:
     are added only for holdings with an imported value; one without is
     already reported as unvalued. Exact Decimal; rounding is left to the
     caller.
+
+    An admin can accept a price past the limit (``accept_fund_price``). A
+    price within the limit of the fund's accepted price is then used too, for
+    holdings imported before the accepted price's date and up to the newer
+    price's date; an import after it has its own price to check against.
     """
     holdings_day = file_dates.local_date(position.upload.as_of)
     imported_day = holdings_day
@@ -820,41 +849,121 @@ def value_position(position) -> Valuation:
 
     price, price_day = fund.unit_price, fund.price_as_of
 
-    def keep(reason):
+    def keep(code, reason):
+        imported.refused = code
         if value is not None:
             imported.note = f"{position.account_number} · {position.symbol}: {reason}"
         return imported
 
     if price_day > timezone.localdate():
-        return keep(
+        return keep(REFUSED_FUTURE,
             f"the unit price {price} is dated {_day_text(price_day)}, after today, so "
             "it keeps its imported value. Check the price on the Virtual Funds page.")
     if quantity is None:
         return keep(
+            REFUSED_UNITS,
             "units couldn't be read, so it keeps its imported value instead of the "
             f"{_day_text(price_day)} price.")
     # The price behind the imported value: value / units, else the file's price.
     reference = position.last_price_decimal
     if value is not None and quantity > 0:
         reference = value / quantity
-    if reference is not None and reference > 0:
+    if (reference is not None and reference > 0
+            and abs(price / reference - 1) > PRICE_CHANGE_LIMIT
+            and not _within_accepted_price(fund, price, price_day, imported_day)):
         change = abs(price / reference - 1)
-        if change > PRICE_CHANGE_LIMIT:
-            percent = f"{change * 100:.0f}%"
-            if (price_day - imported_day).days > PRICE_GAP_REIMPORT_DAYS:
-                # Over a long gap a large move can be real: the holdings are
-                # simply old, so ask for a fresh import rather than blame the price.
-                return keep(
-                    f"the newer {_day_text(price_day)} price {price} is {percent} from "
-                    f"the imported one ({reference:.4f} of {_day_text(imported_day)}); "
-                    "re-import to use it. It keeps its imported value until then.")
+        imported.reference, imported.reference_day = reference, imported_day
+        imported.change = price / reference - 1
+        percent = f"{change * 100:.0f}%"
+        if (price_day - imported_day).days > PRICE_GAP_REIMPORT_DAYS:
+            # Over a long gap a large move can be real: the holdings are
+            # simply old, so ask for a fresh import rather than blame the price.
             return keep(
-                f"price looks wrong: the {_day_text(price_day)} unit price {price} is "
-                f"{percent} away from the imported price {reference:.4f} of "
-                f"{_day_text(imported_day)} (limit {PRICE_CHANGE_LIMIT * 100:.0f}%), so it "
-                "keeps its imported value. Check the price on the Virtual Funds page, "
-                "or re-import the holdings if the price is right.")
+                REFUSED_LIMIT,
+                f"the newer {_day_text(price_day)} price {price} is {percent} from "
+                f"the imported one ({reference:.4f} of {_day_text(imported_day)}); "
+                "re-import to use it, or an admin can accept the price on the Virtual "
+                "Funds page. It keeps its imported value until then.")
+        return keep(
+            REFUSED_LIMIT,
+            f"price looks wrong: the {_day_text(price_day)} unit price {price} is "
+            f"{percent} away from the imported price {reference:.4f} of "
+            f"{_day_text(imported_day)} (limit {PRICE_CHANGE_LIMIT * 100:.0f}%), so it "
+            "keeps its imported value. If the price is right, an admin can accept it "
+            "on the Virtual Funds page, or re-import the holdings.")
     return Valuation(quantity * price, quantity, price, price_day, PRICE_REFRESHED)
+
+
+def _current_fund_positions(fund_ids) -> list:
+    """Every user's current-snapshot positions (``current_uploads``) that hold
+    one of ``fund_ids``."""
+    from django.db.models import Q
+    accounts = {}
+    for user_id, number in (AccountPosition.objects.filter(virtual_fund_id__in=fund_ids)
+                            .values_list('upload__user_id', 'account_number')
+                            .order_by().distinct()):
+        accounts.setdefault(user_id, set()).add(number)
+    where = Q()
+    for user in User.objects.filter(id__in=accounts):
+        for number, upload in current_uploads(user, accounts[user.id]).items():
+            where |= Q(upload=upload, account_number=number)
+    if not where:
+        return []
+    return list(AccountPosition.objects.filter(where, virtual_fund_id__in=fund_ids)
+                .select_related('upload', 'virtual_fund'))
+
+
+def pending_price_changes(funds) -> list:
+    """The funds among ``funds`` whose current unit price some current holding
+    refuses only because it is more than ``PRICE_CHANGE_LIMIT`` from the
+    imported price (ADR-0014): the prices an admin may accept.
+
+    Each entry: ``fund``, ``price``, ``price_as_of``, ``holdings`` (how many
+    holdings refuse it), and ``reference``, ``reference_day``, ``change`` and
+    ``percent`` (signed text such as "+31%") for the holding with the largest
+    move. Ordered by fund name. Future-dated and undated prices never appear:
+    they can't be accepted.
+    """
+    funds = {fund.pk: fund for fund in funds}
+    pending = {}
+    for position in _current_fund_positions(list(funds)):
+        # Value against the fund as listed, so the entry shows the price the
+        # caller has (and an accept form posts back).
+        position.virtual_fund = funds[position.virtual_fund_id]
+        valuation = value_position(position)
+        if valuation.refused != REFUSED_LIMIT:
+            continue
+        fund = position.virtual_fund
+        entry = pending.setdefault(fund.pk, {
+            'fund': fund, 'price': fund.unit_price, 'price_as_of': fund.price_as_of,
+            'holdings': 0, 'change': None})
+        entry['holdings'] += 1
+        if entry['change'] is None or abs(valuation.change) > abs(entry['change']):
+            entry.update(reference=valuation.reference,
+                         reference_day=valuation.reference_day,
+                         change=valuation.change,
+                         percent=f"{valuation.change * 100:+.0f}%")
+    return sorted(pending.values(), key=lambda e: e['fund'].name)
+
+
+def accept_fund_price(fund_id, price, price_as_of, now=None) -> bool:
+    """Accept a virtual fund's unit price past ``PRICE_CHANGE_LIMIT`` (admin
+    only; the caller checks). Accepts only when ``price`` and ``price_as_of``
+    are still the fund's stored price, so a page shown before a refresh can't
+    accept a price the admin never saw, and only for a dated price no later
+    than today. Returns True when accepted."""
+    if price is None or price_as_of is None or price_as_of > timezone.localdate():
+        return False
+    with transaction.atomic():
+        fund = VirtualFund.objects.filter(pk=fund_id).first()
+        if fund is None or fund.unit_price != price or fund.price_as_of != price_as_of:
+            return False
+        fund.accepted_unit_price = fund.unit_price
+        fund.accepted_price_as_of = fund.price_as_of
+        fund.price_accepted_at = now or timezone.now()
+        fund.save(update_fields=['accepted_unit_price', 'accepted_price_as_of',
+                                 'price_accepted_at'])
+    return True
 
 
 def resolve_position_asset_categories(position) -> list:

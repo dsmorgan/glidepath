@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed (2026-12-15)
+Accepted (2026-12-15)
 
 Builds on [ADR-0012](0012-current-holdings-by-file-date.md), which picks the
 holdings, and [ADR-0003](0003-virtual-funds-look-through.md), which stores
@@ -46,6 +46,16 @@ looks plausible. Otherwise it is the imported value.**
     gives both prices and dates. When the import is more than 90 days
     older than the price (`PRICE_GAP_REIMPORT_DAYS`), a move that large may
     be real, so the warning asks for a re-import instead.
+- An admin can override the 25% bound. The Virtual Funds page lists each
+  fund whose current price some holding refuses only for the bound, with
+  the imported and new prices, their dates and the change. Accepting
+  selected prices records the shown price on the fund
+  (`accepted_unit_price`, `accepted_price_as_of`), and only if it is still
+  the fund's price, so a refresh after the page loaded accepts nothing.
+  Holdings imported before that date then use a price within 25% of the
+  accepted one, so the next refresh doesn't refuse again. Future-dated and
+  undated prices can't be accepted. The 529 owner's refresh, the admin
+  refresh and the nightly job name the funds that wait.
 - A feed row without a price date stores no date (it never becomes
   today's), so it can't revalue anything.
 - Real tickers keep their imported value. Revaluing them needs a stored
@@ -85,8 +95,10 @@ looks plausible. Otherwise it is the imported value.**
   new price. Within the 25% bound the imported value no longer
   cross-checks it.
 - Retirement accounts still show values as of their last export.
-- Revisit this if Glidepath stores ticker prices, a 529 source reports its
-  own price date with holdings, or the 25% bound refuses real moves.
+- An accepted price is trusted for every holder of the fund, so it no
+  longer cross-checks units imported before it.
+- Revisit this if Glidepath stores ticker prices or a 529 source reports
+  its own price date with holdings.
 
 ## Alternatives considered
 

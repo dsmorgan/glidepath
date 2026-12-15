@@ -3,6 +3,7 @@ import csv
 import io
 import logging
 import math
+import uuid
 from datetime import timedelta
 
 import requests
@@ -30,7 +31,7 @@ from .forms import ThrottledPasswordChangeForm, GlidepathRuleUploadForm, APISett
 from .models import GlidepathRule, RuleSet, APISettings, Fund, AssetCategory, User, IdentityProvider, Account, AccountUpload, AccountPosition, Portfolio, PortfolioAccount, PortfolioItem, AssumptionUpload, AssumptionData, SessionSettings, FundProvider, VirtualFund, ImportToken
 from .services import export_glidepath_rules, import_glidepath_rules, import_blackrock_assumptions
 from .ticker_service import query_ticker as query_ticker_service
-from .account_services import import_fidelity_csv, NYSAVES_UNSTORABLE_SUFFIX, import_etrade_csv, parse_nysaves_csv, ingest_nysaves_rows, replaced_note, get_portfolio_analysis, analyze_portfolio, float_payload, calculate_rebalance_recommendations, describe_unvalued, unvalued_warning, current_uploads, missing_from_newer_exports, sync_accounts, member_holdings, portfolio_membership, excluded_warning, Membership
+from .account_services import import_fidelity_csv, NYSAVES_UNSTORABLE_SUFFIX, import_etrade_csv, parse_nysaves_csv, ingest_nysaves_rows, replaced_note, get_portfolio_analysis, analyze_portfolio, float_payload, calculate_rebalance_recommendations, describe_unvalued, unvalued_warning, current_uploads, missing_from_newer_exports, sync_accounts, member_holdings, portfolio_membership, excluded_warning, Membership, PRICE_CHANGE_LIMIT, pending_price_changes, accept_fund_price
 from .scraper_service import refresh_virtual_fund_prices
 from .decorators import admin_required
 from . import import_tokens, oidc
@@ -2463,6 +2464,9 @@ def virtual_funds_view(request):
         providers.append({
             'provider': provider,
             'funds': provider.virtual_funds.all(),
+            # Prices past the change limit that wait for an admin (ADR-0014).
+            'pending': pending_price_changes(
+                [fund for fund in provider.virtual_funds.all() if fund.is_active]),
             'can_refresh': can_refresh,
             'minutes_ago': minutes_ago,
             'matrix_categories': matrix_categories,
@@ -2475,6 +2479,7 @@ def virtual_funds_view(request):
         'refresh_summary': refresh_summary,
         'refresh_error': refresh_error,
         'refresh_info': refresh_info,
+        'change_limit_percent': f"{PRICE_CHANGE_LIMIT * 100:.0f}%",
     }
     return render(request, 'glidepath_app/virtual_funds.html', context)
 
@@ -2548,11 +2553,13 @@ def delete_virtual_fund(request, fund_id):
     return redirect('virtual_funds')
 
 
-def _refresh_provider_with_cooldown(provider):
+def _refresh_provider_with_cooldown(provider, is_admin=True):
     """Run a virtual-fund price refresh, honoring the cooldown.
 
     Returns (level, message) where level is 'info' (throttled), 'error', or
-    'success'. Shared by the admin Virtual Funds page and the 529 dashboard.
+    'success'. Shared by the admin Virtual Funds page and the 529 dashboard;
+    ``is_admin`` picks the wording for prices past the change limit (only an
+    admin can accept them).
     last_price_refresh is stamped only when prices were retrieved, so the cooldown
     blocks re-polling without blocking retries of failed/empty fetches.
     """
@@ -2588,6 +2595,15 @@ def _refresh_provider_with_cooldown(provider):
     if result.get('undated'):
         summary += (f" {len(result['undated'])} price(s) had no date, so they don't "
                     "revalue holdings.")
+    if result.get('over_limit'):
+        summary += (f" {len(result['over_limit'])} price(s) moved more than "
+                    f"{PRICE_CHANGE_LIMIT * 100:.0f}% from the imported prices and "
+                    f"aren't used yet: {', '.join(result['over_limit'])}.")
+        if is_admin:
+            summary += (" If they're right, accept them under \"Price changes to "
+                        "accept\" on the Virtual Funds page.")
+        else:
+            summary += " They're waiting for an admin to accept them."
     return ('success', summary)
 
 
@@ -2613,6 +2629,51 @@ def refresh_provider_prices(request, provider_id):
     return redirect('virtual_funds')
 
 
+@admin_required
+@require_POST
+def accept_fund_prices(request):
+    """Accept the selected virtual-fund prices that moved past the change
+    limit (admin only, ADR-0014).
+
+    Each ``accept`` value is ``<fund id>|<unit price>|<price date>`` as the
+    page showed it. A price is accepted only if it is still the fund's stored
+    price (``account_services.accept_fund_price``); nothing is re-fetched.
+    """
+    from datetime import date
+    from decimal import Decimal, InvalidOperation
+
+    accepted, stale = [], 0
+    for value in request.POST.getlist('accept'):
+        try:
+            fund_id, price, day = value.split('|')
+            fund_id = uuid.UUID(fund_id)
+            price, day = Decimal(price), date.fromisoformat(day)
+        except (ValueError, InvalidOperation):
+            stale += 1
+            continue
+        if not price.is_finite():
+            stale += 1
+            continue
+        if accept_fund_price(fund_id, price, day):
+            accepted.append(fund_id)
+        else:
+            stale += 1
+    if accepted:
+        logger.info("Admin user %s accepted prices for virtual fund ids %s",
+                    request.user.pk, ", ".join(str(fund_id) for fund_id in accepted))
+        names = VirtualFund.objects.filter(pk__in=accepted).order_by('name')
+        request.session['vf_refresh_summary'] = (
+            f"Accepted {len(accepted)} price(s): "
+            f"{', '.join(fund.name for fund in names)}. Holdings now use them.")
+    if stale:
+        request.session['vf_refresh_error'] = (
+            f"{stale} price(s) weren't accepted: the price changed since the page "
+            "loaded, or it is dated after today. Review the list again.")
+    if not accepted and not stale:
+        request.session['vf_refresh_info'] = "No prices were selected."
+    return redirect('virtual_funds')
+
+
 @require_POST
 def refresh_education_prices(request, portfolio_id):
     """Refresh 529 prices from the education dashboard.
@@ -2632,7 +2693,7 @@ def refresh_education_prices(request, portfolio_id):
         request.session['edu_refresh_level'] = 'error'
         request.session['edu_refresh_message'] = "No 529 provider found for this portfolio's holdings."
     else:
-        level, message = _refresh_provider_with_cooldown(provider)
+        level, message = _refresh_provider_with_cooldown(provider, is_admin)
         request.session['edu_refresh_level'] = level
         request.session['edu_refresh_message'] = message
     return redirect('education_dashboard', portfolio_id=portfolio.id)

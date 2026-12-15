@@ -16,7 +16,8 @@ from . import scraper_service
 from .account_services import (
     PRICE_CHANGE_LIMIT, PRICE_GAP_REIMPORT_DAYS, PRICE_IMPORTED, PRICE_REFRESHED,
     analyze_portfolio,
-    calculate_rebalance_recommendations, parse_nysaves_csv, value_position,
+    calculate_rebalance_recommendations, parse_nysaves_csv, pending_price_changes,
+    value_position,
 )
 from .scraper_service import refresh_virtual_fund_prices
 from .services import import_glidepath_rules
@@ -470,3 +471,228 @@ class RevalueDisplayTests(RevalueTestCase):
         self.assertNotContains(page, "(refreshed price)")
         self.assertContains(
             page, f'<td class="px-6 py-3 text-gray-700">{held:%b} {held.day}, {held.year}</td>')
+
+
+BOND_SLUG = "bond-market-index"
+
+
+class PriceOverrideTests(RevalueTestCase):
+    """An admin accepts a price that moved past PRICE_CHANGE_LIMIT (ADR-0014)."""
+
+    def setUp(self):
+        super().setUp()
+        self.bond = VirtualFund.objects.get(slug=BOND_SLUG)
+        self.admin = User.objects.create(username="rv-admin", email="rva@example.com",
+                                         role=User.ROLE_ADMIN)
+        # 10 units at 20.00 and 4 units at 50.00, held 10 days ago.
+        self._import([("NYS-1", GROWTH, "10", "20.00", ""),
+                      ("NYS-2", BOND, "4", "50.00", "")])
+
+    def _refresh(self, prices, days_ago=1):
+        day = timezone.localdate() - timedelta(days=days_ago)
+        feed = {name: (Decimal(price), day) for name, price in prices.items()}
+        with mock.patch.dict(scraper_service.SCRAPERS, {"nysaves": lambda p: feed}):
+            return refresh_virtual_fund_prices("nysaves")
+
+    def _pending(self):
+        return {e["fund"].slug: e for e in pending_price_changes(VirtualFund.objects.all())}
+
+    def _accept_value(self, fund):
+        fund.refresh_from_db()
+        return f"{fund.id}|{fund.unit_price}|{fund.price_as_of.isoformat()}"
+
+    def test_refusal_is_pending_with_both_prices(self):
+        result = self._refresh({GROWTH: "30.00", BOND: "51.00"})
+        self.assertEqual(result["over_limit"], [GROWTH])
+        pending = self._pending()
+        self.assertEqual(list(pending), [GROWTH_SLUG])
+        entry = pending[GROWTH_SLUG]
+        self.assertEqual((entry["price"], entry["reference"], entry["holdings"]),
+                         (Decimal("30.00"), Decimal("20"), 1))
+        self.assertEqual(entry["reference_day"], timezone.localdate() - timedelta(days=10))
+        self.assertEqual(entry["price_as_of"], timezone.localdate() - timedelta(days=1))
+        self.assertEqual(entry["percent"], "+50%")
+        self.assertEqual(value_position(self._position()).value, Decimal("200"))
+
+    def test_later_in_limit_refresh_clears_pending(self):
+        self._refresh({GROWTH: "30.00"}, days_ago=2)
+        result = self._refresh({GROWTH: "24.00"}, days_ago=1)
+        self.assertEqual(result["over_limit"], [])
+        self.assertEqual(self._pending(), {})
+        self.assertEqual(value_position(self._position()).value, Decimal("240.00"))
+
+    def test_later_out_of_limit_refresh_replaces_pending(self):
+        self._refresh({GROWTH: "30.00"}, days_ago=2)
+        self._refresh({GROWTH: "35.00"}, days_ago=1)
+        entry = self._pending()[GROWTH_SLUG]
+        self.assertEqual((entry["price"], entry["percent"]), (Decimal("35.00"), "+75%"))
+        self.assertEqual(entry["price_as_of"], timezone.localdate() - timedelta(days=1))
+
+    def test_falling_price_shows_negative_change(self):
+        self._refresh({GROWTH: "10.00"})
+        self.assertEqual(self._pending()[GROWTH_SLUG]["percent"], "-50%")
+
+    def test_future_and_undated_prices_are_never_pending(self):
+        self._refresh({GROWTH: "30.00"}, days_ago=-1)
+        self.assertEqual(self._pending(), {})
+        self.client.force_login(self.admin)
+        self.client.post(reverse("accept_fund_prices"),
+                         {"accept": [self._accept_value(self.growth)]})
+        self.growth.refresh_from_db()
+        self.assertIsNone(self.growth.accepted_unit_price)
+        feed = {GROWTH: (Decimal("30.00"), None)}
+        with mock.patch.dict(scraper_service.SCRAPERS, {"nysaves": lambda p: feed}):
+            self.assertEqual(refresh_virtual_fund_prices("nysaves")["over_limit"], [])
+
+    def test_admin_accepts_selected_funds(self):
+        self._refresh({GROWTH: "30.00", BOND: "80.00"})
+        self.assertEqual(set(self._pending()), {GROWTH_SLUG, BOND_SLUG})
+        self.client.force_login(self.admin)
+        page = self.client.get(reverse("virtual_funds"))
+        self.assertContains(page, "Price changes to accept")
+        self.assertContains(page, "Accept selected prices")
+        self.assertContains(page, f'value="{self._accept_value(self.growth)}"')
+
+        response = self.client.post(reverse("accept_fund_prices"),
+                                    {"accept": [self._accept_value(self.growth)]})
+        self.assertRedirects(response, reverse("virtual_funds"),
+                             fetch_redirect_response=False)
+        self.growth.refresh_from_db()
+        self.assertEqual(self.growth.accepted_unit_price, Decimal("30.00"))
+        self.assertEqual(self.growth.accepted_price_as_of, self.growth.price_as_of)
+        self.assertIsNotNone(self.growth.price_accepted_at)
+        self.assertTrue(self.growth.price_accepted)
+        # Holdings revalue through value_position; only the bond still waits.
+        v = value_position(self._position())
+        self.assertEqual((v.source, v.value), (PRICE_REFRESHED, Decimal("300.00")))
+        self.assertEqual(set(self._pending()), {BOND_SLUG})
+        a = analyze_portfolio(self._portfolio([("NYS-1", GROWTH_SLUG)]))
+        self.assertEqual(a["total_value"], Decimal("300.00"))
+        self.assertEqual(a["price_notes"], [])
+        page = self.client.get(reverse("virtual_funds"))
+        self.assertContains(page, f"Accepted 1 price(s): {GROWTH}.")
+        self.assertContains(page, "(accepted by an admin)")
+
+    def test_later_prices_follow_the_accepted_one(self):
+        self._refresh({GROWTH: "30.00"}, days_ago=3)
+        self.client.force_login(self.admin)
+        self.client.post(reverse("accept_fund_prices"),
+                         {"accept": [self._accept_value(self.growth)]})
+        # Within 25% of the accepted 30.00, though 65% from the imported 20.00.
+        self._refresh({GROWTH: "33.00"}, days_ago=1)
+        self.assertEqual(value_position(self._position()).value, Decimal("330.00"))
+        self.assertEqual(self._pending(), {})
+        # Past 25% of the accepted price: refused and pending again.
+        self._refresh({GROWTH: "45.00"}, days_ago=0)
+        self.assertEqual(value_position(self._position()).source, PRICE_IMPORTED)
+        self.assertIn(GROWTH_SLUG, self._pending())
+
+    def test_accepted_price_does_not_cover_later_imports_or_older_prices(self):
+        self._refresh({GROWTH: "30.00"}, days_ago=3)
+        self.client.force_login(self.admin)
+        self.client.post(reverse("accept_fund_prices"),
+                         {"accept": [self._accept_value(self.growth)]})
+        # A price dated before the accepted one doesn't use it.
+        self._price(self.growth, "30.00", days_ago=5)
+        self.assertEqual(value_position(self._position()).source, PRICE_IMPORTED)
+        # Holdings imported after the accepted price check their own price.
+        upload = self._import([("NYS-1", GROWTH, "10", "50.00", "")], held_days_ago=2)
+        self._price(self.growth, "30.00", days_ago=1)
+        position = (AccountPosition.objects.select_related("upload", "virtual_fund")
+                    .get(upload=upload, symbol=GROWTH_SLUG))
+        self.assertEqual(value_position(position).source, PRICE_IMPORTED)
+
+    def test_stale_posted_value_is_refused(self):
+        self._refresh({GROWTH: "30.00"}, days_ago=2)
+        shown = self._accept_value(self.growth)
+        self._refresh({GROWTH: "35.00"}, days_ago=1)  # a refresh after the page loaded
+        self.client.force_login(self.admin)
+        self.client.post(reverse("accept_fund_prices"), {"accept": [shown]})
+        self.growth.refresh_from_db()
+        self.assertIsNone(self.growth.accepted_unit_price)
+        self.assertIsNone(self.growth.price_accepted_at)
+        page = self.client.get(reverse("virtual_funds"))
+        self.assertContains(page, "1 price(s) weren&#x27;t accepted: the price changed")
+        # Malformed values are refused the same way, never a 500.
+        for bad in ("x", f"{self.growth.id}|NaN|2026-01-01", f"{self.growth.id}|sNaN|x",
+                    f"not-a-uuid|30|{timezone.localdate().isoformat()}"):
+            response = self.client.post(reverse("accept_fund_prices"), {"accept": [bad]})
+            self.assertEqual(response.status_code, 302, bad)
+        self.growth.refresh_from_db()
+        self.assertIsNone(self.growth.accepted_unit_price)
+
+    def test_non_admin_post_is_forbidden(self):
+        self._refresh({GROWTH: "30.00"})
+        self.client.force_login(self.user)
+        response = self.client.post(reverse("accept_fund_prices"),
+                                    {"accept": [self._accept_value(self.growth)]})
+        self.assertEqual(response.status_code, 403)
+        self.growth.refresh_from_db()
+        self.assertIsNone(self.growth.accepted_unit_price)
+
+    def test_get_changes_nothing(self):
+        self._refresh({GROWTH: "30.00"})
+        self.client.force_login(self.admin)
+        response = self.client.get(reverse("accept_fund_prices"),
+                                   {"accept": [self._accept_value(self.growth)]})
+        self.assertEqual(response.status_code, 405)
+        self.client.get(reverse("virtual_funds"))
+        self.growth.refresh_from_db()
+        self.assertIsNone(self.growth.accepted_unit_price)
+
+    def test_owner_dashboard_refresh_says_waiting_for_admin(self):
+        pf = self._portfolio([("NYS-1", GROWTH_SLUG)])
+        self.client.force_login(self.user)
+        day = timezone.localdate() - timedelta(days=1)
+        feed = {GROWTH: (Decimal("30.00"), day)}
+        with mock.patch.dict(scraper_service.SCRAPERS, {"nysaves": lambda p: feed}):
+            self.client.post(reverse("refresh_education_prices", args=[pf.id]))
+        page = self.client.get(reverse("education_dashboard", args=[pf.id]))
+        self.assertContains(page, f"1 price(s) moved more than 25% from the imported "
+                                  f"prices and aren&#x27;t used yet: {GROWTH}.")
+        self.assertContains(page, "waiting for an admin to accept them")
+        self.assertContains(page, "an admin can accept it on the Virtual Funds page")
+        self.assertNotContains(page, "Accept selected prices")
+        # The read-only Virtual Funds page lists it without a control.
+        funds = self.client.get(reverse("virtual_funds"))
+        self.assertContains(funds, "Price changes to accept")
+        self.assertContains(funds, "An admin has to accept a price")
+        self.assertNotContains(funds, 'name="accept"')
+        self.assertNotContains(funds, "Accept selected prices")
+
+    def test_admin_refresh_says_where_to_accept(self):
+        self.client.force_login(self.admin)
+        provider = FundProvider.objects.get(slug="nysaves")
+        day = timezone.localdate() - timedelta(days=1)
+        feed = {GROWTH: (Decimal("30.00"), day)}
+        with mock.patch.dict(scraper_service.SCRAPERS, {"nysaves": lambda p: feed}):
+            self.client.post(reverse("refresh_provider_prices", args=[provider.id]))
+        page = self.client.get(reverse("virtual_funds"))
+        self.assertContains(page, "accept them under &quot;Price changes to accept&quot;")
+
+    def test_command_output_names_pending_funds(self):
+        from django.core.management import call_command
+        day = timezone.localdate() - timedelta(days=1)
+        feed = {GROWTH: (Decimal("30.00"), day)}
+        out = io.StringIO()
+        with mock.patch.dict(scraper_service.SCRAPERS, {"nysaves": lambda p: feed}):
+            call_command("refresh_fund_prices", "--provider", "nysaves", stdout=out)
+        self.assertIn("1 price(s) moved more than 25% from holdings' imported prices and "
+                      "aren't used until an admin accepts them on the Virtual Funds page: "
+                      + GROWTH, out.getvalue())
+
+    def test_logs_carry_ids_only(self):
+        with self.assertLogs("glidepath_app.scraper_service", "WARNING") as logs:
+            self._refresh({GROWTH: "30.00"})
+        text = "\n".join(logs.output)
+        self.assertIn(str(self.growth.id), text)
+        self.assertNotIn(GROWTH, text)
+        self.client.force_login(self.admin)
+        with self.assertLogs("glidepath_app.views", "INFO") as logs:
+            self.client.post(reverse("accept_fund_prices"),
+                             {"accept": [self._accept_value(self.growth)]})
+        text = "\n".join(logs.output)
+        self.assertIn(str(self.admin.pk), text)
+        self.assertIn(str(self.growth.id), text)
+        for name in (GROWTH, "rv-admin", "rva@example.com", "NYS-1"):
+            self.assertNotIn(name, text)
