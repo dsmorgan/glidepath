@@ -236,7 +236,7 @@
                             </td>
                             {% if is_admin %}
                             <td class="px-3 py-1.5 text-right">
-                                <form method="post" class="inline" onsubmit="return confirm('Delete {{ benchmark.name }} {{ bv.year }}?');">
+                                <form method="post" class="inline" data-confirm="Delete {{ benchmark.name }} {{ bv.year }}?" onsubmit="return confirm(this.dataset.confirm);">
                                     {% csrf_token %}
                                     <input type="hidden" name="action" value="delete_benchmark_value">
                                     <input type="hidden" name="entry_id" value="{{ bv.id }}">

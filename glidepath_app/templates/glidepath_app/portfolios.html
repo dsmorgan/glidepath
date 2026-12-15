@@ -242,7 +242,20 @@
 
             <!-- Chart.js Scripts -->
             <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+            {# Payloads go through |json_script (never |safe): account numbers and tickers #}
+            {# come from user uploads and must not be able to break out of a <script>. #}
+            {{ analysis_data.total_value|json_script:"analysis-total-value" }}
+            {{ analysis_data.category_details|json_script:"analysis-category-details" }}
+            {{ analysis_data.class_breakdown|json_script:"analysis-class-breakdown" }}
+            {{ analysis_data.target_class_breakdown|json_script:"analysis-target-class-breakdown" }}
+            {{ analysis_data.category_breakdown|json_script:"analysis-category-breakdown" }}
+            {{ analysis_data.target_category_breakdown|json_script:"analysis-target-category-breakdown" }}
             <script>
+                // Read a |json_script payload by element id.
+                function readJsonScript(id) {
+                    return JSON.parse(document.getElementById(id).textContent);
+                }
+
                 // Format large numbers with commas
                 function formatNumber(num) {
                     return parseFloat(num).toLocaleString('en-US', {
@@ -252,11 +265,11 @@
                 }
 
                 // Initialize total value display
-                document.getElementById('totalValue').textContent = '$' + formatNumber({{ analysis_data.total_value|safe }});
+                document.getElementById('totalValue').textContent = '$' + formatNumber(readJsonScript('analysis-total-value'));
 
                 // Initialize accordion header metrics and table values
                 document.addEventListener('DOMContentLoaded', function() {
-                    const categoryData = {{ analysis_data.category_details_json|safe }};
+                    const categoryData = readJsonScript('analysis-category-details');
                     categoryData.forEach((category, index) => {
                         const idx = index + 1;
                         const currentSpan = document.getElementById(`current-${idx}`);
@@ -354,11 +367,11 @@
                 }
 
                 // Get total value
-                const totalValue = {{ analysis_data.total_value|safe }};
+                const totalValue = readJsonScript('analysis-total-value');
 
                 // Current Asset Class Chart - using percentages
                 const currentClassCtx = document.getElementById('currentClassChart').getContext('2d');
-                const currentClassData = {{ analysis_data.class_breakdown|safe }};
+                const currentClassData = readJsonScript('analysis-class-breakdown');
                 const currentClassPercentages = calculatePercentages(currentClassData, totalValue);
                 new Chart(currentClassCtx, {
                     type: 'pie',
@@ -393,7 +406,7 @@
                 });
 
                 // Target Asset Class Chart - using same percentages and legend
-                const targetClassData = {{ analysis_data.target_class_breakdown|safe }};
+                const targetClassData = readJsonScript('analysis-target-class-breakdown');
                 if (Object.keys(targetClassData).length > 0) {
                     const targetClassCtx = document.getElementById('targetClassChart').getContext('2d');
                     // Get all unique class names from both current and target
@@ -438,7 +451,7 @@
 
                 // Current Asset Categories Chart - using percentages
                 const currentCategoryCtx = document.getElementById('currentCategoryChart').getContext('2d');
-                const currentCategoryData = {{ analysis_data.category_breakdown|safe }};
+                const currentCategoryData = readJsonScript('analysis-category-breakdown');
                 const currentCategoryPercentages = calculatePercentages(currentCategoryData, totalValue);
                 new Chart(currentCategoryCtx, {
                     type: 'pie',
@@ -473,7 +486,7 @@
                 });
 
                 // Target Asset Categories Chart - using same percentages and legend
-                const targetCategoryData = {{ analysis_data.target_category_breakdown|safe }};
+                const targetCategoryData = readJsonScript('analysis-target-category-breakdown');
                 if (Object.keys(targetCategoryData).length > 0) {
                     const targetCategoryCtx = document.getElementById('targetCategoryChart').getContext('2d');
                     // Get all unique category names from both current and target
