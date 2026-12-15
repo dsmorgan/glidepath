@@ -18,7 +18,7 @@ from django.test import Client, RequestFactory, TestCase, TransactionTestCase, o
 from django.urls import reverse
 from django.utils import timezone
 
-from .auth import LOGIN_FAILED_MESSAGE, OIDC_FAILED_MESSAGE, client_ip
+from .auth import DEVICE_COOKIE, LOGIN_FAILED_MESSAGE, OIDC_FAILED_MESSAGE, client_ip
 from .oidc import LINK_SESSION_KEY
 from .models import User
 from .test_auth import BASE_URL, PASSWORD, FakeIdP, OIDCClientMixin, local_user, make_provider
@@ -137,6 +137,91 @@ class UsernameLimitTests(TestCase):
         login(self.client, password="wrong")
         self.assertEqual(AccessFailureLog.objects.count(), 1)
         self.assertEqual(AccessFailureLog.objects.get().ip_address, "192.0.2.10")
+
+
+@override_settings(AXES_USERNAME_FAILURE_LIMIT=10)
+class DeviceCookieTests(TestCase):
+    """The username-wide lock spares the user's own browsers and sessions."""
+
+    def setUp(self):
+        self.member = local_user()
+
+    def device(self, username="member", ip="192.0.2.200"):
+        """A browser that signed in once as ``username``, then signed out."""
+        browser = Client()
+        self.assertEqual(login(browser, username, ip=ip).status_code, 302)
+        browser.post(reverse("logout"))
+        self.assertIn(DEVICE_COOKIE, browser.cookies)
+        return browser
+
+    def spray(self, count=10):
+        for n in range(count):
+            login(Client(), password="wrong", ip=f"198.51.100.{n // 4 + 1}")
+
+    def test_cookie_attributes(self):
+        browser = Client()
+        with self.settings(SESSION_COOKIE_SECURE=True):
+            login(browser)
+        cookie = browser.cookies[DEVICE_COOKIE]
+        self.assertTrue(cookie["httponly"])
+        self.assertTrue(cookie["secure"])
+        self.assertEqual(cookie["samesite"], "Lax")
+        self.assertGreater(int(cookie["max-age"]), 30 * 24 * 3600)
+        self.assertNotIn("member", cookie.value)
+
+    def test_a_known_device_signs_in_through_a_spray(self):
+        browser = self.device()
+        self.spray()
+        self.assertEqual(login(Client(), ip="203.0.113.5").status_code, 429)  # no cookie
+        resp = login(browser, ip="203.0.113.5")
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(browser.session.get(SESSION_KEY), str(self.member.pk))
+
+    def test_a_cookie_still_hits_the_per_address_lock(self):
+        browser = self.device()
+        for _ in range(5):
+            login(browser, password="wrong", ip="203.0.113.6")
+        self.assertEqual(login(browser, ip="203.0.113.6").status_code, 429)
+
+    def test_a_cookie_for_another_user_does_not_exempt(self):
+        local_user(username="second", email="second@example.com")
+        browser = self.device("second")
+        self.spray()
+        self.assertEqual(login(browser, ip="203.0.113.7").status_code, 429)
+
+    def test_a_tampered_cookie_does_not_exempt(self):
+        browser = self.device()
+        browser.cookies[DEVICE_COOKIE] = browser.cookies[DEVICE_COOKIE].value[:-2] + "xx"
+        self.spray()
+        self.assertEqual(login(browser, ip="203.0.113.8").status_code, 429)
+
+    def test_signed_in_step_up_and_password_change_are_not_blocked(self):
+        provider = make_provider()
+        self.member.identity_provider = provider
+        self.member.external_provider_id = "sub-1"
+        self.member.save()
+        self.client.force_login(self.member)
+        self.spray()
+        self.assertEqual(login(Client(), ip="203.0.113.9").status_code, 429)
+        # Step-up (unlink) with the right password from the signed-in session.
+        with self.assertLogs("glidepath_app.views", "INFO"):
+            self.client.post(reverse("oidc_unlink"), {"current_password": PASSWORD})
+        self.member.refresh_from_db()
+        self.assertIsNone(self.member.identity_provider)
+        # Password change too.
+        resp = self.client.post(reverse("settings"), {
+            "password_change_submit": "1", "old_password": PASSWORD,
+            "new_password1": "Another-pw-5512", "new_password2": "Another-pw-5512"})
+        self.assertEqual(resp.status_code, 200)
+        self.member.refresh_from_db()
+        self.assertTrue(self.member.check_password("Another-pw-5512"))
+
+    def test_the_lock_log_names_only_the_user_id(self):
+        with self.assertLogs("glidepath_app.throttle", "WARNING") as logs:
+            self.spray()
+        text = "\n".join(logs.output)
+        self.assertIn(str(self.member.pk), text)
+        self.assertNotIn("member", text.replace(str(self.member.pk), ""))
 
 
 class PasswordChangeThrottleTests(TestCase):

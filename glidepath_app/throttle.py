@@ -7,6 +7,11 @@ guesses at one username. ThrottleHandler adds a second, higher limit per
 username across every address: AXES_USERNAME_FAILURE_LIMIT failures within
 AXES_USERNAME_WINDOW.
 
+The username lock never applies to (see is_exempt):
+- a session already signed in as that user (step-up, password change);
+- a login that carries a valid device cookie for that user (auth.py).
+Both still hit the per-(username, IP) lock.
+
 The username lock is time-bounded. Only failures made while the username
 wasn't locked count, so hammering a locked account doesn't extend the lock:
 it ends once the oldest counted failure is AXES_USERNAME_WINDOW old. An
@@ -20,7 +25,10 @@ from axes.handlers.database import AxesDatabaseHandler
 from axes.helpers import get_client_username
 from axes.models import AccessFailureLog
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.utils import timezone
+
+from .auth import device_user_id
 
 logger = logging.getLogger(__name__)
 
@@ -42,11 +50,25 @@ def username_locked(username):
     return username_failures(username) >= settings.AXES_USERNAME_FAILURE_LIMIT
 
 
+def is_exempt(request, username):
+    """True if this attempt comes from somewhere the user already proved
+    control: their own signed-in session, or a device cookie for them."""
+    if not username:
+        return False
+    user = getattr(request, 'user', None)
+    if user is not None and user.is_authenticated and user.get_username() == username:
+        return True
+    device_user = device_user_id(request)
+    return bool(device_user) and get_user_model().objects.filter(
+        pk=device_user, username=username).exists()
+
+
 class ThrottleHandler(AxesDatabaseHandler):
     def is_locked(self, request, credentials=None):
         if super().is_locked(request, credentials):
             return True
-        return username_locked(get_client_username(request, credentials))
+        username = get_client_username(request, credentials)
+        return username_locked(username) and not is_exempt(request, username)
 
     def user_login_failed(self, sender, credentials, request=None, **kwargs):
         # The failure log row the parent writes records whether this attempt
@@ -57,9 +79,12 @@ class ThrottleHandler(AxesDatabaseHandler):
             return
         username = get_client_username(request, credentials)
         AccessFailureLog.objects.filter(attempt_time__lt=_window_start()).delete()
-        if not getattr(request, 'axes_locked_out', False) and username_locked(username):
-            logger.warning('AXES: Locking out a username after %d failures from any address.',
-                           settings.AXES_USERNAME_FAILURE_LIMIT)
+        if (not getattr(request, 'axes_locked_out', False) and username_locked(username)
+                and not is_exempt(request, username)):
+            user_id = get_user_model().objects.filter(username=username).values_list(
+                'pk', flat=True).first()
+            logger.warning('Username-wide sign-in lock: user %s, %d failures from any address '
+                           'in the window', user_id or 'unknown', settings.AXES_USERNAME_FAILURE_LIMIT)
             request.axes_locked_out = True
             request.axes_credentials = credentials
 

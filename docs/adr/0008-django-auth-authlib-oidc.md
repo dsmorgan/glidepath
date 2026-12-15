@@ -54,8 +54,9 @@ on provider plus `sub`. When no user matches:
   Glidepath creates a regular user.
 
 **django-axes throttles local login,** by username and client IP (an IPv6
-/64 counts as one address), plus a higher per-username limit across all
-addresses (50 an hour), with attempts stored in the database. Every local login failure shows the same
+/64 counts as one address), plus a per-username limit across all
+addresses (50 an hour) that spares signed-in sessions and browsers with a
+device cookie for that user. Every local login failure shows the same
 message; OIDC failures show a generic message and log the detail.
 
 **Password change uses Django's `PasswordChangeForm`,** which requires the
@@ -102,9 +103,8 @@ and row counts before release.
   policy is about 100 lines that need careful tests.
 - Two dependencies join: Authlib and django-axes. Axes needs the real
   client IP from the proxy; a wrong setting locks out everyone behind it.
-- Remaining risk: sustained guessing keeps a username's password sign-in
-  locked. Each lock ends an hour after its guesses; OIDC sign-in and
-  `axes_reset_username` still work.
+- Remaining risk: sustained guessing keeps a username locked on new
+  devices; each lock ends an hour after its guesses.
 - Every user signs in once after the upgrade.
 - ADR-0006 becomes `Superseded by ADR-0008` when this ADR is accepted.
 

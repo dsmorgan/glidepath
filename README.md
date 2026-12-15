@@ -111,7 +111,7 @@ docker-compose run --rm web python manage.py test
   - Optional automatic provisioning for verified email addresses
   - Several providers at once
 - **Local Authentication**: Internal user accounts with secure password hashing
-- **Login throttling**: five failed attempts for one username from one address lock that pair out for 15 minutes; 50 failures for one username from any addresses within an hour lock the username
+- **Login throttling**: five failed attempts for one username from one address lock that pair out for 15 minutes; 50 failures for one username from any addresses within an hour lock the username on browsers it hasn't signed in from
 - **Role-Based Access**: Administrator and User roles with appropriate permissions
 - **Session Management**: Configurable session timeouts; a password change signs out your other sessions
 
@@ -169,10 +169,13 @@ header; development without it falls back to the request's host.
 Login throttling counts failed sign-ins per username and client IP; an IPv6
 client counts as its /64. Wrong current passwords on the Settings page (link,
 unlink, password change) count too. Separately, 50 failures for one username
-from any mix of addresses within an hour lock that username from every address
-until the oldest of them is an hour old; guesses made while it's locked don't
-extend the lock. Someone who keeps guessing can keep renewing it, so keep a
-linked identity provider or shell access to run the reset command. Behind a
+from any mix of addresses within an hour lock that username until the oldest
+of them is an hour old; guesses made while it's locked don't extend the lock.
+That lock doesn't apply to a browser the user signed in from before (it holds
+a signed, HttpOnly `glidepath_device` cookie for a year) or to a session
+that's already signed in. A new browser can still be locked out for the hour,
+and someone who keeps guessing can keep renewing that, so keep a linked
+identity provider or shell access to run the reset command. Behind a
 proxy, every request arrives from the proxy's address, so set
 `GLIDEPATH_TRUSTED_PROXY_COUNT` to the number of proxies that append to
 `X-Forwarded-For` (`1` for a single HTTPS proxy). Left at `0`, a lockout
@@ -862,7 +865,8 @@ If OIDC sign-in is not working:
 
 If a local sign-in keeps failing with the right password, the account may be
 locked out: after five failures from one address (wait 15 minutes), or after
-50 from any addresses within an hour (wait up to an hour). Or run
+50 from any addresses within an hour (wait up to an hour, or sign in from a
+browser you've used before). Or run
 `python manage.py axes_reset_username <username>`.
 
 ### Database Issues

@@ -32,7 +32,8 @@ from .scraper_service import refresh_virtual_fund_prices
 from .decorators import admin_required
 from . import oidc
 from .auth import (
-    LOGIN_FAILED_MESSAGE, OIDC_FAILED_MESSAGE, login_page, mark_signed_in, site_url, step_up_ok,
+    LOGIN_FAILED_MESSAGE, OIDC_FAILED_MESSAGE, login_page, mark_signed_in, set_device_cookie,
+    site_url, step_up_ok,
 )
 
 logger = logging.getLogger(__name__)
@@ -1662,7 +1663,7 @@ def login_view(request):
         if user is not None:
             _start_session(request, user, remember=request.POST.get('remember_me') == 'on')
             logger.info('Local sign-in: user %s', user.pk)
-            return redirect(next_url or 'home')
+            return set_device_cookie(redirect(next_url or 'home'), user)
         error = LOGIN_FAILED_MESSAGE
 
     return login_page(request, error, next_url=next_url)
@@ -1797,7 +1798,7 @@ def oauth_callback(request, provider_id):
         return login_page(request, OIDC_FAILED_MESSAGE)
     _start_session(request, user, remember=True)
     logger.info('OIDC sign-in: user %s via provider %s', user.pk, provider.pk)
-    return redirect('home')
+    return set_device_cookie(redirect('home'), user)
 
 
 # Keep backward compatibility alias

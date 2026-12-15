@@ -5,6 +5,7 @@ import logging
 import time
 
 from django.conf import settings
+from django.core import signing
 from django.core.exceptions import ImproperlyConfigured
 from django.shortcuts import render
 
@@ -50,6 +51,42 @@ def _throttle_address(address):
             return str(ip.ipv4_mapped)
         return str(ipaddress.ip_network(f'{ip}/64', strict=False).network_address)
     return str(ip)
+
+
+# Device cookie (OWASP "device cookie" pattern): set on every successful
+# sign-in, signed and bound to the user id. A login attempt that carries a
+# valid one for the same user skips the username-wide lock
+# (throttle.ThrottleHandler) but not the per-(username, IP) lock, so an
+# attacker spraying guesses from many addresses can't lock a user out of the
+# browsers they already use.
+DEVICE_COOKIE = 'glidepath_device'
+DEVICE_COOKIE_SALT = 'glidepath.auth.device'
+DEVICE_COOKIE_MAX_AGE = 365 * 24 * 60 * 60
+
+
+def set_device_cookie(response, user):
+    response.set_cookie(
+        DEVICE_COOKIE,
+        signing.dumps({'u': str(user.pk)}, salt=DEVICE_COOKIE_SALT),
+        max_age=DEVICE_COOKIE_MAX_AGE,
+        httponly=True,
+        secure=settings.SESSION_COOKIE_SECURE,
+        samesite='Lax',
+    )
+    return response
+
+
+def device_user_id(request):
+    """The user id in the request's device cookie, if it is valid."""
+    value = request.COOKIES.get(DEVICE_COOKIE)
+    if not value:
+        return None
+    try:
+        data = signing.loads(value, salt=DEVICE_COOKIE_SALT, max_age=DEVICE_COOKIE_MAX_AGE)
+    except signing.BadSignature:
+        return None
+    user_id = data.get('u') if isinstance(data, dict) else None
+    return user_id if isinstance(user_id, str) else None
 
 
 def client_str(username, ip_address, user_agent, path_info, request):
