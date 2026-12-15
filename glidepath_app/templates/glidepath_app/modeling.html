@@ -77,6 +77,9 @@
                     {% if balance_info.as_of_stale %}
                     <span class="text-amber-600 font-semibold">⚠ {{ balance_info.as_of_days }} days old</span>
                     {% endif %}
+                    {% if balance_info.as_of_missing %}
+                    <span class="text-amber-600 font-semibold">⚠ includes an account missing from its institution's newest export (see Portfolios)</span>
+                    {% endif %}
                 </p>
                 {% endif %}
             </div>

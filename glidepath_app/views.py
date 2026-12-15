@@ -23,7 +23,7 @@ from .forms import GlidepathRuleUploadForm, APISettingsForm, FundForm, UserForm,
 from .models import GlidepathRule, RuleSet, APISettings, Fund, AssetCategory, User, IdentityProvider, Account, AccountUpload, AccountPosition, Portfolio, PortfolioItem, AssumptionUpload, AssumptionData, SessionSettings, FundProvider, VirtualFund
 from .services import export_glidepath_rules, import_glidepath_rules, import_blackrock_assumptions
 from .ticker_service import query_ticker as query_ticker_service
-from .account_services import import_fidelity_csv, import_etrade_csv, parse_nysaves_csv, ingest_nysaves_rows, get_portfolio_analysis, calculate_rebalance_recommendations, current_uploads, sync_accounts
+from .account_services import import_fidelity_csv, import_etrade_csv, parse_nysaves_csv, ingest_nysaves_rows, get_portfolio_analysis, calculate_rebalance_recommendations, current_uploads, missing_from_newer_exports, sync_accounts
 from .scraper_service import refresh_virtual_fund_prices
 from .decorators import admin_required
 
@@ -552,9 +552,16 @@ def accounts_view(request):
 
     from .file_dates import STALE_AFTER_DAYS, age_days, is_stale
     now = timezone.now()
+    accounts = list(accounts)
+    missing = {}
+    if current_user and accounts:
+        missing = missing_from_newer_exports(
+            current_user,
+            current_uploads(current_user, [a.account_number for a in accounts]))
     account_rows = [
         {'account': a, 'age_days': age_days(a.last_as_of, now),
-         'stale': is_stale(a.last_as_of, now)}
+         'stale': is_stale(a.last_as_of, now),
+         'missing_from': missing.get(a.account_number)}
         for a in accounts
     ]
 
@@ -1500,6 +1507,15 @@ def edit_portfolio(request, portfolio_id):
     return render(request, "glidepath_app/portfolio_edit.html", context)
 
 
+def _csv_safe(value):
+    """Neutralize a user-controlled CSV cell that a spreadsheet would run as a
+    formula (=, +, -, @, tab, carriage return) by prefixing a quote."""
+    text = '' if value is None else str(value)
+    if text[:1] in ('=', '+', '-', '@', '\t', '\r'):
+        return "'" + text
+    return text
+
+
 def download_portfolio_csv(request, portfolio_id):
     """Download a CSV of portfolio analysis data (category breakdown)."""
     import csv
@@ -1529,8 +1545,8 @@ def download_portfolio_csv(request, portfolio_id):
 
     for category_item in analysis_data.get('category_details', []):
         writer.writerow([
-            category_item.get('category', ''),
-            category_item.get('asset_class', ''),
+            _csv_safe(category_item.get('category', '')),
+            _csv_safe(category_item.get('asset_class', '')),
             f"${category_item.get('subtotal', 0):.2f}",
             f"{category_item.get('current_pct', 0):.2f}%",
             f"{category_item.get('target_pct', 0):.2f}%",
@@ -1563,13 +1579,26 @@ def download_portfolio_csv(request, portfolio_id):
             writer.writerow([label, '', money(analysis_data[key]), '', '', ''])
     writer.writerow([
         'Total Portfolio Value', '', money(float(analysis_data.get('total_value', 0))), '', '', ''])
+    # How current each account's holdings are, as its own small table.
+    from .account_services import missing_note
     from .file_dates import local_date
+    if analysis_data.get('holdings_as_of'):
+        writer.writerow([])
+        writer.writerow(['Account', 'Holdings As Of', 'Status'])
     for row in analysis_data.get('holdings_as_of', []):
         as_of = row['as_of']
+        status = []
+        if row['missing_from']:
+            status.append(missing_note(row['missing_from']))
+        if row['stale']:
+            status.append(f"stale ({row['age_days']} days old)")
+        if row['unparsed']:
+            status.append("file date not recognized; upload date used")
         writer.writerow([
-            'Holdings As Of', row['account_number'],
+            _csv_safe(row['account_number']),
             local_date(as_of).isoformat() if as_of else 'no holdings on file',
-            'stale' if row['stale'] else '', '', ''])
+            '; '.join(status),
+        ])
 
     response = HttpResponse(output.getvalue(), content_type='text/csv')
     filename = f"{portfolio.name}_analysis.csv"

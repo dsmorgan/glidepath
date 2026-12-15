@@ -121,9 +121,10 @@ NYS-002,Child 2 529,Moderate Growth Portfolio,88.750,,</pre>
                         <td class="px-6 py-4 text-sm text-gray-900">{{ row.account.name }}</td>
                         <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-900">{{ row.account.get_institution_display }}</td>
                         <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-900">{{ row.account.get_account_type_display }}{% if row.account.tax_type %} ({{ row.account.get_tax_type_display }}){% endif %}</td>
-                        <td class="px-6 py-4 whitespace-nowrap text-sm {% if row.stale %}text-amber-700 font-semibold{% else %}text-gray-900{% endif %}">
+                        <td class="px-6 py-4 whitespace-nowrap text-sm {% if row.stale or row.missing_from %}text-amber-700 font-semibold{% else %}text-gray-900{% endif %}">
                             {% if row.account.last_as_of %}
                                 {{ row.account.last_as_of|date:"M j, Y" }}{% if row.stale %} ⚠ stale ({{ row.age_days }} days){% endif %}
+                                {% if row.missing_from %}<span class="block text-xs text-amber-700 font-semibold">⚠ Not in the newest {{ row.missing_from.get_upload_type_display }} export of {{ row.missing_from.as_of|date:"M j, Y" }}</span>{% endif %}
                             {% else %}
                                 No holdings on file
                             {% endif %}

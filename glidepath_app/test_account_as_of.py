@@ -3,6 +3,7 @@
 Fixtures are synthetic. Expected datetimes go through as_of_for_storage, so the
 tests hold with USE_TZ on or off (ADR-0011).
 """
+import csv
 import importlib
 from datetime import datetime, timedelta
 from io import StringIO
@@ -21,7 +22,8 @@ from django.utils import timezone
 from . import file_dates
 from .account_services import (
     current_uploads, get_portfolio_analysis, import_etrade_csv,
-    import_fidelity_csv, ingest_nysaves_rows, sync_accounts,
+    import_fidelity_csv, ingest_nysaves_rows, missing_from_newer_exports,
+    sync_accounts,
 )
 from .file_dates import as_of_for_storage, file_as_of, parse_file_datetime
 from .models import (
@@ -96,6 +98,10 @@ class ParseFileDatetimeTests(TestCase):
     def test_date_only_is_midnight_eastern(self):
         self.assertEqual(parse_file_datetime("Statement date December 31, 2025"),
                          datetime(2025, 12, 31, tzinfo=ET))
+
+    def test_non_month_word_before_the_date_is_skipped(self):
+        self.assertEqual(parse_file_datetime("Period 12 2025 ended, generated Nov 12 2025 9:00 AM"),
+                         datetime(2025, 11, 12, 9, 0, tzinfo=ET))
 
     def test_unrecognized_text(self):
         for text in ("", None, "Date not found in file", "Bookmarklet import",
@@ -271,10 +277,26 @@ class AsOfDisplayTests(TestCase):
         self.assertIn("Sep 1, 2025", content)
         self.assertIn("Upload a newer export", content)
 
-    def test_csv_download_has_as_of_rows(self):
+    def test_csv_download_has_as_of_table(self):
         content = self.client.get(
             reverse("download_portfolio_csv", args=[self.portfolio.id])).content.decode()
-        self.assertIn("Holdings As Of,A1,2025-09-01,stale", content)
+        self.assertIn("Account,Holdings As Of,Status", content)
+        self.assertRegex(content, r"A1,2025-09-01,stale \(\d+ days old\)")
+
+    def test_csv_download_neutralizes_formula_cells(self):
+        for number in ("=HYPERLINK(1)", "+1", "-1", "@SUM(1)", "\tx"):
+            AccountPosition.objects.create(
+                upload=self.upload, account_number=number, account_name="x",
+                symbol="VTI", description="", current_value="1")
+            PortfolioItem.objects.create(portfolio=self.portfolio,
+                                         account_number=number, symbol="VTI")
+        content = self.client.get(
+            reverse("download_portfolio_csv", args=[self.portfolio.id])).content.decode()
+        rows = list(csv.reader(StringIO(content)))
+        first_cells = [row[0] for row in rows if row]
+        for number in ("=HYPERLINK(1)", "+1", "-1", "@SUM(1)", "\tx"):
+            self.assertIn("'" + number, first_cells)
+            self.assertNotIn(number, first_cells)
 
     def test_unparsed_upload_is_flagged_on_accounts_page(self):
         import_fidelity_csv(fidelity_csv([("C3", "IRA", "VTI", 1)], date_line=None),
@@ -395,6 +417,35 @@ class BackfillMigrationTests(TestCase):
         self.migration.backfill(django_apps, None)
         self.assertEqual(Account.objects.filter(user=self.user).count(), 4)
 
+    def test_rerun_keeps_tax_type_and_beneficiary_edits(self):
+        self._upload("nysaves", "Bookmarklet import", "N1", "Kid", et(2025, 12, 3, 10, 0))
+        self.migration.backfill(django_apps, None)
+        Account.objects.filter(account_number="N1").update(tax_type="", beneficiary="Edited")
+        self.migration.backfill(django_apps, None)
+        account = Account.objects.get(account_number="N1")
+        self.assertEqual((account.tax_type, account.beneficiary), ("", "Edited"))
+
+    def test_backfill_uses_the_unparsed_ranking(self):
+        self._upload("fidelity", "Date not found in file", "A1", "unparsed",
+                     et(2025, 11, 20, 9, 0))
+        self._upload("fidelity", "Date downloaded Nov-15-2025 9:00 a.m ET", "A1", "dated",
+                     et(2025, 11, 25, 9, 0))
+        self.migration.backfill(django_apps, None)
+        self.assertEqual(Account.objects.get(account_number="A1").name, "dated")
+
+    def test_refuses_under_use_tz_before_the_time_zone_migration(self):
+        with override_settings(USE_TZ=True), \
+                mock.patch.object(self.migration, "MigrationRecorder") as rec:
+            rec.return_value.applied_migrations.return_value = {
+                ("glidepath_app", "0032_encrypt_existing_secrets"): None}
+            with self.assertRaisesMessage(RuntimeError, "time-zone conversion migration"):
+                self.migration._require_utc_conversion(None)
+            rec.return_value.applied_migrations.return_value = {
+                ("glidepath_app", "0033_convert_naive_datetimes_to_utc"): None}
+            self.migration._require_utc_conversion(None)  # no error
+        with override_settings(USE_TZ=False):
+            self.migration._require_utc_conversion(None)  # naive storage: nothing to wait for
+
     def test_backfill_matches_sync_accounts(self):
         self._upload("fidelity", "Date downloaded Nov-10-2025 9:00 a.m ET",
                      "A1", "IRA", et(2025, 11, 10, 10, 0))
@@ -415,3 +466,154 @@ class StaleThresholdTests(TestCase):
         self.assertFalse(file_dates.is_stale(now - timedelta(days=days), now))
         self.assertTrue(file_dates.is_stale(now - timedelta(days=days + 1), now))
         self.assertFalse(file_dates.is_stale(None, now))
+
+
+class UnparsedRankingTests(TestCase):
+    """An unparsed upload's as_of is only its upload time, so it is compared
+    with dated uploads by upload time (ADR-0012)."""
+
+    def setUp(self):
+        self.user = User.objects.create(username="rank", email="rank@example.com")
+
+    def _upload(self, date_line, uploaded, value):
+        upload = import_fidelity_csv(
+            fidelity_csv([("A1", "IRA", "VTI", value)], date_line), self.user,
+            f"{uploaded}.csv")
+        AccountUpload.objects.filter(id=upload.id).update(upload_datetime=uploaded)
+        if upload.as_of_source == "unparsed":
+            AccountUpload.objects.filter(id=upload.id).update(as_of=uploaded)
+        upload.refresh_from_db()
+        return upload
+
+    def test_dated_export_uploaded_later_beats_unparsed(self):
+        unparsed = self._upload(None, et(2025, 11, 20, 9, 0), 1)
+        dated = self._upload('"Date downloaded Nov-15-2025 9:00 a.m ET"',
+                             et(2025, 11, 25, 9, 0), 2)
+        self.assertEqual(unparsed.as_of_source, "unparsed")
+        self.assertEqual(current_uploads(self.user, ["A1"])["A1"].id, dated.id)
+
+    def test_unparsed_uploaded_after_the_dated_export_wins(self):
+        self._upload('"Date downloaded Nov-15-2025 9:00 a.m ET"', et(2025, 11, 16, 9, 0), 2)
+        unparsed = self._upload(None, et(2025, 11, 20, 9, 0), 1)
+        self.assertEqual(current_uploads(self.user, ["A1"])["A1"].id, unparsed.id)
+
+    def test_mixed_order_is_resolved_against_the_newest_dated_export(self):
+        # Dated: Nov 10 data uploaded Nov 11, Nov 1 data uploaded Dec 1 (a late
+        # backfill). Unparsed uploaded Nov 20. The newest dated data is Nov 10,
+        # uploaded Nov 11, and the unparsed upload came after it.
+        self._upload('"Date downloaded Nov-01-2025 9:00 a.m ET"', et(2025, 12, 1, 9, 0), 1)
+        self._upload('"Date downloaded Nov-10-2025 9:00 a.m ET"', et(2025, 11, 11, 9, 0), 2)
+        unparsed = self._upload(None, et(2025, 11, 20, 9, 0), 3)
+        self.assertEqual(current_uploads(self.user, ["A1"])["A1"].id, unparsed.id)
+
+
+class MissingFromNewerExportTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create(username="miss", email="miss@example.com")
+        _login(self.client, self.user)
+        self.portfolio = Portfolio.objects.create(user=self.user, name="pf")
+        for account in ("A1", "B2", "C3"):
+            PortfolioItem.objects.create(portfolio=self.portfolio, account_number=account,
+                                         symbol="VTI")
+
+    def _fidelity(self, filename, date_line, rows):
+        return import_fidelity_csv(fidelity_csv(rows, date_line), self.user, filename)
+
+    def _rollover(self):
+        # A1 rolls over into C3: the next export lists B2 and C3 only.
+        self._fidelity("sep.csv", '"Date downloaded Nov-01-2025 9:00 a.m ET"',
+                       [("A1", "IRA", "VTI", 1000), ("B2", "ROTH", "VTI", 500)])
+        return self._fidelity("nov.csv", '"Date downloaded Nov-10-2025 9:00 a.m ET"',
+                              [("B2", "ROTH", "VTI", 500), ("C3", "IRA 2", "VTI", 1000)])
+
+    def test_left_out_account_is_flagged_at_once_but_still_counted(self):
+        newer = self._rollover()
+        now = et(2025, 11, 11, 9, 0)
+        with mock.patch("django.utils.timezone.now", return_value=now):
+            analysis = get_portfolio_analysis(self.portfolio)
+        self.assertEqual(analysis["total_value"], 2500.0)
+        rows = {r["account_number"]: r for r in analysis["holdings_as_of"]}
+        self.assertEqual(rows["A1"]["missing_from"].id, newer.id)
+        self.assertFalse(rows["A1"]["stale"])
+        self.assertIsNone(rows["B2"]["missing_from"])
+        self.assertTrue(analysis["as_of_missing"])
+
+    def test_pages_show_the_missing_note(self):
+        self._rollover()
+        for url in (reverse("portfolios") + f"?portfolio={self.portfolio.id}",
+                    reverse("accounts")):
+            content = self.client.get(url).content.decode()
+            self.assertIn("ot in the newest Fidelity export of Nov 10, 2025", content, url)
+        content = self.client.get(
+            reverse("download_portfolio_csv", args=[self.portfolio.id])).content.decode()
+        self.assertIn('A1,2025-11-01,"not in the newest Fidelity export of Nov 10, 2025', content)
+
+    def test_separate_exports_without_shared_accounts_are_not_flagged(self):
+        # Two Fidelity logins (or one-account E-Trade files) never list the
+        # same account, so neither leaves the other's accounts out.
+        self._fidelity("a.csv", '"Date downloaded Nov-01-2025 9:00 a.m ET"',
+                       [("A1", "IRA", "VTI", 1000)])
+        self._fidelity("b.csv", '"Date downloaded Nov-10-2025 9:00 a.m ET"',
+                       [("B2", "401K", "VTI", 500)])
+        import_etrade_csv(etrade_csv("Brokerage -0002", "Generated at Nov 12 2025 05:44 PM ET"),
+                          self.user, "e2.csv")
+        import_etrade_csv(etrade_csv("Brokerage -0003", "Generated at Nov 14 2025 05:44 PM ET"),
+                          self.user, "e3.csv")
+        snapshots = current_uploads(self.user, ["A1", "B2", "Brokerage -0002", "Brokerage -0003"])
+        self.assertEqual(missing_from_newer_exports(self.user, snapshots), {})
+
+    def test_an_older_export_without_the_account_does_not_flag_it(self):
+        self._fidelity("old.csv", '"Date downloaded Oct-01-2025 9:00 a.m ET"',
+                       [("B2", "ROTH", "VTI", 500)])
+        self._fidelity("new.csv", '"Date downloaded Nov-10-2025 9:00 a.m ET"',
+                       [("A1", "IRA", "VTI", 1000), ("B2", "ROTH", "VTI", 500)])
+        snapshots = current_uploads(self.user, ["A1", "B2"])
+        self.assertEqual(missing_from_newer_exports(self.user, snapshots), {})
+
+    def test_capture_skips_left_out_account_unless_final(self):
+        self._fidelity("dec.csv", '"Date downloaded Dec-31-2025 4:00 p.m ET"',
+                       [("A1", "IRA", "VTI", 1000), ("B2", "ROTH", "VTI", 500)])
+        self._fidelity("jan.csv", '"Date downloaded Jan-02-2026 4:00 p.m ET"',
+                       [("B2", "ROTH", "VTI", 510), ("C3", "IRA 2", "VTI", 1000)])
+        out = StringIO()
+        with mock.patch(CAPTURE + "._today", return_value=datetime(2026, 1, 10).date()):
+            call_command("capture_year_end_values", stdout=out)
+        recorded = set(HistoricalValue.objects.filter(user=self.user)
+                       .values_list("account_number", flat=True))
+        self.assertEqual(recorded, {"B2", "C3"})
+        self.assertIn("not in the newest Fidelity export of Jan 2, 2026", out.getvalue())
+        self.assertIn("1 not in their institution's newest export", out.getvalue())
+        with mock.patch(CAPTURE + "._today", return_value=datetime(2026, 1, 10).date()):
+            call_command("capture_year_end_values", "--final", stdout=StringIO())
+        self.assertTrue(HistoricalValue.objects.filter(
+            user=self.user, account_number="A1", year=2025).exists())
+
+    def test_export_after_the_window_does_not_block_capture(self):
+        self._fidelity("dec.csv", '"Date downloaded Dec-31-2025 4:00 p.m ET"',
+                       [("A1", "IRA", "VTI", 1000), ("B2", "ROTH", "VTI", 500)])
+        self._fidelity("mar.csv", '"Date downloaded Mar-02-2026 4:00 p.m ET"',
+                       [("B2", "ROTH", "VTI", 510)])
+        with mock.patch(CAPTURE + "._today", return_value=datetime(2026, 3, 10).date()):
+            call_command("capture_year_end_values", "--year", "2025", stdout=StringIO())
+        self.assertTrue(HistoricalValue.objects.filter(
+            user=self.user, account_number="A1", year=2025).exists())
+
+
+class NysavesStaleWordingTests(TestCase):
+    def test_stale_529_says_reimport(self):
+        user = User.objects.create(username="nyw", email="nyw@example.com")
+        _login(self.client, user)
+        upload = ingest_nysaves_rows([{
+            "Account Number": "N-9", "Account Name": "Kid",
+            "Portfolio Name": "Growth Stock Index Portfolio",
+            "Units": "1", "Unit Price": "1", "Current Value": "1",
+        }], user, "n.csv")["upload"]
+        AccountUpload.objects.filter(id=upload.id).update(
+            as_of=timezone.now() - timedelta(days=60))
+        portfolio = Portfolio.objects.create(user=user, name="529", account_type="education")
+        PortfolioItem.objects.create(portfolio=portfolio, account_number="N-9",
+                                     symbol=upload.positions.first().symbol)
+        content = self.client.get(
+            reverse("portfolios") + f"?portfolio={portfolio.id}").content.decode()
+        self.assertIn("Re-import it from NYSaves", content)
+        self.assertNotIn("Upload a newer export", content)

@@ -541,7 +541,7 @@ class Portfolio(models.Model):
 
         Returns:
             dict with keys: total_balance, allocation, as_of (the oldest
-            current snapshot's date), as_of_days, as_of_stale,
+            current snapshot's date), as_of_days, as_of_stale, as_of_missing,
             unmapped_positions (list of {'symbol', 'account_number', 'value'})
         """
         from .account_services import get_portfolio_analysis
@@ -584,6 +584,7 @@ class Portfolio(models.Model):
             'as_of': as_of,
             'as_of_days': age_days(as_of),
             'as_of_stale': analysis.get('as_of_stale', False),
+            'as_of_missing': analysis.get('as_of_missing', False),
             'unmapped_positions': unmapped_positions,
         }
 

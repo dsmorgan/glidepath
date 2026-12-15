@@ -46,7 +46,9 @@ membership (#113), the sync status board (#127), household and beneficiary
   time, and the UI flags it.
 - `current_uploads()` in `account_services.py` picks each account's current
   snapshot by `as_of`, with upload time breaking ties (the same export
-  uploaded twice). Every "latest holdings" path uses it: portfolio analysis,
+  uploaded twice). An `unparsed` upload's `as_of` says nothing about the
+  data's age, so it beats the newest dated snapshot only if it was uploaded
+  after it. Every "latest holdings" path uses it: portfolio analysis,
   and through it rebalancing, modeling, and the History page's live point;
   the 529 dashboard; and the 529 price-refresh provider lookup.
   `capture_year_end_values` selects and measures distance by `as_of`.
@@ -55,6 +57,11 @@ membership (#113), the sync status board (#127), household and beneficiary
   shows current values shows that snapshot's as-of date. A snapshot older
   than 30 days gets a stale warning: brokerages close statements monthly, and
   the modeling page already warned at 30 days.
+- An account that a newer export from the same institution leaves out, while
+  still listing another account from the same old export, is flagged at once
+  ("not in the newest Fidelity export of …") but still counted. It may have
+  closed or rolled over into another account. `capture_year_end_values`
+  skips such accounts unless you pass `--final`.
 - **`Account`** is a row per (owner, account number), matching how every
   other table already keys accounts. It holds the name, institution (the
   upload type), account type, tax type, beneficiary, and `last_as_of`.

@@ -65,10 +65,15 @@ def parse_file_datetime(text):
     """
     if not text:
         return None
-    match = _NAMED_DATE.search(text)
-    if match:
-        month = _MONTHS.get(match["mon"].lower())
-    else:
+    # The first "<word> <day> <year>" whose word is a month: a word such as
+    # "Period" before a real date must not hide it.
+    match = month = None
+    for candidate in _NAMED_DATE.finditer(text):
+        month = _MONTHS.get(candidate["mon"].lower())
+        if month:
+            match = candidate
+            break
+    if match is None:
         match = _NUMERIC_DATE.search(text)
         month = int(match["mon"]) if match else None
     if not match or not month:

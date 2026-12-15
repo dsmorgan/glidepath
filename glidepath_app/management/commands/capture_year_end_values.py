@@ -32,7 +32,9 @@ from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
-from glidepath_app.account_services import _parse_money
+from glidepath_app.account_services import (
+    _parse_money, missing_from_newer_exports, missing_note,
+)
 from glidepath_app.models import (
     AccountPosition, AccountUpload, HistoricalValue, User,
 )
@@ -88,7 +90,8 @@ class Command(BaseCommand):
         "year or January of the next year). Before January 21, waits for an "
         "upload within 7 days unless --final or --year is given. Exits "
         "non-zero if it recorded a value more than 7 days from the year end. "
-        "Skips accounts that already have an entry for the year."
+        "Skips accounts that already have an entry for the year, and accounts "
+        "a newer export of the same institution left out unless --final."
     )
 
     def add_arguments(self, parser):
@@ -104,7 +107,8 @@ class Command(BaseCommand):
             "--final", action="store_true",
             help="Record the best available upload even if it is more than "
                  f"{MAX_GAP_DAYS} days from the year end (implied by --year, "
-                 f"and on January {WINDOW_LAST_DAY} or later).",
+                 f"and on January {WINDOW_LAST_DAY} or later), and record "
+                 "accounts a newer export of the same institution left out.",
         )
 
     def account_total(self, user, account_number, upload):
@@ -142,7 +146,7 @@ class Command(BaseCommand):
         if options["username"]:
             users = users.filter(username=options["username"])
 
-        created = skipped = stale = unusable = waiting = 0
+        created = skipped = stale = unusable = waiting = missing = 0
         far = []
         for user in users:
             # order_by() clears Meta.ordering, whose columns would otherwise
@@ -189,6 +193,21 @@ class Command(BaseCommand):
                         f"on the History page."
                     ))
                     continue
+                # A newer export of the same institution (within the window)
+                # that no longer lists the account: closed or rolled over, so
+                # its last value may also be counted in another account.
+                left_out = missing_from_newer_exports(
+                    user, {account_number: chosen}, before=window_end
+                ).get(account_number)
+                if left_out is not None and not options["final"]:
+                    missing += 1
+                    self.stdout.write(self.style.WARNING(
+                        f"  user {user.id} {_mask(account_number)}: "
+                        f"{missing_note(left_out)} — skipped (closed or rolled "
+                        f"over?). Enter its value on the History page, or "
+                        f"rerun with --final to record it."
+                    ))
+                    continue
                 gap = gap_days(chosen, year_end)
                 if gap > MAX_GAP_DAYS and not final:
                     waiting += 1
@@ -221,7 +240,8 @@ class Command(BaseCommand):
         self.stdout.write(self.style.SUCCESS(
             f"Captured {created} account value(s) for {year}; "
             f"{skipped} already existed; {stale} had no upload in the window; "
-            f"{unusable} had no usable value; {waiting} waiting for a closer upload."
+            f"{unusable} had no usable value; {waiting} waiting for a closer upload; "
+            f"{missing} not in their institution's newest export."
         ))
         if far:
             self.stdout.write(self.style.WARNING(

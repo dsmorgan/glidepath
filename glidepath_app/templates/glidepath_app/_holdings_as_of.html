@@ -12,7 +12,9 @@ holdings_as_of list) and `stale_after_days`.
             {% if row.as_of %}
                 {{ row.as_of|date:"M j, Y" }}
                 {% if row.unparsed %}<span class="text-amber-700">(upload date; the file's date wasn't recognized)</span>{% endif %}
-                {% if row.stale %}<span class="text-amber-700 font-semibold">⚠ {{ row.age_days }} days old, more than {{ stale_after_days }}. Upload a newer export.</span>{% endif %}
+                {% if row.missing_from %}<span class="text-amber-700 font-semibold">⚠ not in the newest {{ row.missing_from.get_upload_type_display }} export of {{ row.missing_from.as_of|date:"M j, Y" }}; still counted. Delete its old upload if the account is closed.</span>{% endif %}
+                {% if row.stale %}<span class="text-amber-700 font-semibold">⚠ {{ row.age_days }} days old, more than {{ stale_after_days }}.
+                    {% if row.institution == 'nysaves' %}Re-import it from NYSaves with the bookmarklet.{% else %}Upload a newer export.{% endif %}</span>{% endif %}
             {% else %}
                 <span class="text-amber-700">no holdings on file</span>
             {% endif %}
