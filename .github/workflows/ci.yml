@@ -30,3 +30,67 @@ jobs:
 
       - name: Run tests
         run: python manage.py test
+
+  image:
+    # Builds the production image and smoke-tests it the way compose.prod.yml
+    # runs it: DEBUG off, a throwaway secret key, the database on a volume,
+    # migrations as a separate step.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the production image
+        run: >-
+          docker build
+          --build-arg GLIDEPATH_BUILD_COMMIT="${GITHUB_SHA::7}"
+          --tag glidepath:ci .
+
+      - name: Check the image runs as non-root without compilers
+        run: |
+          set -eu
+          docker run --rm glidepath:ci sh -c '
+            set -eu
+            test "$(id -u)" != 0
+            for tool in gcc g++ cc make; do
+              if command -v "$tool"; then echo "found $tool in the final image"; exit 1; fi
+            done
+            test "$GLIDEPATH_BUILD_COMMIT" = "'"${GITHUB_SHA::7}"'"
+          '
+
+      - name: Migrate, start, and smoke-test
+        run: |
+          set -eu
+          {
+            echo GLIDEPATH_DEBUG=false
+            echo "GLIDEPATH_SECRET_KEY=$(openssl rand -hex 32)"
+            echo GLIDEPATH_ALLOWED_HOSTS=localhost
+          } > "$RUNNER_TEMP/smoke.env"
+          run="docker run --env-file $RUNNER_TEMP/smoke.env -v glidepath-smoke:/data"
+
+          $run --rm glidepath:ci python manage.py migrate --noinput
+          $run -d --name smoke -p 127.0.0.1:8000:8000 glidepath:ci
+
+          get() { curl -fsS -H 'Host: localhost' "http://127.0.0.1:8000$1"; }
+          for _ in $(seq 30); do
+            if get /healthz >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          test "$(get /healthz)" = ok
+
+          # A static file the base template always loads...
+          get /static/glidepath_app/chart.min.js >/dev/null
+          # ...and every CSS/JS file the login page links to (none yet; the
+          # compiled CSS from #107 will be).
+          assets=$(get /login/ | { grep -oE '/static/[^"]+\.(css|js)' || true; } | sort -u)
+          for asset in $assets; do
+            echo "GET $asset"
+            get "$asset" >/dev/null
+          done
+
+          # ALLOWED_HOSTS still applies to the public health check.
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: evil.example' http://127.0.0.1:8000/healthz)
+          test "$code" = 400
+
+      - name: Show container logs
+        if: always()
+        run: docker logs smoke || true
