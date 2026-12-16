@@ -47,7 +47,8 @@ holdings for whatever the token's scope allows.
   the whole post and stores nothing. The check and the import run in one
   transaction. Without this, a token for one site could rewrite another
   institution's accounts by sending their numbers, which defeats the
-  per-source scope. CSV uploads don't have this check yet (#198).
+  per-source scope. CSV uploads apply the same rule, but a signed-in user
+  can confirm a real move per account and upload again (#198).
 - **Versioned sources, committed builds.** Each bookmarklet is readable
   JavaScript in `static/bookmarklets/<name>.js`. `manage.py
   build_bookmarklets` writes its `javascript:` URL to

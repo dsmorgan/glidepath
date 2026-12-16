@@ -530,7 +530,10 @@ def accounts_view(request):
                 f"The files add up to more than {MAX_BATCH_BYTES // (1024 * 1024)} MB. "
                 "Nothing was uploaded; choose fewer or smaller files.")
         else:
-            report = import_upload_files(files, current_user)
+            # Per-account move confirmations (#198) apply to this POST only.
+            confirmed = [v for v in request.POST.getlist('confirm_move')[:100]
+                         if isinstance(v, str) and len(v) <= 64]
+            report = import_upload_files(files, current_user, confirmed)
             report['user_id'] = str(current_user.pk)
             report['created_at'] = time.time()
             request.session['accounts_upload_results'] = report

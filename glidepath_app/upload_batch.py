@@ -5,16 +5,25 @@ Detection reads headers only, never the filename. A file nothing recognizes
 (or that two formats both claim) is reported and stores nothing. The results
 are plain dicts (messages already built, no file contents) so the view can
 keep them in the session across the redirect.
+
+A file holding an account number the user already has under another
+institution (``import_sources.institution_holders``, the bookmarklet's rule)
+is not imported unless the upload confirms that move for that account
+(#198): the confirmation is a ``confirm_move`` value per account, posted with
+the files, never kept.
 """
 import csv
 import logging
 from io import StringIO
 
+from django.db import transaction
+
 from .account_services import (
     NYSAVES_UNSTORABLE_SUFFIX, describe_unvalued, import_etrade_csv,
     import_fidelity_csv, parse_nysaves_csv, portfolio_membership, replaced_note,
 )
-from .models import AccountPosition, Portfolio
+from .import_sources import SOURCES, institution_holders, last4
+from .models import Account, AccountPosition, Portfolio
 
 logger = logging.getLogger(__name__)
 
@@ -123,10 +132,75 @@ def _describe(source, upload, result):
     return message, warnings
 
 
-def import_one(file_obj, user, filename: str):
-    """Import one file. Returns (result dict, set of account numbers stored)."""
+class _UnconfirmedMove(Exception):
+    """Rolls an import back: it holds accounts of another institution."""
+
+    def __init__(self, holders):
+        super().__init__()
+        self.holders = holders
+
+
+def move_key(source: str, number: str) -> str:
+    """The ``confirm_move`` value that confirms this account moved to this
+    source: the source and the number's last 4, nothing more."""
+    return f"{source}:{last4(number)}"
+
+
+def _labels(types) -> str:
+    return ' and '.join(SOURCE_LABELS.get(t, t) for t in types)
+
+
+def _move_details(source, holders) -> list:
+    return [{'ending': last4(number), 'existing': _labels(types),
+             'new': SOURCE_LABELS[source], 'key': move_key(source, number)}
+            for number, types in holders.items()]
+
+
+def _conflict_error(moves) -> str:
+    accounts = '; '.join(f"ending {m['ending']} from {m['existing']}" for m in moves)
+    noun = 'an account' if len(moves) == 1 else 'accounts'
+    return (f"Nothing was stored: Glidepath already has {noun} {accounts}. If "
+            f"{'it' if len(moves) == 1 else 'they'} moved to {moves[0]['new']} and kept "
+            "the number, confirm the move below and upload the file again; "
+            "otherwise check that you chose the right file.")
+
+
+def _moved_note(user, source, holders) -> str:
+    """What a confirmed move did: which accounts now come from this source,
+    and which keep a newer snapshot from their old institution (ADR-0012)."""
+    current = dict(Account.objects.filter(user=user, account_number__in=list(holders))
+                   .values_list('account_number', 'institution'))
+    moved = [last4(n) for n in holders if current.get(n) == source]
+    kept = [n for n in holders if current.get(n) != source]
+    label = SOURCE_LABELS[source]
+    parts = []
+    if moved:
+        parts.append(f"Account(s) ending {', '.join(moved)} now come from {label}.")
+    if kept:
+        parts.append(
+            f"Account(s) ending {', '.join(last4(n) for n in kept)} keep their newer "
+            f"{_labels(sorted({current[n] for n in kept if current.get(n)}))} holdings, "
+            "because this file is older.")
+    one = len(holders) == 1
+    it = 'this account' if one else 'these accounts'
+    old_types = _labels(sorted({t for types in holders.values() for t in types}))
+    later = f"Later {label} uploads will ask again for {it}"
+    if source in SOURCES:
+        later += f", and the {label} bookmarklet refuses {'it' if one else 'them'},"
+    parts.append(f"{later} until you delete the {old_types} uploads that hold "
+                 f"{'it' if one else 'them'}.")
+    return ' '.join(parts)
+
+
+def import_one(file_obj, user, filename: str, confirmed=frozenset()):
+    """Import one file. Returns (result dict, set of account numbers stored).
+
+    ``confirmed`` holds ``move_key`` values; an account another institution
+    holds is imported only when its key is there, else nothing is stored and
+    the result carries ``moves`` for the confirmation form.
+    """
     out = {'filename': filename, 'ok': False, 'source': '', 'source_label': '',
-           'message': '', 'warnings': [], 'error': ''}
+           'message': '', 'warnings': [], 'error': '', 'moves': []}
     size = getattr(file_obj, 'size', None)
     if size is not None and size > MAX_FILE_BYTES:
         out['error'] = (f"This file is larger than {MAX_FILE_BYTES // (1024 * 1024)} MB, "
@@ -147,12 +221,28 @@ def import_one(file_obj, user, filename: str):
     out['source_label'] = SOURCE_LABELS[source]
     file_obj.seek(0)
     try:
-        if source == 'nysaves':
-            result = parse_nysaves_csv(file_obj, user, filename)
-            upload = result['upload']
-        else:
-            importer = import_fidelity_csv if source == 'fidelity' else import_etrade_csv
-            upload, result = importer(file_obj, user, filename), None
+        # One transaction (IMMEDIATE on SQLite) for the import and the
+        # institution check, so a refused file leaves nothing behind. The
+        # check runs on the numbers the importer stored, cleaned exactly as
+        # stored; this upload's own positions never count against it.
+        with transaction.atomic():
+            if source == 'nysaves':
+                result = parse_nysaves_csv(file_obj, user, filename)
+                upload = result['upload']
+            else:
+                importer = import_fidelity_csv if source == 'fidelity' else import_etrade_csv
+                upload, result = importer(file_obj, user, filename), None
+            stored = set(AccountPosition.objects.filter(upload=upload)
+                         .values_list('account_number', flat=True))
+            holders = institution_holders(user, source, stored)
+            if any(move_key(source, n) not in confirmed for n in holders):
+                raise _UnconfirmedMove(holders)
+    except _UnconfirmedMove as exc:
+        logger.warning("account upload refused user=%s source=%s other_institution_accounts=%d",
+                       user.pk, source, len(exc.holders))
+        out['moves'] = _move_details(source, exc.holders)
+        out['error'] = _conflict_error(out['moves'])
+        return out, set()
     except ValueError as exc:
         out['error'] = str(exc)
         return out, set()
@@ -163,15 +253,18 @@ def import_one(file_obj, user, filename: str):
         return out, set()
     # The importer has committed: from here on the upload is stored.
     out['ok'] = True
+    accounts = stored
+    if holders:
+        logger.info("account upload moved accounts user=%s upload=%s accounts=%d",
+                    user.pk, upload.pk, len(holders))
     try:
         out['message'], out['warnings'] = _describe(source, upload, result)
-        accounts = set(AccountPosition.objects.filter(upload=upload)
-                       .values_list('account_number', flat=True))
+        if holders:
+            out['message'] = f"{out['message']} {_moved_note(user, source, holders)}"
     except Exception as exc:
         logger.warning("account upload report failed user=%s source=%s exc=%s",
                        user.pk, source, type(exc).__name__)
         out['message'] = "Imported. Details are unavailable; check the uploads table below."
-        accounts = set()
     return out, accounts
 
 
@@ -185,12 +278,18 @@ def affected_portfolio_ids(user, account_numbers) -> list:
             if portfolio_membership(p).accounts & account_numbers]
 
 
-def import_files(files, user) -> dict:
+def import_files(files, user, confirmed=()) -> dict:
     """Import each file on its own. Returns {'files': [...], 'portfolio_ids':
-    [...]}; one bad file never stops the rest."""
-    results, accounts = [], set()
+    [...], 'moves': [...]}; one bad file never stops the rest. ``confirmed``
+    is the posted ``confirm_move`` values for this upload only; ``moves``
+    lists the unconfirmed accounts (masked) for the confirmation form."""
+    confirmed = frozenset(confirmed)
+    results, accounts, moves = [], set(), {}
     for file_obj in files:
-        result, stored = import_one(file_obj, user, file_obj.name)
+        result, stored = import_one(file_obj, user, file_obj.name, confirmed)
         results.append(result)
         accounts |= stored
-    return {'files': results, 'portfolio_ids': affected_portfolio_ids(user, accounts)}
+        for move in result['moves']:
+            moves.setdefault(move['key'], move)
+    return {'files': results, 'portfolio_ids': affected_portfolio_ids(user, accounts),
+            'moves': list(moves.values())}

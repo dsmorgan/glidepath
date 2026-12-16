@@ -28,12 +28,35 @@
             <p class="text-sm text-green-700"><strong>{{ f.filename }}</strong> ({{ f.source_label }}): {{ f.message }}</p>
             {% for w in f.warnings %}<p class="text-sm text-yellow-700 mt-1">{{ w }}</p>{% endfor %}
         </div>
+        {% elif f.moves %}
+        <div class="bg-yellow-50 border-l-4 border-yellow-400 p-4 move-warning">
+            <p class="text-sm text-yellow-800"><strong>{{ f.filename }}</strong> ({{ f.source_label }}): {{ f.error }}</p>
+        </div>
         {% else %}
         <div class="bg-red-50 border-l-4 border-red-400 p-4">
             <p class="text-sm text-red-700"><strong>{{ f.filename }}</strong>: {{ f.error }}</p>
         </div>
         {% endif %}
         {% endfor %}
+        {% if upload_report.moves %}
+        <form id="confirm-move-form" method="post" enctype="multipart/form-data"
+              class="bg-yellow-50 border-l-4 border-yellow-400 p-4 space-y-2">
+            {% csrf_token %}
+            <p class="text-sm text-yellow-800 font-medium">Did these accounts move to another institution?</p>
+            <p class="text-sm text-yellow-700">Tick each account that really moved and kept its number, choose the file(s) again, and upload. An account you don't tick is refused again.</p>
+            {% for m in upload_report.moves %}
+            <label class="flex items-center gap-2 text-sm text-yellow-800">
+                <input type="checkbox" name="confirm_move" value="{{ m.key }}">
+                Import anyway: account ending {{ m.ending }} moved from {{ m.existing }} to {{ m.new }}
+            </label>
+            {% endfor %}
+            <p class="text-xs text-yellow-700">The newest snapshot of a moved account is its current holdings. Its old uploads stay in the table below; until you delete them, later uploads from the new institution ask again, and that institution's bookmarklet refuses the account.</p>
+            <div class="flex items-center gap-2">
+                <input type="file" name="files" multiple accept=".csv" class="border border-gray-300 rounded-md p-2 text-sm" aria-label="CSV files to upload again">
+                <button type="submit" class="px-4 py-2 bg-green-500 text-white rounded-md hover:bg-green-600 whitespace-nowrap">Upload again</button>
+            </div>
+        </form>
+        {% endif %}
         {% if upload_report.portfolios %}
         <div class="bg-gray-50 border-l-4 border-gray-400 p-4">
             <p class="text-sm text-gray-700">Review drift for {{ upload_report.portfolios|length }} affected portfolio{{ upload_report.portfolios|length|pluralize }}:
