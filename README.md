@@ -724,7 +724,12 @@ confirm, and the confirm refuses if anything changed since the preview (a
 new upload, another capture). It follows the same rules as the scheduled
 run; until January 21 a waiting account, and at any time an account left out
 of a newer export, is recorded only when you tick **Record anyway** for it.
-Earlier years with uploads near their year end are offered too.
+Before January 8, when the scheduled capture starts, every account needs
+that tick: an export you upload in the first week of January may be closer
+to Dec 31, and a recorded value is never replaced. You can also pick any
+earlier year with an upload in that year or the following January; those
+take the best available upload, however far from Dec 31, with a warning on
+each value more than 7 days away.
 
 `refresh_fund_prices` fails for a provider when the provider has active funds
 and the scrape updated none of them, which usually means the price page

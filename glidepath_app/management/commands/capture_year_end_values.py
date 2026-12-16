@@ -31,7 +31,9 @@ entries, only from an upload whose total matches the account entry
 uploads are still there, and records nothing else).
 
 Existing entries are never overwritten — manual backfills win, and so does the
-first capture.
+first capture. An entry that appears while the run is working on an account
+(the History page's capture, a manual entry) leaves that account as it is,
+with a line saying so, and the run goes on.
 
 An upload whose total for the account is zero or less is passed over with a
 line naming the account (masked) and the upload id, and counted in the summary.
@@ -50,7 +52,7 @@ from datetime import date
 from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
 
 from glidepath_app import year_end_capture as capture
 from glidepath_app.account_services import missing_note
@@ -145,6 +147,22 @@ class Command(BaseCommand):
                 f"activity, blank symbols, or holdings of zero or less)."
             )
 
+    def write(self, user, year, plan):
+        """Record the plan in one transaction; the number of holding entries
+        created, or None when an entry it would create appeared after the
+        plan (the History page's capture or a manual entry): nothing is
+        written for the account, it counts as already existing, and the run
+        goes on."""
+        try:
+            with transaction.atomic():
+                return capture.write(user, year, plan)
+        except IntegrityError:
+            self.stdout.write(
+                f"  user {user.id} {year} {_mask(plan.account_number)}: recorded "
+                f"elsewhere while this run was working on it — left as it is."
+            )
+            return None
+
     def handle(self, *args, **options):
         today = _today()
         explicit_year = options["year"] is not None
@@ -182,8 +200,10 @@ class Command(BaseCommand):
                     if plan.status == capture.EXISTING:
                         skipped += 1
                         continue
-                    with transaction.atomic():
-                        added = capture.write(user, year, plan)
+                    added = self.write(user, year, plan)
+                    if added is None:
+                        skipped += 1
+                        continue
                     self.print_holdings(user, year, plan, added)
                     self.stdout.write(
                         f"  user {user.id} {year} {masked}: account "
@@ -231,8 +251,10 @@ class Command(BaseCommand):
                         f"January {WINDOW_LAST_DAY} run records the best one)."
                     )
                     continue
-                with transaction.atomic():
-                    added = capture.write(user, year, plan)
+                added = self.write(user, year, plan)
+                if added is None:
+                    skipped += 1
+                    continue
                 self.print_holdings(user, year, plan, added)
                 created += 1
                 holdings_created += added

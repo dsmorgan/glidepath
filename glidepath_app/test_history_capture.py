@@ -5,13 +5,14 @@ would record; the confirm records exactly that or refuses. Both go through
 ``year_end_capture``. Fixtures are synthetic; the clock is pinned with
 ``django.utils.timezone.now``.
 """
-from datetime import datetime
+from datetime import datetime, timezone as dt_timezone
 from decimal import Decimal
 from io import StringIO
 from unittest import mock
 from zoneinfo import ZoneInfo
 
 from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.test import Client, TestCase
 from django.urls import reverse
 
@@ -27,6 +28,11 @@ FEB_10 = datetime(2026, 2, 10, 12, 0, tzinfo=ET)
 CAPTURE = "glidepath_app.management.commands.capture_year_end_values"
 
 
+def utc(moment):
+    """``timezone.now()`` returns UTC, so the pinned clock does too."""
+    return moment.astimezone(dt_timezone.utc)
+
+
 class CaptureFixture(TestCase):
     """X12345678 (LC 600 + GV 400) and X22223333 share a Dec 30, 2025
     export; a Jan 5, 2026 export of the same institution lists only the
@@ -36,7 +42,7 @@ class CaptureFixture(TestCase):
     def setUp(self):
         self.user = User.objects.create(username="cap132", email="cap132@example.com")
         self.other = User.objects.create(username="other132", email="o132@example.com")
-        self.clock = mock.patch("django.utils.timezone.now", return_value=JAN_10)
+        self.clock = mock.patch("django.utils.timezone.now", return_value=utc(JAN_10))
         self.clock.start()
         self.addCleanup(lambda: self.clock.stop())  # the clock `at` set last
         self.export([("X12345678", "Brokerage", "LC", "600.00"),
@@ -51,7 +57,7 @@ class CaptureFixture(TestCase):
 
     def at(self, moment):
         self.clock.stop()
-        self.clock = mock.patch("django.utils.timezone.now", return_value=moment)
+        self.clock = mock.patch("django.utils.timezone.now", return_value=utc(moment))
         self.clock.start()
         self.client.force_login(self.user)  # sessions expire across the jump
 
@@ -370,3 +376,93 @@ class BannerTests(CaptureFixture):
         response = self.client.get(reverse("home"))
         self.assertContains(response, 'id="year-end-prompt"')
         self.assertContains(response, f'{reverse("history_capture")}?year=2025')
+
+
+class ScheduleBoundaryTests(CaptureFixture):
+    """The page's waits follow the scheduler's Eastern-time days."""
+
+    def test_before_january_8_every_write_waits_for_a_tick(self):
+        # 11:30 PM Eastern on Jan 7 is already Jan 8 in UTC.
+        self.at(datetime(2026, 1, 7, 23, 30, tzinfo=ET))
+        response = self.preview()
+        row = self.row(response, "5678")
+        self.assertEqual(row["status"], capture.EARLY)
+        self.assertTrue(row["opt_in"])
+        self.assertEqual(row["value"], Decimal("1000.00"))
+        self.assertIn("scheduled capture starts January 8", row["reason"])
+        self.assertContains(response, 'id="capture-early"')
+        self.confirm(response)
+        self.assertEqual(self.values(), {})
+        # Ticked, it records exactly what was shown.
+        response = self.preview()
+        self.confirm(response, record_anyway=[self.row(response, "5678")["key"]])
+        self.assertEqual(self.values(), {
+            ("X12345678", ""): Decimal("1000.00"),
+            ("X12345678", "LC"): Decimal("600.00"),
+            ("X12345678", "GV"): Decimal("400.00"),
+        })
+
+    def test_early_top_up_adds_only_holdings_when_ticked(self):
+        HistoricalValue.objects.create(user=self.user, year=2025, account_number="X12345678",
+                                       value=Decimal("1000.00"))
+        self.at(datetime(2026, 1, 3, 9, 0, tzinfo=ET))
+        response = self.preview()
+        row = self.row(response, "5678")
+        self.assertEqual(row["status"], capture.EARLY)
+        self.assertIsNone(row["value"])
+        self.confirm(response, record_anyway=[row["key"]])
+        self.assertEqual(self.values()[("X12345678", "")], Decimal("1000.00"))
+        self.assertEqual(self.values()[("X12345678", "GV")], Decimal("400.00"))
+
+    def test_from_january_8_eastern_close_values_are_recorded(self):
+        self.at(datetime(2026, 1, 8, 0, 30, tzinfo=ET))
+        response = self.preview()
+        self.assertEqual(self.row(response, "5678")["status"], capture.RECORD)
+        self.assertNotContains(response, 'id="capture-early"')
+
+    def test_the_command_is_unchanged_before_january_8(self):
+        with mock.patch(CAPTURE + "._today", return_value=datetime(2026, 1, 7).date()):
+            call_command("capture_year_end_values", "--username", "cap132", stdout=StringIO())
+        self.assertIn(("X12345678", ""), self.values())
+
+    def test_far_values_wait_through_january_20_eastern(self):
+        # 8 PM Eastern on Jan 20 is already Jan 21 in UTC.
+        for moment in (datetime(2026, 1, 20, 20, 0, tzinfo=ET),
+                       datetime(2026, 1, 20, 23, 59, tzinfo=ET)):
+            self.at(moment)
+            self.assertEqual(self.row(self.preview(), "4444")["status"], capture.WAITING)
+        self.at(datetime(2026, 1, 21, 0, 1, tzinfo=ET))
+        self.assertEqual(self.row(self.preview(), "4444")["status"], capture.RECORD)
+
+
+class RaceTests(CaptureFixture):
+    def test_replaying_a_confirm_after_it_succeeded_changes_nothing(self):
+        response = self.preview()
+        self.confirm(response)
+        before = self.values()
+        replay = self.confirm(response)
+        self.assertEqual(replay.status_code, 409)
+        self.assertEqual(self.values(), before)
+
+    def test_command_survives_an_entry_recorded_while_it_runs(self):
+        real = capture.plan_account
+
+        def plan_then_page_records(user, year, number, **kwargs):
+            plan = real(user, year, number, **kwargs)
+            if number == "X12345678":  # the History page records it meanwhile
+                HistoricalValue.objects.create(user=user, year=year, account_number=number,
+                                               value=Decimal("7.00"))
+            return plan
+
+        out = StringIO()
+        with mock.patch.object(capture, "plan_account", plan_then_page_records), \
+                mock.patch(CAPTURE + "._today", return_value=JAN_22.date()):
+            # X33334444 is 41 days from the year end, so the run exits non-zero.
+            with self.assertRaises(CommandError):
+                call_command("capture_year_end_values", "--username", "cap132", stdout=out)
+        text = out.getvalue()
+        self.assertIn("****5678: recorded elsewhere while this run was working on it", text)
+        self.assertIn("1 already existed", text)
+        self.assertEqual(self.values()[("X12345678", "")], Decimal("7.00"))
+        self.assertNotIn(("X12345678", "LC"), self.values())
+        self.assertIn(("X33334444", ""), self.values())  # the run went on

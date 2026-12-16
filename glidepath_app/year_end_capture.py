@@ -47,9 +47,12 @@ NO_UPLOAD = "no_upload"          # no upload in the year's window
 UNUSABLE = "unusable"            # no upload in the window has a usable total
 LEFT_OUT = "left_out"            # a newer export no longer lists the account
 WAITING = "waiting"              # best upload is more than MAX_GAP_DAYS away
+EARLY = "early"                  # History page only: would write, but it is
+                                 # before the scheduled capture's first day
 WRITES = (RECORD, TOP_UP)
-# Statuses the History page lets you record anyway (the command's --final).
-OPT_IN = (LEFT_OUT, WAITING)
+# Statuses the History page lets you record anyway (the command's --final,
+# or running before the scheduled capture starts).
+OPT_IN = (LEFT_OUT, WAITING, EARLY)
 
 
 def year_window(year: int):
@@ -81,6 +84,14 @@ def waiting_rule_applies(year: int, today: date) -> bool:
     upload: before January ``WINDOW_LAST_DAY``. An earlier year takes the
     best available, like the command's ``--year``."""
     return year == today.year - 1 and today < date(year + 1, 1, WINDOW_LAST_DAY)
+
+
+def before_capture_window(year: int, today: date) -> bool:
+    """True before January ``WINDOW_FIRST_DAY`` for last year: the scheduled
+    capture hasn't started, so an early-January upload closer to the year
+    end may still arrive. Values are never overwritten, so the History page
+    records nothing then unless you tick it."""
+    return year == today.year - 1 and today < date(year + 1, 1, WINDOW_FIRST_DAY)
 
 
 def account_numbers(user):
@@ -130,6 +141,7 @@ class AccountPlan:
     differing: int = 0                # existing holding entries that differ
     totals_differ: bool = False       # top-up refused: totals don't match
     key: str = ""                     # form key for the account (account_key)
+    held: str = ""                    # EARLY: the status a tick restores
 
     @property
     def value(self):
@@ -297,8 +309,11 @@ def _plan_top_up(user, year, account_number, recorded, candidates,
 
 
 def opt_in(plan):
-    """Record a left-out or waiting account anyway, from its best upload."""
-    if plan.status in OPT_IN:
+    """Record a left-out or waiting account anyway, from its best upload, or
+    an early one as planned."""
+    if plan.status == EARLY:
+        plan.status = plan.held
+    elif plan.status in OPT_IN:
         plan.status = RECORD
 
 
@@ -347,7 +362,7 @@ def fingerprint(user, year, take_far, plans) -> str:
          text(p.total), upload_ref(p.left_out), text(p.recorded),
          sorted((s, str(v)) for s, v in p.holdings.items()),
          sorted((s, str(v)) for s, v in p.new_holdings.items()),
-         p.differing, p.totals_differ,
+         p.differing, p.totals_differ, p.held,
          [[str(o.upload.pk), o.unparseable] for o in p.passed_over]]
         for p in plans
     ]]
@@ -357,8 +372,14 @@ def fingerprint(user, year, take_far, plans) -> str:
 def plan_user(user, year, today):
     """(plans, take_far) for the History page: every account of the user,
     sorted by account number. Left-out accounts are never taken
-    automatically; far ones wait while ``waiting_rule_applies``."""
+    automatically; far ones wait while ``waiting_rule_applies``; before
+    the scheduled capture starts (``before_capture_window``) every write
+    waits for a tick (EARLY)."""
     take_far = not waiting_rule_applies(year, today)
     plans = [plan_account(user, year, number, take_far=take_far, take_left_out=False)
              for number in sorted(account_numbers(user))]
+    if before_capture_window(year, today):
+        for plan in plans:
+            if plan.status in WRITES:
+                plan.held, plan.status = plan.status, EARLY
     return plans, take_far

@@ -27,6 +27,13 @@
             <button type="submit" class="px-3 py-1.5 bg-gray-200 text-gray-800 text-sm rounded hover:bg-gray-300">Show preview</button>
         </form>
         {% endif %}
+        {% if early %}
+        <p class="mt-3 text-sm text-amber-700" id="capture-early">
+            The scheduled capture starts January {{ window_first_day }}, so an export you upload in the
+            first week of January, closer to Dec 31, can still be used. A recorded value is never
+            replaced, so nothing is recorded now unless you tick <em>Record anyway</em> for it.
+        </p>
+        {% endif %}
         {% if not take_far %}
         <p class="mt-3 text-sm text-amber-700">
             Until January {{ window_last_day }}, an account whose closest upload is more than

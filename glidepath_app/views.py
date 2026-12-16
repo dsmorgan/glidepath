@@ -1257,6 +1257,7 @@ _CAPTURE_LABELS = {
     'unusable': 'Skipped: no usable value',
     'left_out': 'Skipped: not in the newest export',
     'waiting': 'Waiting for a closer upload',
+    'early': 'Waiting for the scheduled capture',
 }
 
 
@@ -1285,6 +1286,10 @@ def _capture_row(plan, year, names):
         reason = (f"The closest upload is {plan.gap:.1f} days from Dec 31. The "
                   f"scheduled capture waits for a closer one until January "
                   f"{capture.WINDOW_LAST_DAY}.")
+    elif status == capture.EARLY:
+        reason = (f"The scheduled capture starts January {capture.WINDOW_FIRST_DAY}: an "
+                  f"early-January upload closer to Dec 31 may still arrive, and a "
+                  f"recorded value is never replaced. Tick to record this one now.")
     elif status == capture.EXISTING and plan.totals_differ:
         reason = (f"The upload of {local_day(plan.upload):%b} {local_day(plan.upload).day} "
                   f"totals differently from the recorded value, so its holdings aren't added.")
@@ -1307,7 +1312,8 @@ def _capture_row(plan, year, names):
         'upload_day': local_day(plan.upload) if plan.upload else None,
         'gap': plan.gap,
         'far': plan.far,
-        'value': plan.value if status not in (capture.EXISTING, capture.TOP_UP) else None,
+        'value': (plan.value if status not in (capture.EXISTING, capture.TOP_UP)
+                  and plan.held != capture.TOP_UP else None),
         'recorded': plan.recorded,
         'holdings': sorted(plan.new_holdings.items()),
         'differing': plan.differing,
@@ -1331,6 +1337,8 @@ def _capture_preview(request, current_user, year, today, error=None, status=200)
         'years': capture.capture_years(current_user, today),
         'rows': rows,
         'take_far': take_far,
+        'early': capture.before_capture_window(year, today),
+        'window_first_day': capture.WINDOW_FIRST_DAY,
         'max_gap_days': capture.MAX_GAP_DAYS,
         'window_last_day': capture.WINDOW_LAST_DAY,
         'writes': sum(1 for r in rows if r['writes']),
@@ -1361,7 +1369,8 @@ def history_capture(request):
 
 
 class _CaptureChanged(Exception):
-    """Something the preview would record appeared before the confirm wrote it."""
+    """The plan no longer matches the preview; the argument is a fixed reason
+    for the log."""
 
 
 @require_POST
@@ -1383,26 +1392,28 @@ def history_capture_confirm(request):
     changed = ("The data changed since you opened the preview (for example, a new "
                "upload or another capture), so nothing was recorded. Review the "
                "updated preview and confirm again.")
-    plans, take_far = capture.plan_user(current_user, year, today)
     chosen = set(request.POST.getlist('record_anyway'))
-    opt_in_keys = {p.key for p in plans if p.status in capture.OPT_IN}
-    if (request.POST.get('fingerprint') != capture.fingerprint(current_user, year, take_far, plans)
-            or not chosen <= opt_in_keys):
-        logger.info('Year-end capture refused: user %s, year %s: preview out of date',
-                    current_user.pk, year)
-        return _capture_preview(request, current_user, year, today, error=changed, status=409)
-    for plan in plans:
-        if plan.key in chosen:
-            capture.opt_in(plan)
-    to_write = [p for p in plans if p.status in capture.WRITES]
+    # Plan, compare and write in one transaction (IMMEDIATE on SQLite), so
+    # nothing can change between the check and the write.
     try:
         with transaction.atomic():
+            plans, take_far = capture.plan_user(current_user, year, today)
+            opt_in_keys = {p.key for p in plans if p.status in capture.OPT_IN}
+            if (request.POST.get('fingerprint')
+                    != capture.fingerprint(current_user, year, take_far, plans)
+                    or not chosen <= opt_in_keys):
+                raise _CaptureChanged('preview out of date')
+            for plan in plans:
+                if plan.key in chosen:
+                    capture.opt_in(plan)
+            to_write = [p for p in plans if p.status in capture.WRITES]
             if not all(capture.still_unwritten(current_user, year, p) for p in to_write):
-                raise _CaptureChanged
+                raise _CaptureChanged('entries appeared')
             holdings = sum(capture.write(current_user, year, p) for p in to_write)
-    except (_CaptureChanged, IntegrityError):
-        logger.info('Year-end capture refused: user %s, year %s: entries appeared',
-                    current_user.pk, year)
+    except (_CaptureChanged, IntegrityError) as exc:
+        reason = exc.args[0] if isinstance(exc, _CaptureChanged) else 'entries appeared'
+        logger.info('Year-end capture refused: user %s, year %s: %s',
+                    current_user.pk, year, reason)
         return _capture_preview(request, current_user, year, today, error=changed, status=409)
     accounts = sum(1 for p in to_write if p.status == capture.RECORD)
     far = sum(1 for p in to_write if p.status == capture.RECORD and p.far)
