@@ -12,7 +12,7 @@
     <div class="p-4 bg-amber-50 border border-amber-300 rounded-lg text-amber-900" id="year-end-prompt">
         <span aria-hidden="true">&#9888;</span>
         <strong>Year-end values for {{ year_end_year }} are missing.</strong>
-        Upload an export dated near Dec 31 (captured automatically Jan 8&ndash;21), or enter the values on the <a href="{% url 'history' %}" class="underline font-medium">History</a> page.
+        Upload an export dated near Dec 31 (captured automatically Jan 8&ndash;21), <a href="{% url 'history_capture' %}?year={{ year_end_year }}" class="underline font-medium">capture them now</a>, or enter the values on the <a href="{% url 'history' %}" class="underline font-medium">History</a> page.
     </div>
     {% endif %}
 

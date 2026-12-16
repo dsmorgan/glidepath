@@ -1176,6 +1176,8 @@ def history_view(request):
     # accounts with no value (history_service.household_year_end_totals);
     # holding entries are listed apart from the account and fund rows.
     from .history_service import household_year_end_totals
+    from .sync_board import year_end_prompt
+    from .year_end_capture import capture_years
     values = HistoricalValue.objects.filter(user=current_user)
     flows = HistoricalCashFlow.objects.filter(user=current_user)
     years = {}
@@ -1229,8 +1231,204 @@ def history_view(request):
         'benchmarks': Benchmark.objects.prefetch_related('values').all(),
         'history_user': current_user,
         'current_year': current_calendar_year(),
+        # Year-end capture (#132): the years it offers, and last year while
+        # an account still lacks its value in January.
+        'capture_years': capture_years(current_user, timezone.localdate()),
+        'year_end_year': year_end_prompt(current_user),
     }
     return render(request, 'glidepath_app/history.html', context)
+
+
+def _capture_year(raw, user, today):
+    """The year to capture if it is one ``capture_years`` offers, else None."""
+    from .year_end_capture import capture_years
+    try:
+        year = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return year if year in capture_years(user, today) else None
+
+
+_CAPTURE_LABELS = {
+    'record': 'Will be recorded',
+    'top_up': 'Adds holding values',
+    'existing': 'Already recorded',
+    'no_upload': 'Skipped: no upload in the window',
+    'unusable': 'Skipped: no usable value',
+    'left_out': 'Skipped: not in the newest export',
+    'waiting': 'Waiting for a closer upload',
+    'early': 'Waiting for the scheduled capture',
+}
+
+
+def _capture_row(plan, year, names):
+    """One preview row: what capture would do for the account. Shows the
+    masked number only (last 4)."""
+    from .account_services import missing_note
+    from .sync_board import mask_account_number
+    from . import year_end_capture as capture
+
+    def local_day(upload):
+        return timezone.localtime(upload.as_of).date()
+
+    status = plan.status
+    if status == capture.NO_UPLOAD:
+        reason = (f"No upload dated in {year} or January {year + 1}. If the account "
+                  f"was open on Dec 31, enter its value by hand.")
+    elif status == capture.UNUSABLE:
+        reason = (f"None of its {plan.candidates} upload(s) in the window has a usable "
+                  f"total. Enter the value by hand.")
+    elif status == capture.LEFT_OUT:
+        note = missing_note(plan.left_out)
+        reason = (f"{note[:1].upper()}{note[1:]}: closed or rolled over? "
+                  f"Its value may also be counted in another account.")
+    elif status == capture.WAITING:
+        reason = (f"The closest upload is {plan.gap:.1f} days from Dec 31. The "
+                  f"scheduled capture waits for a closer one until January "
+                  f"{capture.WINDOW_LAST_DAY}.")
+    elif status == capture.EARLY:
+        reason = (f"The scheduled capture starts January {capture.WINDOW_FIRST_DAY}: an "
+                  f"early-January upload closer to Dec 31 may still arrive, and a "
+                  f"recorded value is never replaced. Tick to record this one now.")
+    elif status == capture.EXISTING and plan.totals_differ:
+        reason = (f"The upload of {local_day(plan.upload):%b} {local_day(plan.upload).day} "
+                  f"totals differently from the recorded value, so its holdings aren't added.")
+    elif status in (capture.EXISTING, capture.TOP_UP):
+        reason = "Never overwritten."
+    elif plan.far:
+        reason = (f"{plan.gap:.1f} days from Dec 31: the value may differ from the "
+                  f"real year-end value. Correct it below if needed.")
+    else:
+        reason = ''
+    return {
+        'key': plan.key,
+        'masked': mask_account_number(plan.account_number),
+        'name': names.get(plan.account_number, ''),
+        'status': status,
+        'label': _CAPTURE_LABELS[status],
+        'reason': reason,
+        'writes': status in capture.WRITES,
+        'opt_in': status in capture.OPT_IN,
+        'upload_day': local_day(plan.upload) if plan.upload else None,
+        'gap': plan.gap,
+        'far': plan.far,
+        'value': (plan.value if status not in (capture.EXISTING, capture.TOP_UP)
+                  and plan.held != capture.TOP_UP else None),
+        'recorded': plan.recorded,
+        'holdings': sorted(plan.new_holdings.items()),
+        'differing': plan.differing,
+        'difference': plan.difference if plan.total is not None and plan.new_holdings else None,
+        'passed_over': [{'day': local_day(o.upload), 'unparseable': o.unparseable}
+                        for o in plan.passed_over],
+    }
+
+
+def _capture_preview(request, current_user, year, today, error=None, status=200):
+    """Render the capture preview for ``year``: every account's plan and the
+    fingerprint the confirm checks."""
+    from . import year_end_capture as capture
+    plans, take_far = capture.plan_user(current_user, year, today)
+    names = dict(Account.objects.filter(user=current_user)
+                 .values_list('account_number', 'name'))
+    rows = [_capture_row(p, year, names) for p in plans]
+    context = {
+        'error': error,
+        'year': year,
+        'years': capture.capture_years(current_user, today),
+        'rows': rows,
+        'take_far': take_far,
+        'early': capture.before_capture_window(year, today),
+        'window_first_day': capture.WINDOW_FIRST_DAY,
+        'max_gap_days': capture.MAX_GAP_DAYS,
+        'window_last_day': capture.WINDOW_LAST_DAY,
+        'writes': sum(1 for r in rows if r['writes']),
+        'opt_ins': sum(1 for r in rows if r['opt_in']),
+        'fingerprint': capture.fingerprint(current_user, year, take_far, plans),
+        'history_user': current_user,
+    }
+    return render(request, 'glidepath_app/history_capture.html', context, status=status)
+
+
+def history_capture(request):
+    """Preview of the year-end capture for the acting user (#132): what
+    ``capture_year_end_values`` would record per account and why it would
+    skip the rest. Writes nothing; ``history_capture_confirm`` records."""
+    current_user, _is_admin = _acting_user(request)
+    if current_user is None:
+        return redirect('login')
+    today = timezone.localdate()
+    error = None
+    year = today.year - 1
+    if request.GET.get('year'):
+        chosen = _capture_year(request.GET.get('year'), current_user, today)
+        if chosen is None:
+            error = "Pick one of the years listed."
+        else:
+            year = chosen
+    return _capture_preview(request, current_user, year, today, error=error)
+
+
+class _CaptureChanged(Exception):
+    """The plan no longer matches the preview; the argument is a fixed reason
+    for the log."""
+
+
+@require_POST
+def history_capture_confirm(request):
+    """Record the previewed year-end values for the acting user, plus the
+    left-out or waiting accounts ticked to record anyway. Plans again and
+    refuses (409, with a fresh preview) when anything differs from the
+    preview the form came from. Never overwrites an entry."""
+    from django.db import IntegrityError
+    from . import year_end_capture as capture
+
+    current_user, _is_admin = _acting_user(request)
+    if current_user is None:
+        return redirect('login')
+    today = timezone.localdate()
+    year = _capture_year(request.POST.get('year'), current_user, today)
+    if year is None:
+        return HttpResponse("Unknown year.", status=400, content_type='text/plain')
+    changed = ("The data changed since you opened the preview (for example, a new "
+               "upload or another capture), so nothing was recorded. Review the "
+               "updated preview and confirm again.")
+    chosen = set(request.POST.getlist('record_anyway'))
+    # Plan, compare and write in one transaction (IMMEDIATE on SQLite), so
+    # nothing can change between the check and the write.
+    try:
+        with transaction.atomic():
+            plans, take_far = capture.plan_user(current_user, year, today)
+            opt_in_keys = {p.key for p in plans if p.status in capture.OPT_IN}
+            if (request.POST.get('fingerprint')
+                    != capture.fingerprint(current_user, year, take_far, plans)
+                    or not chosen <= opt_in_keys):
+                raise _CaptureChanged('preview out of date')
+            for plan in plans:
+                if plan.key in chosen:
+                    capture.opt_in(plan)
+            to_write = [p for p in plans if p.status in capture.WRITES]
+            if not all(capture.still_unwritten(current_user, year, p) for p in to_write):
+                raise _CaptureChanged('entries appeared')
+            holdings = sum(capture.write(current_user, year, p) for p in to_write)
+    except (_CaptureChanged, IntegrityError) as exc:
+        reason = exc.args[0] if isinstance(exc, _CaptureChanged) else 'entries appeared'
+        logger.info('Year-end capture refused: user %s, year %s: %s',
+                    current_user.pk, year, reason)
+        return _capture_preview(request, current_user, year, today, error=changed, status=409)
+    accounts = sum(1 for p in to_write if p.status == capture.RECORD)
+    far = sum(1 for p in to_write if p.status == capture.RECORD and p.far)
+    logger.info('Year-end capture: user %s by user %s, year %s: %s account value(s), '
+                '%s holding value(s), %s more than %s days from the year end',
+                current_user.pk, request.user.pk, year, accounts, holdings, far,
+                capture.MAX_GAP_DAYS)
+    message = (f"Recorded {accounts} account value(s) for {year} with {holdings} "
+               f"holding value(s).")
+    if far:
+        message += (f" {far} of them came from an upload more than "
+                    f"{capture.MAX_GAP_DAYS} days from Dec 31; check them below.")
+    request.session['history_upload_level'] = 'success'
+    request.session['history_upload_message'] = message
+    return redirect('history')
 
 
 def history_csv_template(request):
