@@ -400,16 +400,21 @@ class User(AbstractBaseUser):
 
 
 class ImportToken(models.Model):
-    """A bearer token for the bookmarklet holdings import (#104).
+    """A bearer token for a bookmarklet holdings import (#104, #128).
 
     Only a SHA-256 of the token is stored, so a copy of the database yields
     no usable token; the plaintext is shown once, when it is created. A token
-    works only for its scope (the NYSaves import endpoint), until it expires
-    or is revoked, and only while its user is active. Each user has at most
-    one; issuing a new one deletes the old. See import_tokens.py.
+    works only for its scope, one import source's endpoint (ADR-0016), until
+    it expires or is revoked, and only while its user is active. Each user
+    has at most one per scope; issuing a new one deletes the old. See
+    import_tokens.py.
     """
     SCOPE_NYSAVES_IMPORT = 'nysaves_import'
-    SCOPE_CHOICES = [(SCOPE_NYSAVES_IMPORT, 'NYSaves holdings import')]
+    SCOPE_FIDELITY_IMPORT = 'fidelity_import'
+    SCOPE_CHOICES = [
+        (SCOPE_NYSAVES_IMPORT, 'NYSaves holdings import'),
+        (SCOPE_FIDELITY_IMPORT, 'Fidelity holdings import'),
+    ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE,
@@ -428,6 +433,9 @@ class ImportToken(models.Model):
 
     class Meta:
         ordering = ['-created_at']
+        constraints = [
+            models.UniqueConstraint(fields=['user', 'scope'], name='one_import_token_per_scope'),
+        ]
 
     def __str__(self) -> str:
         return f'import token {self.pk}'
@@ -839,12 +847,15 @@ class PortfolioAccount(models.Model):
 
 
 class HistoricalValue(models.Model):
-    """A year-end (Dec 31) value for an account OR an individual fund/symbol.
+    """A year-end (Dec 31) value: an account entry (account_number only), a
+    holding entry (account_number and symbol: one holding in one account), or
+    a fund entry (symbol only: a user-wide total, kept for backfills).
 
-    Exactly one of account_number/symbol is set. Backfills history from before
-    the app tracked uploads; one value per (user, year, account-or-symbol).
-    When a portfolio-year is summed, an account-level entry wins over
-    symbol-level entries for holdings in that account.
+    At least one of account_number/symbol is set; one value per (user, year,
+    account_number, symbol). capture_year_end_values records an account entry
+    and one holding entry per holding. history_service sums a portfolio-year
+    by its members (ADR-0015): an account entry for an account held whole,
+    holding entries for one held in part.
     """
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -860,11 +871,8 @@ class HistoricalValue(models.Model):
         ordering = ["-year", "account_number", "symbol"]
         constraints = [
             models.CheckConstraint(
-                name="historicalvalue_account_xor_symbol",
-                condition=(
-                    (models.Q(account_number="") & ~models.Q(symbol=""))
-                    | (~models.Q(account_number="") & models.Q(symbol=""))
-                ),
+                name="historicalvalue_account_or_symbol",
+                condition=~models.Q(account_number="") | ~models.Q(symbol=""),
             ),
             models.UniqueConstraint(
                 fields=["user", "year", "account_number", "symbol"],

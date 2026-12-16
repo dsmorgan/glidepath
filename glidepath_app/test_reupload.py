@@ -22,7 +22,7 @@ from .account_services import (
 )
 from . import import_tokens
 from .file_dates import as_of_for_storage
-from .models import AccountPosition, AccountUpload, HistoricalValue, User
+from .models import AccountPosition, AccountUpload, HistoricalValue, ImportToken, User
 
 NYSAVES_FUND = "Growth Stock Index Portfolio"
 NYSAVES_FUND_2 = "Bond Market Index Portfolio"
@@ -277,7 +277,7 @@ class ReuploadTests(TestCase):
         with mock.patch(CAPTURE + "._today", return_value=datetime(2026, 1, 10).date()):
             call_command("capture_year_end_values", stdout=StringIO())
         value = HistoricalValue.objects.get(user=self.user, year=2025,
-                                            account_number="N-1")
+                                            account_number="N-1", symbol="")
         self.assertEqual(str(value.value), "10.00")
 
     def test_nysaves_two_sends_the_same_day_replace(self):
@@ -347,7 +347,7 @@ class ReplacedCountShownTests(TestCase):
 
     def test_bookmarklet_reports_replacement(self):
         with at(2025, 12, 30, 8, 0):
-            _row, token = import_tokens.issue(self.user, created_by=self.user)
+            _row, token = import_tokens.issue(self.user, created_by=self.user, scope=ImportToken.SCOPE_NYSAVES_IMPORT)
 
         def post():
             return self.client.post(

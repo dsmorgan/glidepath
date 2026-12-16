@@ -52,14 +52,16 @@ the history doesn't record why an option was rejected, the ADR says so.
 | [0001](0001-django-monolith-htmx-sqlite.md) | Django monolith with server-rendered templates, HTMX, and SQLite | Accepted (backfilled 2026-12-09) |
 | [0002](0002-shared-rule-engine-milestone-axis.md) | One rule engine for retirement and education on a "years from milestone" axis | Accepted (backfilled 2026-12-09) |
 | [0003](0003-virtual-funds-look-through.md) | Virtual funds and look-through composition for non-public 529 portfolios | Accepted (backfilled 2026-12-09) |
-| [0004](0004-holdings-as-full-snapshots.md) | Holdings arrive as full snapshots; the latest upload wins | Accepted (backfilled 2026-12-09) |
-| [0005](0005-yearly-history-flow-adjusted-benchmark.md) | Yearly history with a flow-adjusted benchmark | Accepted (backfilled 2026-12-09) |
+| [0004](0004-holdings-as-full-snapshots.md) | Holdings arrive as full snapshots; the latest upload wins | Accepted (backfilled 2026-12-09); partly superseded by 0012 |
+| [0005](0005-yearly-history-flow-adjusted-benchmark.md) | Yearly history with a flow-adjusted benchmark | Accepted (backfilled 2026-12-09); amended by 0015 |
 | [0006](0006-custom-user-session-auth-oidc.md) | Custom User model and hand-rolled session auth with optional OIDC | Superseded by ADR-0008 |
 | [0007](0007-admin-act-as-and-view-not-edit.md) | Admin "act as user" and view-but-not-edit access | Accepted (backfilled 2026-12-09) |
 | [0008](0008-django-auth-authlib-oidc.md) | Django's auth framework, with Authlib for OIDC | Accepted (2026-12-15) |
 | [0009](0009-encrypt-stored-secrets.md) | Encrypt stored secrets with an environment key | Accepted (2026-12-15) |
 | [0010](0010-bookmarklets-over-aggregators-and-extensions.md) | Bookmarklets stay the holdings source; aggregators and an extension wait | Accepted (2026-12-15) |
 | [0011](0011-eastern-time-zone-aware-datetimes.md) | Eastern time zone, with aware datetimes stored in UTC | Accepted (2026-12-15) |
-| [0012](0012-current-holdings-by-file-date.md) | Current holdings come from the latest file date, not the latest upload | Proposed (2026-12-15) |
+| [0012](0012-current-holdings-by-file-date.md) | Current holdings come from the latest file date, not the latest upload | Accepted (2026-12-15); partly superseded by 0013 |
 | [0013](0013-whole-account-portfolio-membership.md) | Portfolios include whole accounts or single holdings | Accepted (2026-12-15) |
 | [0014](0014-current-value-from-newest-price.md) | Current value uses the newest unit price on file | Accepted (2026-12-15) |
+| [0015](0015-history-follows-portfolio-members.md) | Year-end history follows each portfolio's members | Accepted (2026-12-15) |
+| [0016](0016-bookmarklet-endpoint-token-per-source.md) | One bookmarklet import endpoint, with a token per source | Accepted (2026-12-15) |

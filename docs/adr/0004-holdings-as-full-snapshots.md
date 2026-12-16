@@ -4,6 +4,9 @@
 
 Accepted (backfilled 2026-12-09)
 
+Partly superseded by [ADR-0012](0012-current-holdings-by-file-date.md):
+the latest file date wins, not the latest upload.
+
 ## Context
 
 Glidepath needs your current holdings per account. The sources it can read

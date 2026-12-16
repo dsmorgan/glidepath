@@ -4,6 +4,7 @@ import csv
 import logging
 from datetime import date
 import re
+import unicodedata
 from io import StringIO
 from decimal import Decimal, ROUND_HALF_UP, ROUND_FLOOR
 from django.db import transaction
@@ -85,7 +86,7 @@ def is_valid_position_row(row: dict) -> bool:
         return False
 
     # Must have account number
-    if not (row.get('Account Number') or '').strip():
+    if not clean_account_number(row.get('Account Number')):
         return False
 
     return True
@@ -199,11 +200,32 @@ def import_fidelity_csv(file_obj, user: User, filename: str) -> AccountUpload:
         raise ValueError("No valid position data found in CSV file")
 
     as_of, as_of_source = file_dates.file_as_of(file_datetime)
+    return _store_fidelity_rows(valid_rows, user, filename, file_datetime, as_of, as_of_source)
+
+
+@transaction.atomic
+def ingest_fidelity_rows(rows, user: User, filename: str) -> AccountUpload:
+    """Store Fidelity positions sent by the bookmarklet (#128).
+
+    ``rows`` are mappings with the positions CSV's column names, so they go
+    through the same filter and storage as ``import_fidelity_csv``. The page
+    has no export date, so the holdings are as of the import (``upload``), and
+    a new import replaces an earlier same-day one of the same accounts.
+    """
+    valid_rows = [row for row in rows if is_valid_position_row(row)]
+    if not valid_rows:
+        raise ValueError("No valid position data found")
+    return _store_fidelity_rows(valid_rows, user, filename, 'Bookmarklet import',
+                                timezone.now(), 'upload')
+
+
+def _store_fidelity_rows(valid_rows, user, filename, file_datetime, as_of, as_of_source):
+    """Create the upload and positions; call inside the importer's transaction."""
     # A file can hold several accounts; an identical re-export replaces the
     # earlier upload, other accounts' uploads stay.
     replaced = replace_superseded_uploads(
         user, 'fidelity',
-        {(row.get('Account Number') or '').strip() for row in valid_rows},
+        {clean_account_number(row.get('Account Number')) for row in valid_rows},
         as_of, as_of_source, file_datetime)
     # Create AccountUpload record
     upload = AccountUpload.objects.create(
@@ -220,7 +242,7 @@ def import_fidelity_csv(file_obj, user: User, filename: str) -> AccountUpload:
     for row in valid_rows:
         AccountPosition.objects.create(
             upload=upload,
-            account_number=(row.get('Account Number') or '').strip(),
+            account_number=clean_account_number(row.get('Account Number')),
             account_name=(row.get('Account Name') or '').strip(),
             symbol=normalize_symbol(row.get('Symbol') or ''),
             description=(row.get('Description') or '').strip(),
@@ -259,7 +281,7 @@ def extract_account_info_etrade(lines: list) -> tuple:
     account_line = lines[2].strip()
 
     # Remove quotes and extract the account info
-    account_info = account_line.split(',')[0].strip().strip('"')
+    account_info = clean_account_number(account_line.split(',')[0].strip().strip('"'))
 
     # Full string is both account_number and account_name
     return (account_info, account_info)
@@ -451,6 +473,20 @@ def import_etrade_csv(file_obj, user: User, filename: str) -> AccountUpload:
     return upload
 
 
+def clean_account_number(value) -> str:
+    """An account number with format and control characters removed, then stripped (#188).
+
+    Drops every Unicode format character (category Cf: zero-width space,
+    joiners, bidi overrides such as U+202E, BOM), which ``str.strip()``
+    keeps, and every control character (Cc), so a number made only of them
+    counts as blank and none is stored or shown. Every importer uses it.
+    Returns '' for anything but a string.
+    """
+    if not isinstance(value, str):
+        return ''
+    return ''.join(c for c in value if unicodedata.category(c) not in ('Cf', 'Cc')).strip()
+
+
 def _parse_money(value: str):
     """Parse a money/number string into a Decimal, or None (see money.parse_amount)."""
     return parse_amount(value)
@@ -500,6 +536,8 @@ def parse_nysaves_csv(file_obj, user: User, filename: str) -> dict:
     reader = csv.DictReader(StringIO(content))
     if not reader.fieldnames:
         raise ValueError("CSV file is empty")
+    # "Account Number " in the header must still name the column.
+    reader.fieldnames = [(h or '').strip() for h in reader.fieldnames]
 
     headers = {(h or '').strip() for h in reader.fieldnames}
     missing = [c for c in ("Account Number", "Portfolio Name", "Units") if c not in headers]
@@ -518,7 +556,8 @@ def ingest_nysaves_rows(rows, user: User, filename: str,
     Account Name, Portfolio Name, Units required; Unit Price, Current Value
     optional). Shared by the CSV importer (parse_nysaves_csv) and the bookmarklet
     import endpoint. Returns {upload, matched, unmatched, errors, total_rows};
-    raises ValueError if the catalog is missing or nothing could be imported.
+    raises ValueError if the catalog is missing, a row has a blank Account
+    Number, or nothing could be imported.
     """
     provider = FundProvider.objects.filter(slug='nysaves').first()
     if provider is None:
@@ -541,10 +580,19 @@ def ingest_nysaves_rows(rows, user: User, filename: str,
 
     for row in rows:
         portfolio_name = (row.get('Portfolio Name') or '').strip()
-        account_number = (row.get('Account Number') or '').strip()
+        account_number = clean_account_number(row.get('Account Number'))
         if not portfolio_name and not account_number:
             continue  # skip blank/footer rows
         total_rows += 1
+
+        # Positions with no account number can't be told apart from another
+        # blank-number import or put in a portfolio by account (#188), so the
+        # whole import is refused rather than the row skipped.
+        if not account_number:
+            raise ValueError(
+                f"No positions were imported: the {portfolio_name} row has no Account "
+                "Number. Fill in the Account Number on every row and upload again."
+            )
 
         fund = fund_by_name.get(portfolio_name.lower())
         if fund is None:

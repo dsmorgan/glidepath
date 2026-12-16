@@ -239,8 +239,9 @@ class MembershipAnalysisTests(TestCase):
                                           flow_type="contribution", amount=Decimal("50"))
         HistoricalCashFlow.objects.create(user=self.user, year=2024, account_number="A2",
                                           flow_type="contribution", amount=Decimal("7"))
-        self.assertEqual(portfolio_year_end_values(pf),
-                         {2024: Decimal("900"), 2023: Decimal("100")})
+        # The LC fund entry names no account, so it never stands in for a
+        # whole-account member (#114: it could be another account's LC).
+        self.assertEqual(portfolio_year_end_values(pf), {2024: Decimal("900")})
         self.assertEqual(portfolio_cash_flows(pf)[2024]["contributions"], Decimal("50"))
 
     def test_history_for_symbol_level_portfolio_is_unchanged(self):

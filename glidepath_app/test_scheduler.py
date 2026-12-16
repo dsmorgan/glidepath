@@ -321,7 +321,7 @@ class CaptureYearEndPickTests(TestCase):
             except CommandError as exc:
                 error = str(exc)
         entry = HistoricalValue.objects.filter(user=self.user, year=2025,
-                                               account_number="A1").first()
+                                               account_number="A1", symbol="").first()
         return (entry.value if entry else None), out.getvalue(), error
 
     def test_december_only(self):
@@ -424,5 +424,12 @@ class CaptureYearEndPickTests(TestCase):
         HistoricalValue.objects.create(user=self.user, year=2025, account_number="A1",
                                        value=Decimal("1"))
         _, out, error = self.capture()
-        self.assertIn("Captured 1 account value(s) for 2025; 1 already existed;", out)
+        # A1's manual value stays; it only gains holding values (#114).
+        self.assertIn("Captured 1 account value(s) for 2025, with 5 holding value(s); "
+                      "1 account(s) already had a value and got holding values only; "
+                      "0 already existed;", out)
         self.assertIsNone(error)
+        _, out, error = self.capture()
+        self.assertIn("Captured 0 account value(s) for 2025, with 0 holding value(s); "
+                      "0 account(s) already had a value and got holding values only; "
+                      "2 already existed;", out)

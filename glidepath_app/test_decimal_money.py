@@ -18,7 +18,7 @@ from .account_services import (
     analyze_portfolio, calculate_rebalance_recommendations, get_portfolio_analysis,
     import_etrade_csv, import_fidelity_csv, parse_nysaves_csv,
 )
-from .models import AccountPosition, AccountUpload, Portfolio, PortfolioItem, User
+from .models import AccountPosition, AccountUpload, ImportToken, Portfolio, PortfolioItem, User
 from . import import_tokens
 from .money import parse_amount
 from .test_rebalance import _login, build_portfolio
@@ -197,7 +197,7 @@ class ImportTests(TestCase):
         self.assertEqual(pos.current_value_decimal, Decimal("250"))
 
     def test_bookmarklet_rejects_overflowing_units_without_a_500(self):
-        _row, token = import_tokens.issue(self.user, created_by=self.user)
+        _row, token = import_tokens.issue(self.user, created_by=self.user, scope=ImportToken.SCOPE_NYSAVES_IMPORT)
         resp = self.client.post(reverse("nysaves_import_submit"), content_type="text/plain",
                                 data=json.dumps({
                                     "token": token, "account_number": "NYS-8",
@@ -210,7 +210,7 @@ class ImportTests(TestCase):
         self.assertFalse(AccountUpload.objects.filter(user=self.user).exists())
 
     def test_bookmarklet_overflowing_value_falls_back_to_units_times_price(self):
-        _row, token = import_tokens.issue(self.user, created_by=self.user)
+        _row, token = import_tokens.issue(self.user, created_by=self.user, scope=ImportToken.SCOPE_NYSAVES_IMPORT)
         resp = self.client.post(reverse("nysaves_import_submit"), content_type="text/plain",
                                 data=json.dumps({
                                     "token": token, "account_number": "NYS-8",

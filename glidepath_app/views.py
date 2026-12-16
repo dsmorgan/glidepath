@@ -11,7 +11,7 @@ import requests
 
 from django.conf import settings
 from django.db import transaction
-from django.http import HttpResponse, JsonResponse, HttpResponseForbidden
+from django.http import Http404, HttpResponse, JsonResponse, HttpResponseForbidden
 from django.shortcuts import render, redirect
 from django.urls import reverse
 from django.utils import timezone
@@ -38,7 +38,7 @@ from .upload_batch import (
 from .account_services import import_fidelity_csv, NYSAVES_UNSTORABLE_SUFFIX, import_etrade_csv, parse_nysaves_csv, ingest_nysaves_rows, replaced_note, get_portfolio_analysis, analyze_portfolio, float_payload, calculate_rebalance_recommendations, describe_unvalued, unvalued_warning, current_uploads, missing_from_newer_exports, sync_accounts, member_holdings, portfolio_membership, excluded_warning, Membership, PRICE_CHANGE_LIMIT, pending_price_changes, accept_fund_price
 from .scraper_service import refresh_virtual_fund_prices
 from .decorators import admin_required
-from . import import_tokens, oidc
+from . import bookmarklets, import_sources, import_tokens, oidc
 from .auth import (
     LOGIN_FAILED_MESSAGE, OIDC_FAILED_MESSAGE, login_page, mark_signed_in, set_device_cookie,
     site_url, step_up_ok,
@@ -1051,11 +1051,13 @@ def history_view(request):
             raise ValueError("Year must be between 1900 and 2100.")
         return year
 
-    def _amount(field):
+    def _amount(field, allow_zero=False):
         amount = _parse_money(request.POST.get(field))
         if amount is None:
             raise ValueError("Enter a valid dollar amount (e.g. 12345.67).")
-        if amount <= 0:
+        if allow_zero and amount < 0:
+            raise ValueError("Amount can't be negative (enter 0 for an emptied account).")
+        if not allow_zero and amount <= 0:
             raise ValueError("Amount must be greater than zero.")
         return amount
 
@@ -1065,12 +1067,13 @@ def history_view(request):
             if action == 'add_value':
                 account = (request.POST.get('account_number') or '').strip()
                 symbol = (request.POST.get('symbol') or '').strip()
-                if bool(account) == bool(symbol):
-                    raise ValueError("Enter an account number OR a fund/symbol (exactly one).")
+                if not account and not symbol:
+                    raise ValueError("Enter an account number, a fund/symbol, or both "
+                                     "(both: one holding in that account).")
                 HistoricalValue.objects.update_or_create(
                     user=current_user, year=_year(),
                     account_number=account, symbol=symbol,
-                    defaults={'value': _amount('value')},
+                    defaults={'value': _amount('value', allow_zero=True)},
                 )
             elif action == 'delete_value':
                 HistoricalValue.objects.filter(
@@ -1165,22 +1168,33 @@ def history_view(request):
         except (ValueError, InvalidOperation) as exc:
             error = str(exc) or "Invalid input."
 
-    # Group entries per year for display; totals accumulate in the same pass
-    # so the headers always agree with the rows beneath them.
+    # Group entries per year for display. The year-end total counts each
+    # account once (account entry, else its holding entries) and flags
+    # accounts with no value (history_service.household_year_end_totals);
+    # holding entries are listed apart from the account and fund rows.
+    from .history_service import household_year_end_totals
     values = HistoricalValue.objects.filter(user=current_user)
     flows = HistoricalCashFlow.objects.filter(user=current_user)
     years = {}
 
     def _bucket(year):
         return years.setdefault(year, {
-            'year': year, 'values': [], 'value_total': Decimal('0'), 'flows': [],
+            'year': year, 'values': [], 'holdings': [], 'value_total': None,
+            'missing': [], 'fund_overlaps': [], 'flows': [],
             'contributions': Decimal('0'), 'withdrawals': Decimal('0'),
         })
 
+    for year, household in household_year_end_totals(current_user).items():
+        bucket = _bucket(year)
+        bucket['value_total'] = household['total']
+        bucket['missing'] = household['missing']
+        bucket['fund_overlaps'] = household['fund_overlaps']
     for entry in values:
         bucket = _bucket(entry.year)
-        bucket['values'].append(entry)
-        bucket['value_total'] += entry.value
+        if entry.account_number and entry.symbol:
+            bucket['holdings'].append(entry)
+        else:
+            bucket['values'].append(entry)
     for flow in flows:
         bucket = _bucket(flow.year)
         bucket['flows'].append(flow)
@@ -1220,9 +1234,10 @@ def history_csv_template(request):
     """Serve a downloadable starter CSV for history batch uploads."""
     content = (
         "Year,Type,Account Number,Symbol,Label,Amount\n"
-        "2023,value,224191631,,,150000.00\n"
+        "2023,value,X12345678,,,150000.00\n"
         "2023,value,,VTI,,25000.00\n"
-        "2023,contribution,224191631,,Annual contribution,6500\n"
+        "2023,value,X12345678,VXUS,,8000.00\n"
+        "2023,contribution,X12345678,,Annual contribution,6500\n"
         "2024,withdrawal,NYS-001,,Fall 2024 semester,15000\n"
     )
     response = HttpResponse(content, content_type="text/csv")
@@ -2687,30 +2702,34 @@ def refresh_education_prices(request, portfolio_id):
 
 
 @sensitive_post_parameters('current_password')
-def nysaves_import(request):
-    """Page for the bookmarklet import token and the bookmarklets (#104).
+def bookmarklet_import(request, source):
+    """Page for one source's import token and bookmarklets (#104, #128).
 
     The token belongs to the *acting* account (the user an admin has switched
     to, else the signed-in user), so imports land where a CSV upload would.
-    It authenticates the cross-origin POST from the bookmarklet (the NYSaves
-    page can't send a session cookie).
+    It authenticates the cross-origin POST from the bookmarklet (the
+    institution's page can't send a session cookie), for this source only.
 
     POST ``create`` (needs step-up by the signed-in user) issues a token,
-    replacing any old one, and renders the page with the plaintext and the
-    Send bookmarklet. That response is the only place the plaintext appears:
-    it isn't stored, redirected through the session, or cached. POST
-    ``revoke`` revokes the token without step-up.
+    replacing any old one for this source, and renders the page with the
+    Send bookmarklet carrying it. That response is the only place the
+    plaintext appears: it isn't stored, redirected through the session, or
+    cached. POST ``revoke`` revokes the token without step-up.
     """
+    spec = import_sources.SOURCES.get(source)
+    if spec is None:
+        raise Http404
     user, _is_admin = _acting_user(request)
     if user is None:
         return redirect('login')
+    page_url = reverse('bookmarklet_import', kwargs={'source': spec.slug})
 
     new_token = None
     message = None
     if request.method == 'POST':
         if 'revoke' in request.POST:
-            import_tokens.revoke(user, revoked_by=request.user)
-            return redirect('nysaves_import')
+            import_tokens.revoke(user, revoked_by=request.user, scope=spec.scope)
+            return redirect(page_url)
         if 'create' in request.POST:
             if not step_up_ok(request, request.POST.get('current_password', '')):
                 logger.warning('Import token: user %s, acting as %s: step-up failed',
@@ -2719,16 +2738,23 @@ def nysaves_import(request):
                     return redirect('login')  # too many wrong current passwords
                 message = STEP_UP_FAILED_MESSAGE
             else:
-                _row, new_token = import_tokens.issue(user, created_by=request.user)
+                _row, new_token = import_tokens.issue(user, created_by=request.user, scope=spec.scope)
 
-    token = import_tokens.current(user)
+    token = import_tokens.current(user, scope=spec.scope)
     now = timezone.now()
     try:
-        submit_url = site_url(request, reverse('nysaves_import_submit'))
+        submit_url = site_url(request, reverse('bookmarklet_import_submit', kwargs={'source': spec.slug}))
     except ImproperlyConfigured:
         submit_url = None  # the page asks the admin to set GLIDEPATH_BASE_URL
-    response = render(request, 'glidepath_app/nysaves_import.html', {
+    send_code = None
+    if new_token and submit_url:
+        send_code = bookmarklets.render(spec.send_bookmarklet, token=new_token, submit_url=submit_url)
+    response = render(request, spec.template, {
+        'source': spec,
+        'page_url': page_url,
         'new_token': new_token,
+        'send_code': send_code,
+        'csv_code': bookmarklets.render('nysaves-copy-csv') if spec.slug == 'nysaves' else None,
         'token': token,
         'token_prefix': import_tokens.TOKEN_PREFIX,
         'token_usable': token is not None and token.is_usable(now),
@@ -2746,14 +2772,19 @@ def nysaves_import(request):
     return response
 
 
-IMPORT_TOKEN_REJECTED = (
-    'Import token not accepted: it may have expired or been replaced or revoked. '
-    "Create a new token on Glidepath's NYSaves import page and drag the Send bookmarklet again."
-)
+def import_token_rejected(label):
+    return ('Import token not accepted: it may have expired or been replaced or revoked. '
+            f"Create a new token on Glidepath's {label} import page and drag the Send bookmarklet again.")
+
+
+IMPORT_TOKEN_REJECTED = import_token_rejected('NYSaves')
+NO_ACCOUNT_NUMBER = import_sources.NO_ACCOUNT_NUMBER
+# Body cap: far more than any real positions page sends.
+MAX_IMPORT_BODY = 64 * 1024
 
 
 def _cors(response):
-    """Allow the bookmarklet (running on nysaves.org) to read the response.
+    """Allow the bookmarklet (running on the institution's site) to read the response.
 
     The endpoint is authenticated by a bearer token in the body, not by cookies,
     so a wildcard origin carries no credential risk."""
@@ -2763,72 +2794,99 @@ def _cors(response):
     return response
 
 
+def _refuse(error, status):
+    return _cors(JsonResponse({'ok': False, 'error': error}, status=status))
+
+
 @login_not_required
 @csrf_exempt
 @require_http_methods(['POST', 'OPTIONS'])
-def nysaves_import_submit(request):
-    """Token-authenticated holdings import for the bookmarklet (cross-origin POST).
+def bookmarklet_import_submit(request, source):
+    """Token-authenticated holdings import for a bookmarklet (cross-origin POST, #128).
 
-    Body (text/plain JSON, to avoid a CORS preflight):
-        {token, account_number, account_name, positions: [{portfolio_name, units}]}
-    Returns {ok, matched, unmatched, errors, warnings, replaced, replaced_note,
-    upload_id} with CORS headers; replaced counts earlier same-day imports of
-    the account that this one replaced.
+    Body (text/plain JSON, to avoid a CORS preflight): {token, accounts:
+    [{account_number, account_name, positions}]}, or the NYSaves
+    single-account shape {token, account_number, account_name, positions};
+    see import_sources. The token must have this source's scope, and no
+    submitted number may belong to another institution. Returns {ok,
+    accounts, matched, unmatched, errors, warnings, replaced, replaced_note,
+    omitted, omitted_note, upload_id} with CORS headers; matched counts
+    stored positions, replaced counts earlier same-day imports this one
+    replaced, and omitted lists (last 4 only) accounts of the latest dated
+    export of this source that the post leaves out. With "preview": true it
+    stores nothing and returns {ok, preview, accounts, positions, omitted,
+    omitted_note}.
     """
+    spec = import_sources.SOURCES.get(source)
+    if spec is None:
+        return _refuse('Unknown import source.', 404)
     if request.method == 'OPTIONS':
         return _cors(HttpResponse(status=204))
 
-    # Cap the body before parsing — a token-holder could otherwise post a huge
-    # positions array. 64 KB is far more than any real NYSaves account.
-    if len(request.body) > 64 * 1024:
-        return _cors(JsonResponse({'ok': False, 'error': 'Payload too large.'}, status=413))
-
+    # Cap the body before reading it (Django's own limit would answer without
+    # CORS), and again on what arrived.
+    try:
+        declared = int(request.META.get('CONTENT_LENGTH') or 0)
+    except ValueError:
+        declared = 0
+    if declared > MAX_IMPORT_BODY or len(request.body) > MAX_IMPORT_BODY:
+        return _refuse('Payload too large.', 413)
     try:
         payload = json.loads(request.body.decode('utf-8'))
-    except (ValueError, UnicodeDecodeError):
-        return _cors(JsonResponse({'ok': False, 'error': 'Invalid JSON body.'}, status=400))
+    except (ValueError, UnicodeDecodeError, RecursionError):  # RecursionError: deep nesting
+        return _refuse('Invalid JSON body.', 400)
     if not isinstance(payload, dict):
-        return _cors(JsonResponse({'ok': False, 'error': 'Invalid JSON body.'}, status=400))
+        return _refuse('Invalid JSON body.', 400)
 
     # import_tokens.authenticate checks the hash, scope, expiry, revocation,
     # and that the user is active; every failure gets the same answer.
     token = payload.get('token')
-    user = import_tokens.authenticate(token.strip() if isinstance(token, str) else None,
-                                      ImportToken.SCOPE_NYSAVES_IMPORT)
+    user = import_tokens.authenticate(token.strip() if isinstance(token, str) else None, spec.scope)
     if user is None:
-        return _cors(JsonResponse({'ok': False, 'error': IMPORT_TOKEN_REJECTED}, status=401))
+        return _refuse(import_token_rejected(spec.label), 401)
 
-    account_number = (payload.get('account_number') or '').strip()
-    account_name = (payload.get('account_name') or '').strip()
-    positions = payload.get('positions') or []
-    if not isinstance(positions, list) or not positions:
-        return _cors(JsonResponse({'ok': False, 'error': 'No positions provided.'}, status=400))
-    if not all(isinstance(p, dict) for p in positions):
-        return _cors(JsonResponse({'ok': False, 'error': 'Each position must be an object.'}, status=400))
-
-    # _parse_money (in ingest) strips $ and commas, so raw values pass through fine.
-    rows = [{
-        'Account Number': account_number,
-        'Account Name': account_name,
-        'Portfolio Name': (p.get('portfolio_name') or '').strip(),
-        'Units': str(p.get('units') or '').strip(),
-        'Unit Price': str(p.get('unit_price') or '').strip(),
-        'Current Value': str(p.get('current_value') or '').strip(),
-    } for p in positions]
-
-    filename = f"NYSaves bookmarklet — acct {account_number or 'unknown'}"
+    # Refused before anything is written: blank account numbers (#188), too
+    # many accounts or positions, and numbers another institution holds.
     try:
-        result = ingest_nysaves_rows(rows, user, filename, file_datetime='Bookmarklet import')
-    except ValueError as exc:
-        return _cors(JsonResponse({'ok': False, 'error': str(exc)}, status=422))
+        accounts = import_sources.submitted_accounts(payload, spec.single_account_shape)
+    except import_sources.PayloadError as exc:
+        return _refuse(str(exc), 400)
+    numbers = [a.number for a in accounts]
+    positions = sum(len(a.positions) for a in accounts)
+    # One transaction (IMMEDIATE on SQLite, so it holds the write lock from
+    # the start): no other import can claim a number between the check and
+    # the write.
+    with transaction.atomic():
+        conflicts = import_sources.institution_conflicts(user, spec.upload_type, numbers)
+        if conflicts:
+            logger.warning('Bookmarklet import (%s): user %s: %d account(s) belong to another institution',
+                           spec.slug, user.pk, len(conflicts))
+            return _refuse(import_sources.conflict_error(conflicts), 400)
+        omitted, export = import_sources.omitted_from_latest_export(user, spec.upload_type, numbers)
+        note = import_sources.omitted_note(spec.label, omitted, export)
+        if payload.get('preview') is True:
+            logger.info('Bookmarklet preview (%s): user %s, %d account(s), %d position(s), %d omitted',
+                        spec.slug, user.pk, len(accounts), positions, len(omitted))
+            return _cors(JsonResponse({
+                'ok': True, 'preview': True, 'accounts': len(accounts),
+                'positions': positions, 'omitted': omitted, 'omitted_note': note,
+            }))
+        try:
+            result = spec.ingest(accounts, user)
+        except ValueError as exc:
+            return _refuse(str(exc), 422)
 
+    logger.info('Bookmarklet import (%s): user %s, upload %s', spec.slug, user.pk, result['upload'].pk)
     return _cors(JsonResponse({
         'ok': True,
+        'accounts': len(accounts),
         'matched': result['matched'],
         'unmatched': result['unmatched'],
         'errors': result['errors'],
-        'warnings': result.get('warnings', []),
+        'warnings': result['warnings'],
         'replaced': result['replaced'],
         'replaced_note': replaced_note(result['replaced']),
+        'omitted': omitted,
+        'omitted_note': note,
         'upload_id': str(result['upload'].id),
     }))

@@ -721,6 +721,61 @@
             tracked value and receives the same contributions and withdrawals, growing at the
             index's return{% endif %}. Maintained on the <a href="{% url 'history' %}" class="underline">History</a> page.
         </p>
+        {% if history_data.incomplete_years %}
+        <p class="text-sm text-amber-700 mb-2">
+            Years marked <em>partial</em> are missing a value for at least one of this portfolio's
+            members, so their totals are too low.
+        </p>
+        <ul class="text-xs text-amber-700 mb-2 list-disc list-inside">
+            {% for row in history_data.rows %}{% if row.incomplete %}
+            <li>{{ row.year }}: no value for {{ row.missing|join:"; " }}</li>
+            {% endif %}{% endfor %}
+        </ul>
+        {% endif %}
+        {% if history_data.hidden_accounts %}
+        <p class="text-sm text-amber-700 mb-2">
+            Account values not used: in
+            {% for row in history_data.rows %}{% if row.hidden %}{{ row.year }} ({{ row.hidden|join:", " }}){% if not forloop.last %}, {% endif %}{% endif %}{% endfor %}
+            the account also held funds this portfolio leaves out, so only its holding
+            values count. Enter holding values (account and fund) on the History page for those years.
+        </p>
+        {% endif %}
+        {% if history_data.approximate_accounts %}
+        <p class="text-sm text-gray-500 mb-2">
+            Years marked <em>approx.</em> count the whole account value for
+            {{ history_data.approximate_accounts|join:", " }}: there is no record of which
+            funds the account held that year.
+        </p>
+        {% endif %}
+        {% if history_data.left_out_flows %}
+        <p class="text-sm text-amber-700 mb-2">
+            Contributions and withdrawals left out:
+            {% for account, years in history_data.left_out_flows.items %}{{ account }} ({{ years|join:", " }}){% if not forloop.last %}; {% endif %}{% endfor %}.
+            In those years this portfolio held only part of the account, and cash flows are
+            recorded per account.
+        </p>
+        {% endif %}
+        {% if history_data.benchmark %}
+        {% if history_data.benchmark_status == 'hidden_flows' %}
+        <p class="text-sm text-amber-700 mb-2">
+            The {{ history_data.benchmark.name }} comparison is hidden: left-out cash flows fall
+            inside its span, so the portfolio's growth would include contributions the benchmark
+            never received and the comparison would favor the portfolio.
+        </p>
+        {% elif history_data.benchmark_status == 'after_incomplete' %}
+        <p class="text-sm text-amber-700 mb-2">
+            The {{ history_data.benchmark.name }} comparison starts in {{ history_data.benchmark_start }}, the first complete year.
+        </p>
+        {% elif history_data.benchmark_status == 'no_complete_year' %}
+        <p class="text-sm text-amber-700 mb-2">
+            There is no complete year with a value to start the {{ history_data.benchmark.name }} comparison from.
+        </p>
+        {% elif history_data.benchmark_status == 'no_benchmark_data' %}
+        <p class="text-sm text-amber-700 mb-2">
+            {{ history_data.benchmark.name }} has no closing value for any complete year of this portfolio.
+        </p>
+        {% endif %}
+        {% endif %}
         <canvas id="historyChart" height="90"></canvas>
 
         <div class="overflow-x-auto mt-6">
@@ -737,7 +792,7 @@
                 <tbody class="bg-white divide-y divide-gray-200">
                     {% for row in history_data.rows %}
                     <tr>
-                        <td class="px-4 py-2 text-gray-900">{{ row.year }}{% if row.is_live %} <span class="text-xs text-indigo-500">(today{% if analysis_data.as_of %}, holdings as of {{ analysis_data.as_of|date:"M j, Y" }}{% endif %}{% if analysis_data.priced_as_of %}, {% if analysis_data.priced_partly %}some holdings {% endif %}priced as of {{ analysis_data.priced_as_of|date:"M j, Y" }}{% endif %})</span>{% endif %}</td>
+                        <td class="px-4 py-2 text-gray-900">{{ row.year }}{% if row.incomplete %} <span class="inline-block bg-amber-100 text-amber-700 rounded px-1 text-xs font-semibold" title="No {{ row.year }} value for {{ row.missing|join:', ' }}">partial</span>{% endif %}{% if row.approximate %} <span class="inline-block bg-gray-100 text-gray-600 rounded px-1 text-xs font-semibold" title="Whole account value for {{ row.approximate|join:', ' }}">approx.</span>{% endif %}{% if row.is_live %} <span class="text-xs text-indigo-500">(today{% if analysis_data.as_of %}, holdings as of {{ analysis_data.as_of|date:"M j, Y" }}{% endif %}{% if analysis_data.priced_as_of %}, {% if analysis_data.priced_partly %}some holdings {% endif %}priced as of {{ analysis_data.priced_as_of|date:"M j, Y" }}{% endif %})</span>{% endif %}</td>
                         <td class="px-4 py-2 text-right font-mono text-gray-900">{% if row.value is not None %}{{ row.value|dollars }}{% else %}&mdash;{% endif %}</td>
                         <td class="px-4 py-2 text-right font-mono {% if row.contributions %}text-green-700{% else %}text-gray-400{% endif %}">{% if row.contributions %}{{ row.contributions|dollars }}{% else %}&mdash;{% endif %}</td>
                         <td class="px-4 py-2 text-right font-mono {% if row.withdrawals %}text-red-700{% else %}text-gray-400{% endif %}">{% if row.withdrawals %}{{ row.withdrawals|dollars }}{% else %}&mdash;{% endif %}</td>

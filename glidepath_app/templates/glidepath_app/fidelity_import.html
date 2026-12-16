@@ -1,0 +1,76 @@
+{% extends 'glidepath_app/base.html' %}
+
+{% block content %}
+<div class="max-w-3xl mx-auto py-8">
+    <h1 class="text-3xl font-bold text-gray-900 mb-2">Import Fidelity holdings with a bookmarklet</h1>
+    <p class="text-gray-600 mb-6">
+        The <strong>Send Fidelity &rarr; Glidepath</strong> bookmarklet (a bookmark that runs a small
+        script) reads every account's positions from Fidelity's Positions page in your browser and sends
+        them to Glidepath. Your login stays in your browser &mdash; Glidepath never sees your Fidelity
+        credentials.
+    </p>
+
+    <div id="fidelity-unverified" class="mb-6 bg-amber-50 border-l-4 border-amber-400 p-4 text-sm text-amber-800">
+        <strong>Not yet tested on Fidelity's real page.</strong> It looks for a table with Symbol,
+        Quantity and Current Value columns and rows that name each account number. It sends what it found
+        to your Glidepath for a preview that stores nothing, shows you the result, and asks before
+        importing. If it can't read the page, it sends nothing and offers to copy a
+        page outline (column names and the shape of the first rows, with every letter and digit replaced)
+        to help fix it. Until then, download Fidelity's positions CSV and upload it on the
+        <a href="{% url 'accounts' %}" class="underline font-medium">Accounts</a> page.
+    </div>
+
+    {% include 'glidepath_app/_import_token.html' %}
+
+    <div class="bg-white border border-gray-200 rounded-lg p-5 mb-6">
+        <h2 class="text-lg font-semibold text-gray-900 mb-3">1. Add the bookmarklet</h2>
+        <p class="text-sm text-gray-600 mb-4">
+            <strong>Drag</strong> the button below onto your bookmarks bar (make it visible first
+            &mdash; Chrome: ⌘⇧B, Safari: View &rarr; Show Favorites Bar). If dragging won't work, click
+            <strong>Copy code</strong>, then create a new bookmark and paste it as the bookmark's
+            <em>URL/address</em>.
+        </p>
+        {% if send_code %}
+        <div>
+            <a id="bm-post" href="#" data-code="bm-post-code"
+               class="inline-block bg-indigo-600 text-white font-semibold px-4 py-2 rounded cursor-move select-none">
+                📥 Send Fidelity → Glidepath
+            </a>
+            <button type="button" data-copy="bm-post-code"
+                    class="js-copy-code inline-block bg-gray-100 hover:bg-gray-200 text-gray-700 text-sm font-medium px-3 py-2 rounded ml-2">
+                Copy code
+            </button>
+            <details class="mt-2"><summary class="text-xs text-indigo-600 cursor-pointer">Show code</summary>
+                <textarea id="bm-post-code" readonly rows="4"
+                          class="w-full mt-2 text-xs font-mono bg-gray-50 border border-gray-200 rounded p-2">{{ send_code }}</textarea>
+            </details>
+        </div>
+        {% elif submit_url %}
+        <p id="bm-post-missing" class="text-sm text-gray-600">
+            <strong>Send Fidelity &rarr; Glidepath</strong> appears here right after you create or replace
+            the token above. A Send bookmarklet you already have keeps working until its token expires or
+            you revoke it.
+        </p>
+        {% else %}
+        <p class="text-sm text-red-600">
+            The Send bookmarklet needs the site's public URL. An administrator sets
+            <code>GLIDEPATH_BASE_URL</code> (see the README), then this page shows it.
+        </p>
+        {% endif %}
+    </div>
+
+    <div class="bg-white border border-gray-200 rounded-lg p-5">
+        <h2 class="text-lg font-semibold text-gray-900 mb-3">2. Use it</h2>
+        <ol class="list-decimal list-inside text-sm text-gray-700 space-y-2">
+            <li>Sign in to Fidelity and open <strong>Positions</strong> for all accounts.</li>
+            <li>Scroll to the bottom so every account and position has loaded.</li>
+            <li>Click the bookmarklet. It lists the accounts and position counts it found; check them, then
+                choose <strong>OK</strong> to send.</li>
+            <li>Each account's positions become its current holdings in Glidepath. Sending again the same
+                day replaces that import.</li>
+        </ol>
+    </div>
+</div>
+
+{% include 'glidepath_app/_bookmarklet_script.html' %}
+{% endblock %}
