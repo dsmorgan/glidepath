@@ -52,6 +52,7 @@ from glidepath_app.views import (
     refresh_education_prices,
     refresh_provider_prices,
     accept_fund_prices,
+    revoke_fund_prices,
 )
 
 urlpatterns = [
@@ -77,6 +78,7 @@ urlpatterns = [
     path('virtual-funds/providers/<uuid:provider_id>/delete/', delete_fund_provider, name='delete_fund_provider'),
     path('virtual-funds/providers/<uuid:provider_id>/refresh/', refresh_provider_prices, name='refresh_provider_prices'),
     path('virtual-funds/prices/accept/', accept_fund_prices, name='accept_fund_prices'),
+    path('virtual-funds/prices/revoke/', revoke_fund_prices, name='revoke_fund_prices'),
     path('virtual-funds/funds/add/', virtual_fund_detail, name='virtual_fund_add'),
     path('virtual-funds/funds/<uuid:fund_id>/edit/', virtual_fund_detail, name='virtual_fund_edit'),
     path('virtual-funds/funds/<uuid:fund_id>/delete/', delete_virtual_fund, name='delete_virtual_fund'),
