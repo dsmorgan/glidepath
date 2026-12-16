@@ -20,8 +20,8 @@ changed nothing on screen while the badge said prices were 0 days old
 (#112). The dashboard also showed the fund's newest price date next to the
 imported price and value, so the date didn't describe the number beside it.
 
-Glidepath stores no prices for real tickers. The ticker lookup on the Funds
-page queries a source live and keeps nothing.
+Glidepath stores no prices for real tickers (the Funds page's ticker lookup
+keeps nothing).
 
 ## Decision
 
@@ -52,11 +52,12 @@ looks plausible. Otherwise it is the imported value.**
   (`accepted_unit_price`, `accepted_price_as_of`), and only if it is still
   the fund's price, so a refresh after the page loaded accepts nothing.
   Holdings imported before that date then use a price within 25% of the
-  accepted one. Future-dated and undated prices can't be accepted, and an
-  acceptance can't be revoked yet (#199). The list draws on every user's
-  holdings, so only admins see it; the admin refresh and the nightly job
-  name the waiting funds. A 529 owner's refresh says a change waits for an
-  admin only when one of the owner's own holdings refuses a price.
+  accepted one. Future-dated and undated prices can't be accepted. An
+  admin can revoke an acceptance, restoring the 25% check (#199). The
+  list draws on every user's holdings, so only admins see it; the admin
+  refresh and the nightly job name the waiting funds. A 529 owner's
+  refresh says a change waits for an admin only when one of the owner's
+  own holdings refuses a price.
 - A feed row without a price date stores no date (it never becomes
   today's), so it can't revalue anything.
 - Real tickers keep their imported value. Revaluing them needs a stored

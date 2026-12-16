@@ -796,3 +796,213 @@ class PriceOverrideTests(RevalueTestCase):
         self.assertIn(str(self.growth.id), text)
         for name in (GROWTH, "rv-admin", "rva@example.com", "NYS-1"):
             self.assertNotIn(name, text)
+
+    # Revoking an acceptance (#199).
+
+    def _accept_growth(self):
+        self.client.force_login(self.admin)
+        self.client.post(reverse("accept_fund_prices"),
+                         {"accept": [self._accept_value(self.growth)]})
+        self.growth.refresh_from_db()
+        self.assertEqual(self.growth.accepted_unit_price, Decimal("30.00"))
+
+    def _revoke_value(self, fund):
+        fund.refresh_from_db()
+        return f"{fund.id}|{fund.accepted_unit_price}|{fund.accepted_price_as_of.isoformat()}"
+
+    def test_revoke_clears_acceptance_and_holdings_refuse_again(self):
+        self._refresh({GROWTH: "30.00"})
+        self._accept_growth()
+        self.assertEqual(value_position(self._position()).source, PRICE_REFRESHED)
+        self.assertEqual(self._pending(), {})
+        page = self.client.get(reverse("virtual_funds"))
+        self.assertContains(page, "Accepted prices")
+        self.assertContains(page, f'value="{self._revoke_value(self.growth)}"')
+
+        response = self.client.post(reverse("revoke_fund_prices"),
+                                    {"revoke": [self._revoke_value(self.growth)]})
+        self.assertRedirects(response, reverse("virtual_funds"),
+                             fetch_redirect_response=False)
+        self.growth.refresh_from_db()
+        self.assertIsNone(self.growth.accepted_unit_price)
+        self.assertIsNone(self.growth.accepted_price_as_of)
+        self.assertIsNone(self.growth.price_accepted_at)
+        self.assertFalse(self.growth.price_accepted)
+        # The 25% check against the imported 20.00 applies again.
+        v = value_position(self._position())
+        self.assertEqual((v.source, v.value), (PRICE_IMPORTED, Decimal("200")))
+        self.assertEqual(list(self._pending()), [GROWTH_SLUG])
+        page = self.client.get(reverse("virtual_funds"))
+        self.assertContains(page, f"Revoked 1 accepted price(s): {GROWTH}.")
+        self.assertContains(page, "Price changes to accept")
+        self.assertNotContains(page, "Accepted prices")
+        self.assertNotContains(page, "(accepted by an admin)")
+
+    def test_revoke_also_drops_later_prices_that_followed_it(self):
+        self._refresh({GROWTH: "30.00"}, days_ago=3)
+        self._accept_growth()
+        self._refresh({GROWTH: "33.00"}, days_ago=1)  # follows the accepted 30.00
+        self.assertEqual(value_position(self._position()).value, Decimal("330.00"))
+        self.client.post(reverse("revoke_fund_prices"),
+                         {"revoke": [self._revoke_value(self.growth)]})
+        self.assertEqual(value_position(self._position()).source, PRICE_IMPORTED)
+        self.assertEqual(self._pending()[GROWTH_SLUG]["price"], Decimal("33.00"))
+
+    def test_re_accept_after_revoke(self):
+        self._refresh({GROWTH: "30.00"})
+        self._accept_growth()
+        self.client.post(reverse("revoke_fund_prices"),
+                         {"revoke": [self._revoke_value(self.growth)]})
+        self.growth.refresh_from_db()
+        self.assertIsNone(self.growth.accepted_unit_price)
+        self._accept_growth()
+        self.assertTrue(self.growth.price_accepted)
+        self.assertEqual(value_position(self._position()).source, PRICE_REFRESHED)
+
+    def test_stale_revoke_is_refused(self):
+        """A page showing an acceptance that was since replaced revokes nothing."""
+        self._refresh({GROWTH: "30.00"}, days_ago=3)
+        self._accept_growth()
+        shown = self._revoke_value(self.growth)
+        self._refresh({GROWTH: "40.00"}, days_ago=1)  # 33% past 30.00: pending
+        self.client.post(reverse("accept_fund_prices"),
+                         {"accept": [self._accept_value(self.growth)]})
+        self.growth.refresh_from_db()
+        self.assertEqual(self.growth.accepted_unit_price, Decimal("40.00"))
+        self.client.post(reverse("revoke_fund_prices"), {"revoke": [shown]})
+        self.growth.refresh_from_db()
+        self.assertEqual(self.growth.accepted_unit_price, Decimal("40.00"))
+        self.assertIsNotNone(self.growth.price_accepted_at)
+        page = self.client.get(reverse("virtual_funds"))
+        self.assertContains(page, "1 acceptance(s) weren&#x27;t revoked: the accepted "
+                                  "price changed")
+        # The accepted price with another date is refused too.
+        older = (self.growth.accepted_price_as_of - timedelta(days=1)).isoformat()
+        self.client.post(reverse("revoke_fund_prices"),
+                         {"revoke": [f"{self.growth.id}|40.00|{older}"]})
+        self.growth.refresh_from_db()
+        self.assertEqual(self.growth.accepted_unit_price, Decimal("40.00"))
+
+    def test_revoke_with_a_corrected_same_day_price_is_refused(self):
+        """A page loaded before the feed corrected a price on the same date (and
+        an admin accepted the correction) doesn't revoke the new acceptance."""
+        self._refresh({GROWTH: "30.00"}, days_ago=3)
+        self._accept_growth()
+        shown = self._revoke_value(self.growth)
+        self._refresh({GROWTH: "40.00"}, days_ago=3)
+        self.growth.refresh_from_db()
+        self.client.post(reverse("accept_fund_prices"),
+                         {"accept": [self._accept_value(self.growth)]})
+        self.growth.refresh_from_db()
+        self.assertEqual(self.growth.accepted_unit_price, Decimal("40.00"))
+        self.assertIn(f"|{self.growth.accepted_price_as_of.isoformat()}", shown)
+        self.client.post(reverse("revoke_fund_prices"), {"revoke": [shown]})
+        self.growth.refresh_from_db()
+        self.assertEqual(self.growth.accepted_unit_price, Decimal("40.00"))
+
+    def test_mixed_revoke_shows_no_nothing_to_revoke_message(self):
+        self._refresh({GROWTH: "30.00"})
+        self._accept_growth()
+        value = self._revoke_value(self.growth)
+        self.client.post(reverse("revoke_fund_prices"), {"revoke": [value, value]})
+        page = self.client.get(reverse("virtual_funds"))
+        self.assertContains(page, "Revoked 1 accepted price(s)")
+        self.assertNotContains(page, "There was no accepted price to revoke.")
+
+    def test_malformed_revoke_values_never_500(self):
+        self._refresh({GROWTH: "30.00"})
+        self._accept_growth()
+        day = self.growth.accepted_price_as_of.isoformat()
+        for bad in ("x", "", f"{self.growth.id}|30|", f"{self.growth.id}|sNaN|x",
+                    f"not-a-uuid|30|{day}", f"{self.growth.id}|30|{day}|extra",
+                    f"{self.growth.id}|1e100|{day}",
+                    *(f"{self.growth.id}|{price}|{day}"
+                      for price in ("NaN", "sNaN", "Infinity", "-Infinity", "0", "-30"))):
+            response = self.client.post(reverse("revoke_fund_prices"), {"revoke": [bad]})
+            self.assertEqual(response.status_code, 302, bad)
+        self.growth.refresh_from_db()
+        self.assertEqual(self.growth.accepted_unit_price, Decimal("30.00"))
+        self.assertIsNotNone(self.growth.price_accepted_at)
+        # No value at all says there was nothing to revoke.
+        self.client.post(reverse("revoke_fund_prices"))
+        self.assertContains(self.client.get(reverse("virtual_funds")),
+                            "There was no accepted price to revoke.")
+
+    def test_revoke_without_acceptance_is_harmless(self):
+        self._refresh({GROWTH: "30.00"})
+        self.client.force_login(self.admin)
+        self.growth.refresh_from_db()
+        value = f"{self.growth.id}|30.00|{self.growth.price_as_of.isoformat()}"
+        with self.assertNoLogs("glidepath_app.views", "INFO"):
+            response = self.client.post(reverse("revoke_fund_prices"), {"revoke": [value]})
+        self.assertEqual(response.status_code, 302)
+        page = self.client.get(reverse("virtual_funds"))
+        self.assertContains(page, "There was no accepted price to revoke.")
+        self.assertNotContains(page, "weren&#x27;t revoked")
+        self.assertIn(GROWTH_SLUG, self._pending())
+
+    def test_non_admin_revoke_is_forbidden(self):
+        self._refresh({GROWTH: "30.00"})
+        self._accept_growth()
+        value = self._revoke_value(self.growth)
+        self.client.force_login(self.user)
+        response = self.client.post(reverse("revoke_fund_prices"), {"revoke": [value]})
+        self.assertEqual(response.status_code, 403)
+        self.growth.refresh_from_db()
+        self.assertEqual(self.growth.accepted_unit_price, Decimal("30.00"))
+
+    def test_revoke_get_is_not_allowed(self):
+        self._refresh({GROWTH: "30.00"})
+        self._accept_growth()
+        response = self.client.get(reverse("revoke_fund_prices"),
+                                   {"revoke": [self._revoke_value(self.growth)]})
+        self.assertEqual(response.status_code, 405)
+        self.growth.refresh_from_db()
+        self.assertEqual(self.growth.accepted_unit_price, Decimal("30.00"))
+
+    def test_revoke_requires_csrf(self):
+        from django.test import Client
+        self._refresh({GROWTH: "30.00"})
+        self._accept_growth()
+        client = Client(enforce_csrf_checks=True)
+        client.force_login(self.admin)
+        response = client.post(reverse("revoke_fund_prices"),
+                               {"revoke": [self._revoke_value(self.growth)]})
+        self.assertEqual(response.status_code, 403)
+        self.growth.refresh_from_db()
+        self.assertEqual(self.growth.accepted_unit_price, Decimal("30.00"))
+
+    def test_acceptance_details_are_for_admins_only(self):
+        self._refresh({GROWTH: "30.00"})
+        self._accept_growth()
+        page = self.client.get(reverse("virtual_funds"))
+        self.assertContains(page, "Accepted prices")
+        self.assertContains(page, self.growth.accepted_price_as_of.strftime("%b"))
+        self.assertContains(page, " ET</td>")
+        self.assertContains(page, 'name="revoke"')
+        self.assertContains(page, "data-confirm=")
+        self.assertContains(page, "form[data-confirm]")  # the script that asks
+        self.assertNotRegex(page.content.decode(), r"<form[^>]*\son[a-z]+=[^>]*revoke")
+        viewer = User.objects.create(username="rv-viewer", email="rvv@example.com")
+        for user in (viewer, self.user):
+            self.client.force_login(user)
+            page = self.client.get(reverse("virtual_funds"))
+            self.assertEqual(page.status_code, 200)
+            self.assertEqual([e["accepted"] for e in page.context["providers"]],
+                             [[] for _ in page.context["providers"]])
+            for text in ("Accepted prices", 'name="revoke"', "Accepted Price", "Revoke",
+                         "(accepted by an admin)"):
+                self.assertNotContains(page, text)
+
+    def test_revoke_log_carries_ids_only(self):
+        self._refresh({GROWTH: "30.00"})
+        self._accept_growth()
+        with self.assertLogs("glidepath_app.views", "INFO") as logs:
+            self.client.post(reverse("revoke_fund_prices"),
+                             {"revoke": [self._revoke_value(self.growth)]})
+        text = "\n".join(logs.output)
+        self.assertIn("revoked", text)
+        self.assertIn(str(self.admin.pk), text)
+        self.assertIn(str(self.growth.id), text)
+        for name in (GROWTH, "rv-admin", "rva@example.com", "NYS-1"):
+            self.assertNotIn(name, text)
