@@ -84,8 +84,8 @@ class StatusRuleTests(TestCase):
 
 class BoardViewTests(TestCase):
     def setUp(self):
-        self.user = User.objects.create(username="u1", email="u1@example.com")
-        self.other = User.objects.create(username="u2", email="u2@example.com")
+        self.user = User.objects.create(username="board-owner", email="board-owner@example.com")
+        self.other = User.objects.create(username="board-stranger", email="board-stranger@example.com")
         self.client.force_login(self.user)
 
     def get(self, now=NOW):
@@ -104,7 +104,7 @@ class BoardViewTests(TestCase):
         r = self.get()
         self.assertContains(r, "…1111")
         self.assertNotContains(r, "9999")
-        self.assertNotContains(r, "u2")
+        self.assertNotContains(r, "board-stranger")
 
     def test_admin_acting_as_sees_that_users_board(self):
         admin = User.objects.create(username="adm", email="a@example.com", role=User.ROLE_ADMIN)
