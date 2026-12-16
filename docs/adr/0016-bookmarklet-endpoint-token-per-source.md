@@ -47,8 +47,10 @@ holdings for whatever the token's scope allows.
   the whole post and stores nothing. The check and the import run in one
   transaction. Without this, a token for one site could rewrite another
   institution's accounts by sending their numbers, which defeats the
-  per-source scope. CSV uploads apply the same rule, but a signed-in user
-  can confirm a real move per account and upload again (#198).
+  per-source scope. An account whose current snapshot is already this
+  source's is its own, even if older uploads from another institution hold
+  it. CSV uploads apply the same rule, but a signed-in user can confirm a
+  real move per account and upload again (#198).
 - **Versioned sources, committed builds.** Each bookmarklet is readable
   JavaScript in `static/bookmarklets/<name>.js`. `manage.py
   build_bookmarklets` writes its `javascript:` URL to
@@ -76,7 +78,9 @@ holdings for whatever the token's scope allows.
   Fidelity export that the send leaves out (they keep their earlier
   holdings).
 - An account that really moves between institutions with the same number
-  can't be imported by bookmarklet until its old uploads are deleted.
+  moves through a confirmed CSV upload (#198). Once that upload is its
+  newest snapshot, the new source's bookmarklet updates it and the old
+  source's is refused; the old uploads stay.
 
 Revisit if a source needs a body over 64 KB, or if token management per site
 becomes the reason family members stop updating.

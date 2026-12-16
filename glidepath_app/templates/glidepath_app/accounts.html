@@ -47,10 +47,10 @@
             {% for m in upload_report.moves %}
             <label class="flex items-center gap-2 text-sm text-yellow-800">
                 <input type="checkbox" name="confirm_move" value="{{ m.key }}">
-                Import anyway: account ending {{ m.ending }} moved from {{ m.existing }} to {{ m.new }}
+                Import anyway: account ending {{ m.ending }}{% if m.name %} ({{ m.name }}){% endif %} moved from {{ m.existing }} to {{ m.new }}
             </label>
             {% endfor %}
-            <p class="text-xs text-yellow-700">The newest snapshot of a moved account is its current holdings. Its old uploads stay in the table below; until you delete them, later uploads from the new institution ask again, and that institution's bookmarklet refuses the account.</p>
+            <p class="text-xs text-yellow-700">An account's newest snapshot is its current holdings. Once a confirmed file is the newest, later uploads and the bookmarklet from the new institution update the account without asking, and an upload from the old institution asks first. The old uploads stay in the table below.</p>
             <div class="flex items-center gap-2">
                 <input type="file" name="files" multiple accept=".csv" class="border border-gray-300 rounded-md p-2 text-sm" aria-label="CSV files to upload again">
                 <button type="submit" class="px-4 py-2 bg-green-500 text-white rounded-md hover:bg-green-600 whitespace-nowrap">Upload again</button>

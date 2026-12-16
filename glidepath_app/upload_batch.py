@@ -9,20 +9,21 @@ keep them in the session across the redirect.
 A file holding an account number the user already has under another
 institution (``import_sources.institution_holders``, the bookmarklet's rule)
 is not imported unless the upload confirms that move for that account
-(#198): the confirmation is a ``confirm_move`` value per account, posted with
-the files, never kept.
+(#198): the confirmation is a ``confirm_move`` value per account (``move_key``),
+posted with the files, never kept.
 """
 import csv
 import logging
 from io import StringIO
 
 from django.db import transaction
+from django.utils.crypto import salted_hmac
 
 from .account_services import (
     NYSAVES_UNSTORABLE_SUFFIX, describe_unvalued, import_etrade_csv,
     import_fidelity_csv, parse_nysaves_csv, portfolio_membership, replaced_note,
 )
-from .import_sources import SOURCES, institution_holders, last4
+from .import_sources import current_institutions, institution_holders, last4
 from .models import Account, AccountPosition, Portfolio
 
 logger = logging.getLogger(__name__)
@@ -140,19 +141,25 @@ class _UnconfirmedMove(Exception):
         self.holders = holders
 
 
-def move_key(source: str, number: str) -> str:
+def move_key(user, source: str, number: str) -> str:
     """The ``confirm_move`` value that confirms this account moved to this
-    source: the source and the number's last 4, nothing more."""
-    return f"{source}:{last4(number)}"
+    source: the source and a keyed hash of the user, source and full number,
+    so each account has its own and the page never holds the number."""
+    digest = salted_hmac('glidepath.upload_batch.move_key',
+                         f"{user.pk}:{source}:{number}").hexdigest()[:20]
+    return f"{source}:{digest}"
 
 
 def _labels(types) -> str:
     return ' and '.join(SOURCE_LABELS.get(t, t) for t in types)
 
 
-def _move_details(source, holders) -> list:
-    return [{'ending': last4(number), 'existing': _labels(types),
-             'new': SOURCE_LABELS[source], 'key': move_key(source, number)}
+def _move_details(user, source, holders) -> list:
+    names = dict(Account.objects.filter(user=user, account_number__in=list(holders))
+                 .values_list('account_number', 'name'))
+    return [{'ending': last4(number), 'name': names.get(number, ''),
+             'existing': _labels(types), 'new': SOURCE_LABELS[source],
+             'key': move_key(user, source, number)}
             for number, types in holders.items()]
 
 
@@ -175,20 +182,13 @@ def _moved_note(user, source, holders) -> str:
     label = SOURCE_LABELS[source]
     parts = []
     if moved:
-        parts.append(f"Account(s) ending {', '.join(moved)} now come from {label}.")
+        parts.append(f"Account(s) ending {', '.join(moved)} now come from {label}, "
+                     f"so later {label} uploads update them without asking.")
     if kept:
         parts.append(
             f"Account(s) ending {', '.join(last4(n) for n in kept)} keep their newer "
             f"{_labels(sorted({current[n] for n in kept if current.get(n)}))} holdings, "
-            "because this file is older.")
-    one = len(holders) == 1
-    it = 'this account' if one else 'these accounts'
-    old_types = _labels(sorted({t for types in holders.values() for t in types}))
-    later = f"Later {label} uploads will ask again for {it}"
-    if source in SOURCES:
-        later += f", and the {label} bookmarklet refuses {'it' if one else 'them'},"
-    parts.append(f"{later} until you delete the {old_types} uploads that hold "
-                 f"{'it' if one else 'them'}.")
+            f"because this file is older, so a later {label} upload of them asks again.")
     return ' '.join(parts)
 
 
@@ -226,6 +226,9 @@ def import_one(file_obj, user, filename: str, confirmed=frozenset()):
         # check runs on the numbers the importer stored, cleaned exactly as
         # stored; this upload's own positions never count against it.
         with transaction.atomic():
+            # Read before the importer: its sync_accounts moves
+            # Account.institution to this source when the file is newest.
+            institutions = current_institutions(user)
             if source == 'nysaves':
                 result = parse_nysaves_csv(file_obj, user, filename)
                 upload = result['upload']
@@ -234,13 +237,13 @@ def import_one(file_obj, user, filename: str, confirmed=frozenset()):
                 upload, result = importer(file_obj, user, filename), None
             stored = set(AccountPosition.objects.filter(upload=upload)
                          .values_list('account_number', flat=True))
-            holders = institution_holders(user, source, stored)
-            if any(move_key(source, n) not in confirmed for n in holders):
+            holders = institution_holders(user, source, stored, institutions)
+            if any(move_key(user, source, n) not in confirmed for n in holders):
                 raise _UnconfirmedMove(holders)
     except _UnconfirmedMove as exc:
         logger.warning("account upload refused user=%s source=%s other_institution_accounts=%d",
                        user.pk, source, len(exc.holders))
-        out['moves'] = _move_details(source, exc.holders)
+        out['moves'] = _move_details(user, source, exc.holders)
         out['error'] = _conflict_error(out['moves'])
         return out, set()
     except ValueError as exc:
@@ -291,5 +294,10 @@ def import_files(files, user, confirmed=()) -> dict:
         accounts |= stored
         for move in result['moves']:
             moves.setdefault(move['key'], move)
+    # Names tell apart only accounts that share an ending; others show none.
+    endings = [m['ending'] for m in moves.values()]
+    for move in moves.values():
+        if endings.count(move['ending']) < 2:
+            move['name'] = ''
     return {'files': results, 'portfolio_ids': affected_portfolio_ids(user, accounts),
             'moves': list(moves.values())}

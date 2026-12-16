@@ -108,7 +108,17 @@ def last4(number: str) -> str:
     return number[-4:]
 
 
-def institution_holders(user, upload_type: str, numbers) -> dict:
+def current_institutions(user, numbers=None) -> dict:
+    """{number: institution} for the user's accounts that some upload still
+    holds (``last_as_of`` set): the institution of each one's current
+    snapshot (ADR-0012)."""
+    rows = Account.objects.filter(user=user, last_as_of__isnull=False)
+    if numbers is not None:
+        rows = rows.filter(account_number__in=set(numbers))
+    return dict(rows.values_list('account_number', 'institution'))
+
+
+def institution_holders(user, upload_type: str, numbers, institutions=None) -> dict:
     """{number: sorted other upload types} for the submitted numbers this
     user already holds under another institution.
 
@@ -117,20 +127,31 @@ def institution_holders(user, upload_type: str, numbers) -> dict:
     source's; importing it here would make this source's upload the account's
     current snapshot (ADR-0012) and flip ``Account.institution``. A row whose
     uploads were all deleted (``last_as_of`` cleared by ``sync_accounts``)
-    doesn't count, so deleting the old uploads frees the number. The
-    bookmarklet endpoint and CSV uploads (#198) share this rule.
+    doesn't count, so deleting the old uploads frees the number. An account
+    whose current snapshot is already this source's (``Account.institution``
+    equals ``upload_type``, ``last_as_of`` set) is this source's, even when
+    older uploads from its previous institution still hold it: that is an
+    account that moved (#198).
+
+    ``institutions`` is ``current_institutions(user)`` read before an import
+    changed the rows; by default it is read now. The bookmarklet endpoint and
+    CSV uploads (#198) share this rule.
     """
     numbers = set(numbers)
+    if institutions is None:
+        institutions = current_institutions(user, numbers)
     held = {}
-    rows = (Account.objects.filter(user=user, account_number__in=numbers, last_as_of__isnull=False)
-            .exclude(institution=upload_type).values_list('account_number', 'institution'))
-    rows = list(rows) + list(
-        AccountPosition.objects.filter(upload__user=user, account_number__in=numbers)
-        .exclude(upload__upload_type=upload_type)
-        .values_list('account_number', 'upload__upload_type').distinct())
-    for number, institution in rows:
+    for number in numbers:
+        institution = institutions.get(number)
+        if institution and institution != upload_type:
+            held.setdefault(number, set()).add(institution)
+    for number, institution in (
+            AccountPosition.objects.filter(upload__user=user, account_number__in=numbers)
+            .exclude(upload__upload_type=upload_type)
+            .values_list('account_number', 'upload__upload_type').distinct()):
         held.setdefault(number, set()).add(institution)
-    return {number: sorted(types) for number, types in sorted(held.items())}
+    return {number: sorted(types) for number, types in sorted(held.items())
+            if institutions.get(number) != upload_type}
 
 
 def institution_conflicts(user, upload_type: str, numbers) -> list:
