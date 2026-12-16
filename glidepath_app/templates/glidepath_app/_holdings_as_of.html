@@ -11,6 +11,7 @@ holdings_as_of list) and `stale_after_days`.
             <span class="font-mono">{{ row.account_number }}</span>:
             {% if row.as_of %}
                 {{ row.as_of|date:"M j, Y" }}
+                {% if row.priced_as_of %}<span class="text-indigo-500">· {% if row.priced_partly %}some holdings {% endif %}priced as of {{ row.priced_as_of|date:"M j, Y" }} (refreshed unit prices)</span>{% endif %}
                 {% if row.unparsed %}<span class="text-amber-700">(upload date; the file's date wasn't recognized)</span>{% endif %}
                 {% if row.missing_from %}<span class="text-amber-700 font-semibold">⚠ not in the newest {{ row.missing_from.get_upload_type_display }} export of {{ row.missing_from.as_of|date:"M j, Y" }}; still counted. Delete its old upload if the account is closed.</span>{% endif %}
                 {% if row.stale %}<span class="text-amber-700 font-semibold">⚠ {{ row.age_days }} days old, more than {{ stale_after_days }}.

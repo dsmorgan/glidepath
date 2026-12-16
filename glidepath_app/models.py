@@ -202,6 +202,14 @@ class VirtualFund(models.Model):
     price_as_of = models.DateField(null=True, blank=True)
     is_active = models.BooleanField(default=True)  # Hide retired funds
     notes = models.TextField(blank=True)           # E.g. underlying Vanguard fund name
+    # A unit price an admin accepted although it was more than
+    # PRICE_CHANGE_LIMIT from holdings' imported prices (ADR-0014). Holdings
+    # imported before accepted_price_as_of may use a newer price that is
+    # within the limit of this one.
+    accepted_unit_price = models.DecimalField(
+        max_digits=12, decimal_places=4, null=True, blank=True)
+    accepted_price_as_of = models.DateField(null=True, blank=True)
+    price_accepted_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         unique_together = ("provider", "slug")
@@ -214,6 +222,13 @@ class VirtualFund(models.Model):
         """Sum of the composition percentages for this fund."""
         total = self.composition.aggregate(total=models.Sum("percentage"))["total"]
         return total or Decimal("0")
+
+    @property
+    def price_accepted(self) -> bool:
+        """True when the current unit price is the one an admin accepted."""
+        return (self.accepted_unit_price is not None
+                and self.accepted_unit_price == self.unit_price
+                and self.accepted_price_as_of == self.price_as_of)
 
 
 class VirtualFundComposition(models.Model):
@@ -527,6 +542,12 @@ class AccountPosition(models.Model):
     cost_basis_total = models.CharField(max_length=50, blank=True)
     average_cost_basis = models.CharField(max_length=50, blank=True)
     type = models.CharField(max_length=50, blank=True)
+    price_as_of = models.DateField(
+        null=True, blank=True,
+        help_text="Date of the unit price behind current_value when it isn't the "
+                  "holdings date: a NYSaves row valued at the fund's stored price. "
+                  "NULL means the holdings date (ADR-0014)."
+    )
 
     # Parsed once from quantity / last_price / current_value when the row is
     # saved (see save()). NULL means the text was blank or not a number, so
@@ -696,6 +717,9 @@ class Portfolio(models.Model):
         Returns:
             dict with keys: total_balance, allocation, as_of (the oldest
             current snapshot's date), as_of_days, as_of_stale, as_of_missing,
+            priced_as_of (the oldest refreshed 529 price date used, or None),
+            priced_partly (other holdings kept imported values),
+            price_notes (newer 529 prices not used, and why),
             unmapped_positions (list of {'symbol', 'account_number', 'value'}),
             unvalued_positions (list of {'account_number', 'ticker', 'text'}:
             holdings whose value is blank or unreadable, left out of the balance),
@@ -743,10 +767,14 @@ class Portfolio(models.Model):
             'as_of_days': age_days(as_of),
             'as_of_stale': analysis.get('as_of_stale', False),
             'as_of_missing': analysis.get('as_of_missing', False),
+            'priced_as_of': analysis.get('priced_as_of'),
+            'priced_partly': analysis.get('priced_partly', False),
             'unmapped_positions': unmapped_positions,
             'unvalued_positions': analysis.get('unvalued', []),
             # Holdings in member accounts that no portfolio includes (#113).
             'excluded_positions': analysis.get('excluded_holdings', []),
+            # Newer 529 prices not used, and why (ADR-0014).
+            'price_notes': analysis.get('price_notes', []),
         }
 
     def get_current_age(self):

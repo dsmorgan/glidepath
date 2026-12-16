@@ -73,7 +73,7 @@
                 {% endif %}
                 {% if balance_info.as_of %}
                 <p class="text-xs text-gray-500 mt-1">
-                    As of {{ balance_info.as_of|date:"M j, Y" }}
+                    As of {{ balance_info.as_of|date:"M j, Y" }}{% if balance_info.priced_as_of %}, {% if balance_info.priced_partly %}some holdings {% endif %}priced as of {{ balance_info.priced_as_of|date:"M j, Y" }}{% endif %}
                     {% if balance_info.as_of_stale %}
                     <span class="text-amber-600 font-semibold">⚠ {{ balance_info.as_of_days }} days old</span>
                     {% endif %}

@@ -720,6 +720,16 @@ on the History page and correct it if needed.
 and the scrape updated none of them, which usually means the price page
 changed.
 
+A refreshed 529 unit price newer than your last import revalues those
+holdings (units × price) everywhere Glidepath shows a current value, and each
+value shows the date of the price behind it (ADR-0014). A price with no
+date, dated after today, or more than 25% away from the imported price
+doesn't revalue anything; the last two show a warning. If a price really
+moved more than 25%, an admin accepts it under "Price changes to accept" on
+the Virtual Funds page; the refresh messages and the nightly job's output name
+the funds that wait. Brokerage holdings keep the values from their last
+export.
+
 Job times follow Django's `TIME_ZONE` setting, which is `America/New_York`
 (ADR-0011), not the container's clock. Defaults avoid the hour
 around midnight, because `capture_year_end_values` picks the year from the

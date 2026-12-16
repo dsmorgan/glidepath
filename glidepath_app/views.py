@@ -4,6 +4,7 @@ import io
 import logging
 import math
 import time
+import uuid
 from datetime import timedelta
 
 import requests
@@ -34,7 +35,7 @@ from .ticker_service import query_ticker as query_ticker_service
 from .upload_batch import (
     MAX_BATCH_BYTES, MAX_FILES as MAX_UPLOAD_FILES, import_files as import_upload_files,
 )
-from .account_services import import_fidelity_csv, NYSAVES_UNSTORABLE_SUFFIX, import_etrade_csv, parse_nysaves_csv, ingest_nysaves_rows, replaced_note, get_portfolio_analysis, analyze_portfolio, float_payload, calculate_rebalance_recommendations, describe_unvalued, unvalued_warning, current_uploads, missing_from_newer_exports, sync_accounts, member_holdings, portfolio_membership, excluded_warning, Membership
+from .account_services import import_fidelity_csv, NYSAVES_UNSTORABLE_SUFFIX, import_etrade_csv, parse_nysaves_csv, ingest_nysaves_rows, replaced_note, get_portfolio_analysis, analyze_portfolio, float_payload, calculate_rebalance_recommendations, describe_unvalued, unvalued_warning, current_uploads, missing_from_newer_exports, sync_accounts, member_holdings, portfolio_membership, excluded_warning, Membership, PRICE_CHANGE_LIMIT, pending_price_changes, accept_fund_price
 from .scraper_service import refresh_virtual_fund_prices
 from .decorators import admin_required
 from . import bookmarklets, import_sources, import_tokens, oidc
@@ -1328,7 +1329,9 @@ def education_dashboard(request, portfolio_id):
     projection = calculate_education_projection(portfolio)
 
     # Per-virtual-fund holdings (current snapshot per account, by file date),
-    # plus price staleness.
+    # valued like the analysis: units x a refreshed unit price newer than the
+    # holdings date, else the imported value (ADR-0014).
+    from .account_services import value_position
     from .file_dates import is_stale
     holdings = []
     provider = None
@@ -1338,13 +1341,17 @@ def education_dashboard(request, portfolio_id):
         vf = position.virtual_fund
         if vf and vf.provider:
             provider = vf.provider
+        valuation = value_position(position)
         holdings.append({
             'account_number': position.account_number,
             'fund_name': vf.name if vf else position.symbol,
             'units': position.quantity,
-            'unit_price': position.last_price,
-            'value': position.current_value,
-            'price_as_of': vf.price_as_of if vf else None,
+            'unit_price': (str(valuation.price) if valuation.refreshed
+                           else position.last_price),
+            'value': valuation.value,
+            'value_text': position.current_value,
+            'price_as_of': valuation.priced_as_of,
+            'price_refreshed': valuation.refreshed,
             'as_of': upload.as_of,
             'as_of_stale': is_stale(upload.as_of),
         })
@@ -1651,6 +1658,10 @@ def download_portfolio_csv(request, portfolio_id):
             status.append(f"stale ({row['age_days']} days old)")
         if row['unparsed']:
             status.append("file date not recognized; upload date used")
+        if row.get('priced_as_of'):
+            status.append(
+                f"{'some holdings ' if row['priced_partly'] else ''}priced as of "
+                f"{row['priced_as_of'].isoformat()} (refreshed unit prices)")
         writer.writerow([
             csv_safe(row['account_number']),
             local_date(as_of).isoformat() if as_of else 'no holdings on file',
@@ -2279,6 +2290,8 @@ def modeling_view(request):
         excluded_message = excluded_warning(balance_info['excluded_positions'])
         if excluded_message:
             warnings.append(excluded_message)
+        # Newer 529 prices the balance doesn't use (ADR-0014).
+        warnings.extend(balance_info['price_notes'])
 
         # Validation checks
 
@@ -2441,6 +2454,11 @@ def virtual_funds_view(request):
         providers.append({
             'provider': provider,
             'funds': provider.virtual_funds.all(),
+            # Prices past the change limit that wait for an admin (ADR-0014).
+            # Admins only: the list is derived from every user's holdings.
+            'pending': pending_price_changes(
+                [fund for fund in provider.virtual_funds.all() if fund.is_active])
+                if is_admin else [],
             'can_refresh': can_refresh,
             'minutes_ago': minutes_ago,
             'matrix_categories': matrix_categories,
@@ -2453,6 +2471,7 @@ def virtual_funds_view(request):
         'refresh_summary': refresh_summary,
         'refresh_error': refresh_error,
         'refresh_info': refresh_info,
+        'change_limit_percent': f"{PRICE_CHANGE_LIMIT * 100:.0f}%",
     }
     return render(request, 'glidepath_app/virtual_funds.html', context)
 
@@ -2526,11 +2545,15 @@ def delete_virtual_fund(request, fund_id):
     return redirect('virtual_funds')
 
 
-def _refresh_provider_with_cooldown(provider):
+def _refresh_provider_with_cooldown(provider, is_admin=True, portfolio=None):
     """Run a virtual-fund price refresh, honoring the cooldown.
 
     Returns (level, message) where level is 'info' (throttled), 'error', or
-    'success'. Shared by the admin Virtual Funds page and the 529 dashboard.
+    'success'. Shared by the admin Virtual Funds page and the 529 dashboard;
+    ``is_admin`` picks the wording for prices past the change limit (only an
+    admin can accept them). Admins get the fund names (the list comes from
+    every user's holdings); anyone else gets a generic notice, and only when
+    one of ``portfolio``'s own holdings refuses a new price for the limit.
     last_price_refresh is stamped only when prices were retrieved, so the cooldown
     blocks re-polling without blocking retries of failed/empty fetches.
     """
@@ -2563,7 +2586,27 @@ def _refresh_provider_with_cooldown(provider):
         summary += f" No price for {len(result['not_updated'])} fund(s)."
     if result['unmatched_scraped']:
         summary += f" {len(result['unmatched_scraped'])} scraped row(s) matched no fund."
+    if result.get('undated'):
+        summary += (f" {len(result['undated'])} price(s) had no date, so they don't "
+                    "revalue holdings.")
+    limit = f"{PRICE_CHANGE_LIMIT * 100:.0f}%"
+    if is_admin and result.get('over_limit'):
+        summary += (f" {len(result['over_limit'])} price(s) moved more than {limit} "
+                    "from the imported prices and aren't used yet: "
+                    f"{', '.join(result['over_limit'])}. If they're right, accept them "
+                    "under \"Price changes to accept\" on the Virtual Funds page.")
+    elif portfolio is not None and _holdings_refuse_for_limit(portfolio):
+        summary += (f" A price change over {limit} for your holdings is waiting for an "
+                    "admin to accept it.")
     return ('success', summary)
+
+
+def _holdings_refuse_for_limit(portfolio):
+    """True when one of the portfolio's own 529 holdings refuses the fund's
+    current price only for the change limit (read after the refresh)."""
+    from .account_services import REFUSED_LIMIT, value_position
+    return any(value_position(position).refused == REFUSED_LIMIT
+               for position in member_holdings(portfolio, upload_type='nysaves')['included'])
 
 
 def _provider_for_education_portfolio(portfolio):
@@ -2588,6 +2631,51 @@ def refresh_provider_prices(request, provider_id):
     return redirect('virtual_funds')
 
 
+@admin_required
+@require_POST
+def accept_fund_prices(request):
+    """Accept the selected virtual-fund prices that moved past the change
+    limit (admin only, ADR-0014).
+
+    Each ``accept`` value is ``<fund id>|<unit price>|<price date>`` as the
+    page showed it. A price is accepted only if it is still the fund's stored
+    price (``account_services.accept_fund_price``); nothing is re-fetched.
+    """
+    from datetime import date
+    from decimal import Decimal, InvalidOperation
+
+    accepted, stale = [], 0
+    for value in request.POST.getlist('accept'):
+        try:
+            fund_id, price, day = value.split('|')
+            fund_id = uuid.UUID(fund_id)
+            price, day = Decimal(price), date.fromisoformat(day)
+        except (ValueError, InvalidOperation):
+            stale += 1
+            continue
+        if not price.is_finite():
+            stale += 1
+            continue
+        if accept_fund_price(fund_id, price, day):
+            accepted.append(fund_id)
+        else:
+            stale += 1
+    if accepted:
+        logger.info("Admin user %s accepted prices for virtual fund ids %s",
+                    request.user.pk, ", ".join(str(fund_id) for fund_id in accepted))
+        names = VirtualFund.objects.filter(pk__in=accepted).order_by('name')
+        request.session['vf_refresh_summary'] = (
+            f"Accepted {len(accepted)} price(s): "
+            f"{', '.join(fund.name for fund in names)}. Holdings now use them.")
+    if stale:
+        request.session['vf_refresh_error'] = (
+            f"{stale} price(s) weren't accepted: the price changed since the page "
+            "loaded, or it is dated after today. Review the list again.")
+    if not accepted and not stale:
+        request.session['vf_refresh_info'] = "No prices were selected."
+    return redirect('virtual_funds')
+
+
 @require_POST
 def refresh_education_prices(request, portfolio_id):
     """Refresh 529 prices from the education dashboard.
@@ -2607,7 +2695,7 @@ def refresh_education_prices(request, portfolio_id):
         request.session['edu_refresh_level'] = 'error'
         request.session['edu_refresh_message'] = "No 529 provider found for this portfolio's holdings."
     else:
-        level, message = _refresh_provider_with_cooldown(provider)
+        level, message = _refresh_provider_with_cooldown(provider, is_admin, portfolio)
         request.session['edu_refresh_level'] = level
         request.session['edu_refresh_message'] = message
     return redirect('education_dashboard', portfolio_id=portfolio.id)

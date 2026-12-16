@@ -4,6 +4,7 @@ All fixtures are synthetic.
 """
 
 import json
+from datetime import date
 from decimal import Decimal
 from io import BytesIO
 
@@ -276,7 +277,13 @@ class UnvaluedAnalysisTests(TestCase):
         payload = get_portfolio_analysis(self.pf)
         self.assertEqual(payload["total_value"], 8000.0)
         self.assertIsInstance(payload["total_value"], float)
-        json.dumps(payload["category_details"])  # plain floats, no Decimal
+        # Plain floats, no Decimal. Symbol rows carry their price date
+        # (ADR-0014), which |json_script's encoder writes as an ISO string.
+        def dates_only(value):
+            if isinstance(value, date):
+                return value.isoformat()
+            raise TypeError(type(value).__name__)
+        json.dumps(payload["category_details"], default=dates_only)
         json.dumps(payload["class_breakdown"])
 
     def test_rebalance_notes_the_unvalued_holding(self):
