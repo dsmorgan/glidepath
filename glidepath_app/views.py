@@ -35,7 +35,7 @@ from .ticker_service import query_ticker as query_ticker_service
 from .upload_batch import (
     MAX_BATCH_BYTES, MAX_FILES as MAX_UPLOAD_FILES, import_files as import_upload_files,
 )
-from .account_services import import_fidelity_csv, NYSAVES_UNSTORABLE_SUFFIX, import_etrade_csv, parse_nysaves_csv, ingest_nysaves_rows, replaced_note, get_portfolio_analysis, analyze_portfolio, float_payload, calculate_rebalance_recommendations, describe_unvalued, unvalued_warning, current_uploads, missing_from_newer_exports, sync_accounts, member_holdings, portfolio_membership, excluded_warning, Membership, PRICE_CHANGE_LIMIT, pending_price_changes, accept_fund_price
+from .account_services import import_fidelity_csv, NYSAVES_UNSTORABLE_SUFFIX, import_etrade_csv, parse_nysaves_csv, ingest_nysaves_rows, replaced_note, get_portfolio_analysis, analyze_portfolio, float_payload, calculate_rebalance_recommendations, describe_unvalued, unvalued_warning, current_uploads, missing_from_newer_exports, sync_accounts, member_holdings, portfolio_membership, excluded_warning, Membership, PRICE_CHANGE_LIMIT, pending_price_changes, accept_fund_price, revoke_fund_price, REVOKED, REVOKE_NONE
 from .scraper_service import refresh_virtual_fund_prices
 from .decorators import admin_required
 from . import bookmarklets, import_sources, import_tokens, oidc
@@ -2462,6 +2462,9 @@ def virtual_funds_view(request):
             'pending': pending_price_changes(
                 [fund for fund in provider.virtual_funds.all() if fund.is_active])
                 if is_admin else [],
+            # Admins only, like the pending list (ADR-0014, #199).
+            'accepted': [fund for fund in provider.virtual_funds.all()
+                         if fund.accepted_unit_price is not None] if is_admin else [],
             'can_refresh': can_refresh,
             'minutes_ago': minutes_ago,
             'matrix_categories': matrix_categories,
@@ -2676,6 +2679,56 @@ def accept_fund_prices(request):
             "loaded, or it is dated after today. Review the list again.")
     if not accepted and not stale:
         request.session['vf_refresh_info'] = "No prices were selected."
+    return redirect('virtual_funds')
+
+
+@admin_required
+@require_POST
+def revoke_fund_prices(request):
+    """Revoke an admin's acceptance of a virtual-fund price (admin only,
+    ADR-0014, #199), so holdings check newer prices against their imported
+    prices again.
+
+    Each ``revoke`` value is ``<fund id>|<accepted price>|<accepted date>`` as
+    the page showed it. An acceptance is revoked only if it is still the
+    fund's stored one (``account_services.revoke_fund_price``).
+    """
+    from datetime import date
+    from decimal import Decimal, InvalidOperation
+
+    revoked, stale, none = [], 0, 0
+    for value in request.POST.getlist('revoke'):
+        try:
+            fund_id, price, day = value.split('|')
+            fund_id = uuid.UUID(fund_id)
+            price, day = Decimal(price), date.fromisoformat(day)
+        except (ValueError, InvalidOperation):
+            stale += 1
+            continue
+        if not price.is_finite():
+            stale += 1
+            continue
+        result = revoke_fund_price(fund_id, price, day)
+        if result == REVOKED:
+            revoked.append(fund_id)
+        elif result == REVOKE_NONE:
+            none += 1
+        else:
+            stale += 1
+    if revoked:
+        logger.info("Admin user %s revoked accepted prices for virtual fund ids %s",
+                    request.user.pk, ", ".join(str(fund_id) for fund_id in revoked))
+        names = VirtualFund.objects.filter(pk__in=revoked).order_by('name')
+        request.session['vf_refresh_summary'] = (
+            f"Revoked {len(revoked)} accepted price(s): "
+            f"{', '.join(fund.name for fund in names)}. Holdings check newer prices "
+            f"against their imported prices again.")
+    if stale:
+        request.session['vf_refresh_error'] = (
+            f"{stale} acceptance(s) weren't revoked: the accepted price changed since "
+            "the page loaded. Review the list again.")
+    if none or not (revoked or stale):
+        request.session['vf_refresh_info'] = "There was no accepted price to revoke."
     return redirect('virtual_funds')
 
 

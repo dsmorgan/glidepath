@@ -1016,6 +1016,35 @@ def accept_fund_price(fund_id, price, price_as_of, now=None) -> bool:
     return True
 
 
+REVOKED = 'revoked'
+REVOKE_NONE = 'none'
+REVOKE_STALE = 'stale'
+
+
+def revoke_fund_price(fund_id, price, price_as_of) -> str:
+    """Revoke an admin's acceptance of a virtual fund's unit price (admin
+    only; the caller checks), so holdings check newer prices against their
+    imported prices again (ADR-0014, #199).
+
+    Revokes only when ``price`` and ``price_as_of`` are still the fund's
+    accepted price, so a page shown before another acceptance can't revoke
+    one the admin never saw. Returns ``REVOKED``, ``REVOKE_NONE`` (no such
+    fund, or it has no acceptance) or ``REVOKE_STALE``."""
+    with transaction.atomic():
+        fund = VirtualFund.objects.filter(pk=fund_id).first()
+        if fund is None or fund.accepted_unit_price is None:
+            return REVOKE_NONE
+        if (price is None or fund.accepted_unit_price != price
+                or fund.accepted_price_as_of != price_as_of):
+            return REVOKE_STALE
+        fund.accepted_unit_price = None
+        fund.accepted_price_as_of = None
+        fund.price_accepted_at = None
+        fund.save(update_fields=['accepted_unit_price', 'accepted_price_as_of',
+                                 'price_accepted_at'])
+    return REVOKED
+
+
 def resolve_position_asset_categories(position) -> list:
     """Resolve an AccountPosition to its asset-category contributions.
 

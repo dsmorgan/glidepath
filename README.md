@@ -727,7 +727,8 @@ date, dated after today, or more than 25% away from the imported price
 doesn't revalue anything; the last two show a warning. If a price really
 moved more than 25%, an admin accepts it under "Price changes to accept" on
 the Virtual Funds page; the refresh messages and the nightly job's output name
-the funds that wait. Brokerage holdings keep the values from their last
+the funds that wait. An admin can revoke an accepted price under "Accepted
+prices" on the same page. Brokerage holdings keep the values from their last
 export.
 
 Job times follow Django's `TIME_ZONE` setting, which is `America/New_York`
