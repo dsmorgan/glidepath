@@ -2727,7 +2727,7 @@ def revoke_fund_prices(request):
         request.session['vf_refresh_error'] = (
             f"{stale} acceptance(s) weren't revoked: the accepted price changed since "
             "the page loaded. Review the list again.")
-    if none or not (revoked or stale):
+    if not revoked and (none or not stale):
         request.session['vf_refresh_info'] = "There was no accepted price to revoke."
     return redirect('virtual_funds')
 

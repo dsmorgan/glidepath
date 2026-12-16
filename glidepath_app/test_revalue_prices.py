@@ -883,6 +883,32 @@ class PriceOverrideTests(RevalueTestCase):
         self.growth.refresh_from_db()
         self.assertEqual(self.growth.accepted_unit_price, Decimal("40.00"))
 
+    def test_revoke_with_a_corrected_same_day_price_is_refused(self):
+        """A page loaded before the feed corrected a price on the same date (and
+        an admin accepted the correction) doesn't revoke the new acceptance."""
+        self._refresh({GROWTH: "30.00"}, days_ago=3)
+        self._accept_growth()
+        shown = self._revoke_value(self.growth)
+        self._refresh({GROWTH: "40.00"}, days_ago=3)
+        self.growth.refresh_from_db()
+        self.client.post(reverse("accept_fund_prices"),
+                         {"accept": [self._accept_value(self.growth)]})
+        self.growth.refresh_from_db()
+        self.assertEqual(self.growth.accepted_unit_price, Decimal("40.00"))
+        self.assertIn(f"|{self.growth.accepted_price_as_of.isoformat()}", shown)
+        self.client.post(reverse("revoke_fund_prices"), {"revoke": [shown]})
+        self.growth.refresh_from_db()
+        self.assertEqual(self.growth.accepted_unit_price, Decimal("40.00"))
+
+    def test_mixed_revoke_shows_no_nothing_to_revoke_message(self):
+        self._refresh({GROWTH: "30.00"})
+        self._accept_growth()
+        value = self._revoke_value(self.growth)
+        self.client.post(reverse("revoke_fund_prices"), {"revoke": [value, value]})
+        page = self.client.get(reverse("virtual_funds"))
+        self.assertContains(page, "Revoked 1 accepted price(s)")
+        self.assertNotContains(page, "There was no accepted price to revoke.")
+
     def test_malformed_revoke_values_never_500(self):
         self._refresh({GROWTH: "30.00"})
         self._accept_growth()
@@ -955,6 +981,7 @@ class PriceOverrideTests(RevalueTestCase):
         self.assertContains(page, " ET</td>")
         self.assertContains(page, 'name="revoke"')
         self.assertContains(page, "data-confirm=")
+        self.assertContains(page, "form[data-confirm]")  # the script that asks
         self.assertNotRegex(page.content.decode(), r"<form[^>]*\son[a-z]+=[^>]*revoke")
         viewer = User.objects.create(username="rv-viewer", email="rvv@example.com")
         for user in (viewer, self.user):
