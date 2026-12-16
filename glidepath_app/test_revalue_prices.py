@@ -592,12 +592,24 @@ class PriceOverrideTests(RevalueTestCase):
         self.client.force_login(self.admin)
         self.client.post(reverse("accept_fund_prices"),
                          {"accept": [self._accept_value(self.growth)]})
-        # A price dated before the accepted one doesn't use it.
-        self._price(self.growth, "30.00", days_ago=5)
+        # _price saves the whole fund: reload it so the acceptance stays.
+        self.growth.refresh_from_db()
+        self.assertEqual(self.growth.accepted_unit_price, Decimal("30.00"))
+        # A price dated before the accepted one doesn't use it, though it is
+        # within 25% of it (and the holdings predate both).
+        self._price(self.growth, "31.00", days_ago=5)
         self.assertEqual(value_position(self._position()).source, PRICE_IMPORTED)
-        # Holdings imported after the accepted price check their own price.
+        # A later price within 25% of the accepted one does (the control).
+        self.growth.refresh_from_db()
+        self._price(self.growth, "31.00", days_ago=1)
+        self.assertEqual(value_position(self._position()).source, PRICE_REFRESHED)
+        # Holdings imported after the accepted price check their own price:
+        # 30.00 is 40% below the imported 50.00 and equal to the accepted one.
         upload = self._import([("NYS-1", GROWTH, "10", "50.00", "")], held_days_ago=2)
+        self.growth.refresh_from_db()
         self._price(self.growth, "30.00", days_ago=1)
+        self.growth.refresh_from_db()
+        self.assertEqual(self.growth.accepted_unit_price, Decimal("30.00"))
         position = (AccountPosition.objects.select_related("upload", "virtual_fund")
                     .get(upload=upload, symbol=GROWTH_SLUG))
         self.assertEqual(value_position(position).source, PRICE_IMPORTED)
@@ -613,13 +625,34 @@ class PriceOverrideTests(RevalueTestCase):
         self.assertIsNone(self.growth.price_accepted_at)
         page = self.client.get(reverse("virtual_funds"))
         self.assertContains(page, "1 price(s) weren&#x27;t accepted: the price changed")
-        # Malformed values are refused the same way, never a 500.
-        for bad in ("x", f"{self.growth.id}|NaN|2026-01-01", f"{self.growth.id}|sNaN|x",
-                    f"not-a-uuid|30|{timezone.localdate().isoformat()}"):
+        # The shown price with another date is refused too.
+        self.growth.refresh_from_db()
+        older = (self.growth.price_as_of - timedelta(days=1)).isoformat()
+        self.client.post(reverse("accept_fund_prices"),
+                         {"accept": [f"{self.growth.id}|{self.growth.unit_price}|{older}"]})
+        self.growth.refresh_from_db()
+        self.assertIsNone(self.growth.accepted_unit_price)
+        # Malformed values are refused the same way, never a 500, also with
+        # a valid date.
+        day = self.growth.price_as_of.isoformat()
+        for bad in ("x", f"{self.growth.id}|sNaN|x",
+                    f"not-a-uuid|30|{day}",
+                    *(f"{self.growth.id}|{price}|{day}"
+                      for price in ("NaN", "sNaN", "Infinity", "-Infinity", "0", "-5"))):
             response = self.client.post(reverse("accept_fund_prices"), {"accept": [bad]})
             self.assertEqual(response.status_code, 302, bad)
         self.growth.refresh_from_db()
         self.assertIsNone(self.growth.accepted_unit_price)
+
+    def test_zero_stored_price_is_not_accepted(self):
+        self._price(self.growth, "0", days_ago=1)
+        self.client.force_login(self.admin)
+        self.client.post(reverse("accept_fund_prices"),
+                         {"accept": [self._accept_value(self.growth)]})
+        self.growth.refresh_from_db()
+        self.assertIsNone(self.growth.accepted_unit_price)
+        self.assertContains(self.client.get(reverse("virtual_funds")),
+                            "1 price(s) weren&#x27;t accepted")
 
     def test_non_admin_post_is_forbidden(self):
         self._refresh({GROWTH: "30.00"})
@@ -677,6 +710,42 @@ class PriceOverrideTests(RevalueTestCase):
         self.assertContains(page, "updated 2 of 2 scraped fund(s).")
         self.assertNotContains(page, "waiting for an admin")
         self.assertNotContains(page, GROWTH)
+
+    def test_owner_within_limit_gets_no_notice_when_others_refuse(self):
+        """Another holder (self.user, 20.00 ten days ago) refuses 30.00, but the
+        owner's own holding (29.50 two days ago) uses it: no notice."""
+        owner = User.objects.create(username="rv-owner", email="rvw@example.com")
+        text = ("Account Number,Account Name,Portfolio Name,Units,Unit Price,Current Value\n"
+                f"NYS-7,Kid C,{GROWTH},10,29.50,\n")
+        upload = parse_nysaves_csv(_csv(text), owner, "n.csv")["upload"]
+        AccountUpload.objects.filter(pk=upload.pk).update(as_of=_days_ago(2))
+        year = current_calendar_year()
+        pf = Portfolio.objects.create(
+            user=owner, name="own", account_type="education", year_born=year - 8,
+            enrollment_age=18, retirement_age=65, annual_withdrawal=Decimal("1000"),
+            return_assumption=Decimal("5"))
+        PortfolioItem.objects.create(portfolio=pf, account_number="NYS-7", symbol=GROWTH_SLUG)
+        self.client.force_login(owner)
+        day = timezone.localdate() - timedelta(days=1)
+        feed = {GROWTH: (Decimal("30.00"), day)}
+        with mock.patch.dict(scraper_service.SCRAPERS, {"nysaves": lambda p: feed}):
+            self.client.post(reverse("refresh_education_prices", args=[pf.id]))
+        self.assertIn(GROWTH_SLUG, self._pending())  # self.user's holding refuses it
+        page = self.client.get(reverse("education_dashboard", args=[pf.id]))
+        self.assertContains(page, "updated 1 of 1 scraped fund(s).")
+        self.assertNotContains(page, "waiting for an admin")
+        self.assertContains(page, "$300.00")
+
+    def test_accepted_marker_is_for_admins_only(self):
+        self._refresh({GROWTH: "30.00"})
+        self.client.force_login(self.admin)
+        self.client.post(reverse("accept_fund_prices"),
+                         {"accept": [self._accept_value(self.growth)]})
+        self.assertContains(self.client.get(reverse("virtual_funds")),
+                            "(accepted by an admin)")
+        self.client.force_login(self.user)
+        self.assertNotContains(self.client.get(reverse("virtual_funds")),
+                               "(accepted by an admin)")
 
     def test_non_admin_virtual_funds_page_shows_no_pending_details(self):
         self._refresh({GROWTH: "30.00"})

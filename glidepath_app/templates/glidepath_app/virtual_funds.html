@@ -118,7 +118,7 @@
                             <td class="px-4 py-2 text-sm text-gray-900">{{ fund.name }}</td>
                             <td class="px-4 py-2 text-sm text-gray-500">{{ fund.slug }}</td>
                             <td class="px-4 py-2 text-sm text-gray-900 text-right">{% if fund.unit_price is not None %}{{ fund.unit_price }}{% else %}&mdash;{% endif %}</td>
-                            <td class="px-4 py-2 text-sm text-gray-500">{% if fund.price_as_of %}{{ fund.price_as_of }}{% if fund.price_accepted %} <span class="text-xs text-indigo-500">(accepted by an admin)</span>{% endif %}{% elif fund.unit_price is not None %}no date{% else %}&mdash;{% endif %}</td>
+                            <td class="px-4 py-2 text-sm text-gray-500">{% if fund.price_as_of %}{{ fund.price_as_of }}{% if is_admin and fund.price_accepted %} <span class="text-xs text-indigo-500">(accepted by an admin)</span>{% endif %}{% elif fund.unit_price is not None %}no date{% else %}&mdash;{% endif %}</td>
                             <td class="px-4 py-2 text-sm text-center">{% if fund.is_active %}<span class="text-green-600">Yes</span>{% else %}<span class="text-gray-400">No</span>{% endif %}</td>
                             {% if is_admin %}
                             <td class="px-4 py-2 text-right text-sm space-x-2 whitespace-nowrap">

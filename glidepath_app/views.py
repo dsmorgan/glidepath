@@ -2530,15 +2530,15 @@ def delete_virtual_fund(request, fund_id):
     return redirect('virtual_funds')
 
 
-def _refresh_provider_with_cooldown(provider, is_admin=True, own_funds=None):
+def _refresh_provider_with_cooldown(provider, is_admin=True, portfolio=None):
     """Run a virtual-fund price refresh, honoring the cooldown.
 
     Returns (level, message) where level is 'info' (throttled), 'error', or
     'success'. Shared by the admin Virtual Funds page and the 529 dashboard;
     ``is_admin`` picks the wording for prices past the change limit (only an
-    admin can accept them). Admins get the fund names; anyone else gets a
-    generic notice, and only when one of ``own_funds`` (fund names their
-    portfolio holds) waits, since the list comes from every user's holdings.
+    admin can accept them). Admins get the fund names (the list comes from
+    every user's holdings); anyone else gets a generic notice, and only when
+    one of ``portfolio``'s own holdings refuses a new price for the limit.
     last_price_refresh is stamped only when prices were retrieved, so the cooldown
     blocks re-polling without blocking retries of failed/empty fetches.
     """
@@ -2580,10 +2580,18 @@ def _refresh_provider_with_cooldown(provider, is_admin=True, own_funds=None):
                     "from the imported prices and aren't used yet: "
                     f"{', '.join(result['over_limit'])}. If they're right, accept them "
                     "under \"Price changes to accept\" on the Virtual Funds page.")
-    elif set(result.get('over_limit', [])) & set(own_funds or ()):
+    elif portfolio is not None and _holdings_refuse_for_limit(portfolio):
         summary += (f" A price change over {limit} for your holdings is waiting for an "
                     "admin to accept it.")
     return ('success', summary)
+
+
+def _holdings_refuse_for_limit(portfolio):
+    """True when one of the portfolio's own 529 holdings refuses the fund's
+    current price only for the change limit (read after the refresh)."""
+    from .account_services import REFUSED_LIMIT, value_position
+    return any(value_position(position).refused == REFUSED_LIMIT
+               for position in member_holdings(portfolio, upload_type='nysaves')['included'])
 
 
 def _provider_for_education_portfolio(portfolio):
@@ -2672,10 +2680,7 @@ def refresh_education_prices(request, portfolio_id):
         request.session['edu_refresh_level'] = 'error'
         request.session['edu_refresh_message'] = "No 529 provider found for this portfolio's holdings."
     else:
-        own_funds = {position.virtual_fund.name for position
-                     in member_holdings(portfolio, upload_type='nysaves')['included']
-                     if position.virtual_fund}
-        level, message = _refresh_provider_with_cooldown(provider, is_admin, own_funds)
+        level, message = _refresh_provider_with_cooldown(provider, is_admin, portfolio)
         request.session['edu_refresh_level'] = level
         request.session['edu_refresh_message'] = message
     return redirect('education_dashboard', portfolio_id=portfolio.id)

@@ -951,12 +951,14 @@ def accept_fund_price(fund_id, price, price_as_of, now=None) -> bool:
     only; the caller checks). Accepts only when ``price`` and ``price_as_of``
     are still the fund's stored price, so a page shown before a refresh can't
     accept a price the admin never saw, and only for a dated price no later
-    than today. Returns True when accepted."""
-    if price is None or price_as_of is None or price_as_of > timezone.localdate():
+    than today and above zero. Returns True when accepted."""
+    if (price is None or price <= 0 or price_as_of is None
+            or price_as_of > timezone.localdate()):
         return False
     with transaction.atomic():
         fund = VirtualFund.objects.filter(pk=fund_id).first()
-        if fund is None or fund.unit_price != price or fund.price_as_of != price_as_of:
+        if (fund is None or fund.unit_price is None or fund.unit_price <= 0
+                or fund.unit_price != price or fund.price_as_of != price_as_of):
             return False
         fund.accepted_unit_price = fund.unit_price
         fund.accepted_price_as_of = fund.price_as_of

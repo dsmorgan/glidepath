@@ -46,17 +46,17 @@ looks plausible. Otherwise it is the imported value.**
     gives both prices and dates. When the import is more than 90 days
     older than the price (`PRICE_GAP_REIMPORT_DAYS`), a move that large may
     be real, so the warning asks for a re-import instead.
-- An admin can override the 25% bound. The Virtual Funds page lists each
-  fund whose current price some holding refuses only for the bound.
-  Accepting selected prices records the shown price on the fund
+- An admin can override the 25% bound. The Virtual Funds page lists funds
+  whose current price some holding refuses only for the bound. Accepting
+  selected prices records the shown price on the fund
   (`accepted_unit_price`, `accepted_price_as_of`), and only if it is still
   the fund's price, so a refresh after the page loaded accepts nothing.
   Holdings imported before that date then use a price within 25% of the
-  accepted one, so the next refresh doesn't refuse again. Future-dated and
-  undated prices can't be accepted. The list draws on every user's
+  accepted one. Future-dated and undated prices can't be accepted, and an
+  acceptance can't be revoked yet (#199). The list draws on every user's
   holdings, so only admins see it; the admin refresh and the nightly job
-  name the funds that wait, and a 529 owner's refresh only says a change
-  to their own holdings waits for an admin.
+  name the waiting funds. A 529 owner's refresh says a change waits for an
+  admin only when one of the owner's own holdings refuses a price.
 - A feed row without a price date stores no date (it never becomes
   today's), so it can't revalue anything.
 - Real tickers keep their imported value. Revaluing them needs a stored
@@ -73,8 +73,8 @@ looks plausible. Otherwise it is the imported value.**
 - Freshness still follows ADR-0012: the stale flag goes by the holdings
   date. A fresh price doesn't make old units current, because units change
   with contributions, withdrawals, and exchanges.
-- Money stays Decimal; units x price is exact, and rounding half up to
-  cents happens where the analysis already rounds and at display.
+- Money stays Decimal; units x price is exact, rounded half up to cents
+  only where the analysis already rounds and at display.
 - Page views make no network calls. Prices come only from the refresh
   button and the scheduled job.
 
