@@ -40,49 +40,26 @@ Only uploads whose as-of date falls in the target year (through January of
 the next year) qualify: an account whose newest upload is older than that — e.g. closed or
 transferred — is skipped with a notice instead of being snapshotted at a
 stale value that would then stick forever.
+
+The rules live in ``glidepath_app.year_end_capture``, which the History
+page's capture action (#132) shares; this command prints each account's plan
+and records it.
 """
-from datetime import date, datetime
-from decimal import Decimal
+from datetime import date
 
 from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
 from django.db import transaction
 
-from glidepath_app.account_services import (
-    is_pending_activity_symbol, missing_from_newer_exports, missing_note,
+from glidepath_app import year_end_capture as capture
+from glidepath_app.account_services import missing_note
+from glidepath_app.models import User
+# Re-exported: the scheduler and tests read these from this module.
+from glidepath_app.year_end_capture import (  # noqa: F401
+    MAX_GAP_DAYS, WINDOW_FIRST_DAY, WINDOW_LAST_DAY, by_closeness, gap_days,
+    year_window as _year_window,
 )
-from glidepath_app.models import (
-    AccountPosition, AccountUpload, HistoricalValue, User,
-)
-
-# A year-end value taken from an upload further than this from midnight on
-# January 1 gets a warning: markets can move a lot in a week.
-MAX_GAP_DAYS = 7
-# The scheduler runs the capture on these January days. Runs before the last
-# day wait for an upload within MAX_GAP_DAYS; the last day takes the best.
-WINDOW_FIRST_DAY = 8
-WINDOW_LAST_DAY = 21
-
-
-def _year_window(year: int):
-    """(start, year_end, end) of upload as-of datetimes considered for the year's
-    Dec-31 value: [start, end) covers the year itself plus January of the next
-    year, and ``year_end`` is midnight on January 1 between them."""
-    start = datetime(year, 1, 1)
-    year_end = datetime(year + 1, 1, 1)
-    end = datetime(year + 1, 2, 1)
-    start, year_end, end = (timezone.make_aware(d) for d in (start, year_end, end))
-    return start, year_end, end
-
-
-def by_closeness(uploads, year_end):
-    """``uploads`` sorted from closest to midnight on January 1 to furthest.
-    On a tie the December upload comes first."""
-    def key(upload):
-        delta = upload.as_of - year_end
-        return (abs(delta.total_seconds()), delta.total_seconds() >= 0)
-    return sorted(uploads, key=key)
 
 
 def _mask(account_number: str) -> str:
@@ -95,10 +72,6 @@ def _mask(account_number: str) -> str:
 
 def _today() -> date:
     return timezone.localdate()
-
-
-def gap_days(upload, year_end) -> float:
-    return abs((upload.as_of - year_end).total_seconds()) / 86400
 
 
 class Command(BaseCommand):
@@ -135,140 +108,49 @@ class Command(BaseCommand):
                  "before holding values existed); record nothing else.",
         )
 
-    def account_total(self, user, account_number, upload, quiet=False):
-        """The account's total in ``upload``, or None when it has no usable
-        value: a warning for unparseable values, a note for a total of zero
-        or less (counted in the summary). ``quiet`` drops both."""
-        total = Decimal("0")
-        unparseable = 0
-        for position in AccountPosition.objects.filter(
-                upload=upload, account_number=account_number):
-            parsed = position.current_value_decimal  # parsed at import
-            if parsed is None and (position.current_value or "").strip():
-                unparseable += 1  # junk like '--' or 'n/a', not just blank
+    def print_passed_over(self, user, plan):
+        """One line per upload passed over for its total: a warning for
+        unparseable values, a note (counted in the summary) for a total of
+        zero or less."""
+        for skipped in plan.passed_over:
+            if skipped.unparseable:
+                self.stdout.write(self.style.WARNING(
+                    f"  user {user.id} {_mask(plan.account_number)}: "
+                    f"{skipped.unparseable} position(s) in upload "
+                    f"{skipped.upload.id} have unparseable values — not using "
+                    f"that upload rather than recording an understated total."
+                ))
             else:
-                total += parsed or Decimal("0")
-        if unparseable:
-            if quiet:
-                return None
-            self.stdout.write(self.style.WARNING(
-                f"  user {user.id} {_mask(account_number)}: {unparseable} "
-                f"position(s) in upload {upload.id} have unparseable values — "
-                f"not using that upload rather than recording an understated "
-                f"total."
-            ))
-            return None
-        if total <= 0:
-            if quiet:
-                return None
-            self.nonpositive += 1
-            self.stdout.write(
-                f"  user {user.id} {_mask(account_number)}: upload {upload.id} "
-                f"totals zero or less for the account — not using that upload."
-            )
-            return None
-        return total
+                self.nonpositive += 1
+                self.stdout.write(
+                    f"  user {user.id} {_mask(plan.account_number)}: upload "
+                    f"{skipped.upload.id} totals zero or less for the account — "
+                    f"not using that upload."
+                )
 
-    def holding_totals(self, account_number, upload) -> dict:
-        """{symbol: Decimal} for the account's positions in ``upload`` whose
-        symbol totals more than zero. Several rows for one symbol add up.
-        Blank symbols and pending activity (not a holding) are left out."""
-        totals = {}
-        for position in AccountPosition.objects.filter(
-                upload=upload, account_number=account_number):
-            symbol = (position.symbol or "").strip()
-            if not symbol or is_pending_activity_symbol(symbol):
-                continue
-            totals[symbol] = totals.get(symbol, Decimal("0")) + (
-                position.current_value_decimal or Decimal("0"))
-        return {s: v for s, v in totals.items() if v > 0}
-
-    def record_holdings(self, user, year, account_number, upload, total) -> int:
-        """Create the missing holding entries for the account from ``upload``;
-        returns how many were created. Never overwrites an entry. When it
-        creates any, says by how much the upload's holdings fall short of (or
-        exceed) the account ``total``."""
-        holdings = self.holding_totals(account_number, upload)
-        existing = self.existing_holdings(user, year, account_number)
-        differing = sum(1 for symbol, value in existing.items()
-                        if symbol in holdings
-                        and holdings[symbol].quantize(Decimal("0.01")) != value)
-        if differing:
+    def print_holdings(self, user, year, plan, added):
+        """Existing holding values that differ from the upload (kept), and
+        by how much the upload's holdings fall short of (or exceed) the
+        account total when any were added."""
+        if plan.differing:
             self.stdout.write(
-                f"  user {user.id} {year} {_mask(account_number)}: {differing} "
-                f"existing holding value(s) differ from upload {upload.id}; "
-                f"kept them."
+                f"  user {user.id} {year} {_mask(plan.account_number)}: "
+                f"{plan.differing} existing holding value(s) differ from upload "
+                f"{plan.upload.id}; kept them."
             )
-        rows = [
-            HistoricalValue(user=user, year=year, account_number=account_number,
-                            symbol=symbol, value=value.quantize(Decimal("0.01")))
-            for symbol, value in holdings.items()
-            if symbol not in existing
-        ]
-        HistoricalValue.objects.bulk_create(rows)
-        difference = (total - sum(holdings.values(), Decimal("0"))).quantize(Decimal("0.01"))
-        if rows and difference:
+        if added and plan.difference:
             self.stdout.write(
-                f"  user {user.id} {year} {_mask(account_number)}: holding values "
-                f"differ from the account value by {difference} (pending "
+                f"  user {user.id} {year} {_mask(plan.account_number)}: holding values "
+                f"differ from the account value by {plan.difference} (pending "
                 f"activity, blank symbols, or holdings of zero or less)."
             )
-        return len(rows)
-
-    @staticmethod
-    def existing_holdings(user, year, account_number) -> dict:
-        return dict(HistoricalValue.objects.filter(
-            user=user, year=year, account_number=account_number,
-        ).exclude(symbol="").values_list("symbol", "value"))
-
-    def _holdings_only(self, user, year, account_number, candidates,
-                       year_end, window_end) -> int:
-        """Holding entries for an account that already has its account entry,
-        from the closest usable upload if it is within MAX_GAP_DAYS of the
-        year end and no newer export left the account out. Once the account
-        has holding entries, only an upload whose total matches the recorded
-        account value may add more, so one year's holdings never mix two
-        uploads. Returns how many were created."""
-        recorded = HistoricalValue.objects.get(
-            user=user, year=year, account_number=account_number, symbol="").value
-        existing = self.existing_holdings(user, year, account_number)
-        for upload in candidates:
-            if gap_days(upload, year_end) > MAX_GAP_DAYS:
-                return 0
-            total = self.account_total(user, account_number, upload, quiet=True)
-            if total is None:
-                continue
-            if missing_from_newer_exports(
-                    user, {account_number: upload}, before=window_end
-            ).get(account_number) is not None:
-                return 0
-            if not set(self.holding_totals(account_number, upload)) - set(existing):
-                return 0  # nothing to add
-            if existing and abs(total - recorded) > Decimal("0.01"):
-                self.stdout.write(
-                    f"  user {user.id} {year} {_mask(account_number)}: upload "
-                    f"{upload.id} totals differ from the recorded account value; "
-                    f"not adding its holdings to the existing ones."
-                )
-                return 0
-            added = self.record_holdings(user, year, account_number, upload, total)
-            if added:
-                self.stdout.write(
-                    f"  user {user.id} {year} {_mask(account_number)}: account "
-                    f"value already recorded; added {added} holding value(s) "
-                    f"(upload {upload.id} of "
-                    f"{timezone.localtime(upload.as_of):%Y-%m-%d})"
-                )
-            return added
-        return 0
 
     def handle(self, *args, **options):
         today = _today()
         explicit_year = options["year"] is not None
         year = options["year"] or (today.year - 1)
         final = (options["final"] or explicit_year
-                 or today >= date(year + 1, 1, WINDOW_LAST_DAY))
-        window_start, year_end, window_end = _year_window(year)
+                 or not capture.waiting_rule_applies(year, today))
         users = User.objects.filter(disabled=False)
         if options["username"]:
             users = users.filter(username=options["username"])
@@ -278,106 +160,92 @@ class Command(BaseCommand):
         self.nonpositive = 0
         far = []
         for user in users:
-            # order_by() clears Meta.ordering, whose columns would otherwise
-            # make DISTINCT return one row per position.
-            account_numbers = (
-                AccountPosition.objects.filter(upload__user=user)
-                .values_list("account_number", flat=True).order_by().distinct()
-            )
-            for account_number in account_numbers:
-                recorded = HistoricalValue.objects.filter(
-                    user=user, year=year, account_number=account_number)
-                has_value = recorded.filter(symbol="").exists()
-                if options["holdings_only"] and not has_value:
+            for account_number in capture.account_numbers(user):
+                plan = capture.plan_account(
+                    user, year, account_number, take_far=final,
+                    take_left_out=options["final"],
+                    holdings_only=options["holdings_only"])
+                if plan is None:
                     continue
-                candidates = by_closeness(
-                    AccountUpload.objects.filter(
-                        user=user,
-                        positions__account_number=account_number,
-                        as_of__gte=window_start,
-                        as_of__lt=window_end,
-                    ).distinct(),
-                    year_end,
-                )
-                if has_value:
+                masked = _mask(account_number)
+                if plan.status in (capture.EXISTING, capture.TOP_UP):
                     # The account entry exists (a manual backfill, or a
                     # capture from before holding entries): add the missing
                     # holding entries only from a close upload no newer
                     # export left out, and stay quiet otherwise.
-                    added = self._holdings_only(user, year, account_number,
-                                                candidates, year_end, window_end)
-                    if added:
-                        holdings_only += 1
-                        holdings_created += added
-                    else:
+                    if plan.totals_differ:
+                        self.stdout.write(
+                            f"  user {user.id} {year} {masked}: upload "
+                            f"{plan.upload.id} totals differ from the recorded account value; "
+                            f"not adding its holdings to the existing ones."
+                        )
+                    if plan.status == capture.EXISTING:
                         skipped += 1
+                        continue
+                    with transaction.atomic():
+                        added = capture.write(user, year, plan)
+                    self.print_holdings(user, year, plan, added)
+                    self.stdout.write(
+                        f"  user {user.id} {year} {masked}: account "
+                        f"value already recorded; added {added} holding value(s) "
+                        f"(upload {plan.upload.id} of "
+                        f"{timezone.localtime(plan.upload.as_of):%Y-%m-%d})"
+                    )
+                    holdings_only += 1
+                    holdings_created += added
                     continue
-                if not candidates:
+                if plan.status == capture.NO_UPLOAD:
                     stale += 1
                     self.stdout.write(
-                        f"  user {user.id} {_mask(account_number)}: no upload in "
+                        f"  user {user.id} {masked}: no upload in "
                         f"{year} window — skipped (closed account or backfill "
                         f"needed manually)."
                     )
                     continue
-                chosen = total = None
-                for upload in candidates:
-                    total = self.account_total(user, account_number, upload)
-                    if total is not None:
-                        chosen = upload
-                        break
-                if chosen is None:
+                self.print_passed_over(user, plan)
+                if plan.status == capture.UNUSABLE:
                     unusable += 1
                     self.stdout.write(self.style.WARNING(
-                        f"  user {user.id} {_mask(account_number)}: none of its "
-                        f"{len(candidates)} upload(s) in the {year} window has "
+                        f"  user {user.id} {masked}: none of its "
+                        f"{plan.candidates} upload(s) in the {year} window has "
                         f"a usable value — enter the year-end value manually "
                         f"on the History page."
                     ))
                     continue
-                # A newer export of the same institution (within the window)
-                # that no longer lists the account: closed or rolled over, so
-                # its last value may also be counted in another account.
-                left_out = missing_from_newer_exports(
-                    user, {account_number: chosen}, before=window_end
-                ).get(account_number)
-                if left_out is not None and not options["final"]:
+                if plan.status == capture.LEFT_OUT:
                     missing += 1
                     self.stdout.write(self.style.WARNING(
-                        f"  user {user.id} {_mask(account_number)}: "
-                        f"{missing_note(left_out)} — skipped (closed or rolled "
+                        f"  user {user.id} {masked}: "
+                        f"{missing_note(plan.left_out)} — skipped (closed or rolled "
                         f"over?). Enter its value on the History page, or "
                         f"rerun with --final to record it."
                     ))
                     continue
-                gap = gap_days(chosen, year_end)
-                if gap > MAX_GAP_DAYS and not final:
+                gap = plan.gap
+                if plan.status == capture.WAITING:
                     waiting += 1
                     self.stdout.write(
-                        f"  user {user.id} {_mask(account_number)}: closest upload "
-                        f"({timezone.localtime(chosen.as_of):%Y-%m-%d}) is {gap:.1f} days "
+                        f"  user {user.id} {masked}: closest upload "
+                        f"({timezone.localtime(plan.upload.as_of):%Y-%m-%d}) is {gap:.1f} days "
                         f"from the year end; waiting for a closer upload (the "
                         f"January {WINDOW_LAST_DAY} run records the best one)."
                     )
                     continue
                 with transaction.atomic():
-                    HistoricalValue.objects.create(
-                        user=user, year=year, account_number=account_number,
-                        value=total.quantize(Decimal("0.01")),
-                    )
-                    added = self.record_holdings(user, year, account_number, chosen, total)
+                    added = capture.write(user, year, plan)
+                self.print_holdings(user, year, plan, added)
                 created += 1
                 holdings_created += added
                 self.stdout.write(
-                    f"  user {user.id} {year} {_mask(account_number)}: recorded "
-                    f"(upload of {timezone.localtime(chosen.as_of):%Y-%m-%d}, "
+                    f"  user {user.id} {year} {masked}: recorded "
+                    f"(upload of {timezone.localtime(plan.upload.as_of):%Y-%m-%d}, "
                     f"{gap:.1f} days from the year end) with {added} holding "
                     f"value(s)"
                 )
-                if gap > MAX_GAP_DAYS:
-                    far.append(f"user {user.id} {_mask(account_number)} ({gap:.1f} days)")
+                if plan.far:
+                    far.append(f"user {user.id} {masked} ({gap:.1f} days)")
                     self.stdout.write(self.style.WARNING(
-                        f"  user {user.id} {year} {_mask(account_number)}: the closest "
+                        f"  user {user.id} {year} {masked}: the closest "
                         f"upload is {gap:.1f} days from the year end, so "
                         f"this value may differ from the real year-end value. "
                         f"Correct it on the History page if needed."

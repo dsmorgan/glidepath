@@ -184,9 +184,20 @@ def year_end_prompt_year(user, accounts, now):
     ).values_list('account_number', flat=True))
     if not due:
         return None
-    have = set(HistoricalValue.objects.filter(user=user, year=year)
+    # Account entries only: holding entries (account + symbol) never stand
+    # in for a missing account entry (ADR-0015).
+    have = set(HistoricalValue.objects.filter(user=user, year=year, symbol='')
                .exclude(account_number='').values_list('account_number', flat=True))
     return year if any(n not in have for n in due) else None
+
+
+def year_end_prompt(user, now=None):
+    """``year_end_prompt_year`` for a page without the board (History,
+    #132): builds the account rows only in January."""
+    now = now or _now()
+    if timezone.localtime(now).month != 1:
+        return None
+    return year_end_prompt_year(user, account_rows(user, now), now)
 
 
 def build_board(user, now=None) -> dict:

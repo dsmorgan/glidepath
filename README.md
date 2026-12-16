@@ -716,6 +716,16 @@ characters) and exits non-zero with only a count, so the job's push reports
 `down` without any account details. Check that value
 on the History page and correct it if needed.
 
+You can also capture from the History page: **Capture year-end values from
+uploads** (or the January banner on Home and History) shows, per account,
+which upload it would use, its distance from Dec 31, the value and holding
+values, and why it would skip the rest. Nothing is recorded until you
+confirm, and the confirm refuses if anything changed since the preview (a
+new upload, another capture). It follows the same rules as the scheduled
+run; until January 21 a waiting account, and at any time an account left out
+of a newer export, is recorded only when you tick **Record anyway** for it.
+Earlier years with uploads near their year end are offered too.
+
 `refresh_fund_prices` fails for a provider when the provider has active funds
 and the scrape updated none of them, which usually means the price page
 changed.
