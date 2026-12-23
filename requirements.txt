@@ -4,7 +4,7 @@ gunicorn>=27.0.1,<28
 # Fernet encryption of stored secrets (glidepath_app/encryption.py)
 cryptography>=51.0.1,<52
 # OIDC sign-in: discovery, PKCE, ID token verification (ADR-0008)
-Authlib>=1.9.11,<2
+Authlib>=1.9.12,<2
 # Login throttling by username and client IP (ADR-0008)
 django-axes>=9.1.0,<10
 
